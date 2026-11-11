@@ -1,5 +1,19 @@
 # Changelog
 
+## VVIM 0.7.0-alpha.13 (2026-11-11): debugger
+
+- **New: debugging.** F9 sets a breakpoint (a dot that moves with your edits), F5 starts the debugger on the focused file (or continues), F10 / F11 / Shift+F11 step over / into / out, Shift+F5 stops (press again to hide the panel). A panel on the right shows where the program is, the call stack (click a frame to go there), the variables (click to open; the wheel scrolls) and the output; the paused line is marked in the code. Python runs with debugpy from the same Python as Alt+R (`pip install debugpy`, or `python-debugpy`); C, C++ and Rust with gdb; JavaScript and TypeScript with js-debug. Setting: debug → debug panel width.
+
+## VVIM 0.7.0-alpha.12 (2026-11-11): notebook fixes, same Python as Alt+R
+
+- **Changed: notebooks use the same Python as Alt+R**: the one chosen for the folder, `$VIRTUAL_ENV`, or the nearest virtualenv up to the workspace folder (any name), then `python3`; the first of them with Jupyter installed.
+- **Fixed:** `:w copy.ipynb` overwrote the notebook itself instead of writing a copy.
+- **Fixed:** a cell whose kernel couldn't start stayed "running" forever.
+- **Fixed:** reloading a notebook (`:e!`) left its old kernel running.
+- **Fixed:** VVIM turned off relative line numbers your own Neovim config turned on; it now changes them only when you change the setting.
+- **Fixed:** progress bars (tqdm, pip) in cell output showed every step; now only the latest.
+- **Fixed:** a cell's final newline was dropped on save; old plot images no longer pile up in memory.
+
 ## VVIM 0.7.0-alpha.11 (2026-11-11): notebooks, plugins on/off, layout names
 
 - **New: Jupyter notebooks (.ipynb).** Cells are edited in Neovim; outputs (text, tables, errors, plots in the theme's colours) show under each cell. Shift+Enter runs and moves on, Ctrl+Enter runs in place, Ctrl+C stops the kernel. Esc enters CELL mode: j/k move between cells, a/b add above/below, dd deletes, m/y markdown/code, Enter edits. The statusline shows the kernel, idle/busy and cell n/m. Needs `jupyter_client` + `ipykernel` in the project's `.venv`, `$VIRTUAL_ENV` or `python3`. Settings: editor → notebooks, notebook Python, plots, plot height, themed plots, output lines; bars → notebook kernel.

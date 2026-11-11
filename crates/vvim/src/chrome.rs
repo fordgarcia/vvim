@@ -22,6 +22,7 @@ pub enum Hit {
     Settings,
     TreeToggle,
     Tree(crate::tree::Hit),
+    Debug(crate::debug::Hit),
 }
 
 fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {

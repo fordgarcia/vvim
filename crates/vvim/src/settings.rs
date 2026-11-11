@@ -44,7 +44,7 @@ pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
 pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
-pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "plugins", "theme editor"];
+pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "debug", "plugins", "theme editor"];
 
 pub fn section(key: &str) -> &'static str {
     match key {
@@ -54,6 +54,7 @@ pub fn section(key: &str) -> &'static str {
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
+        k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") => "plugins",
         _ => "appearance",
     }
@@ -70,11 +71,12 @@ pub const DEFS: &[Def] = &[
     def("ui.size", num(8.0, 32.0), "14", "interface size", "px"),
     def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
     def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),
-    def("notebook.python", Kind::Text, "", "notebook Python", "runs the kernel (needs jupyter_client + ipykernel); empty: the project's .venv, $VIRTUAL_ENV, then python3"),
+    def("notebook.python", Kind::Text, "", "notebook Python", "runs the kernel (needs jupyter_client + ipykernel); empty: the Python Alt+R uses (chosen for the folder, $VIRTUAL_ENV, the nearest virtualenv, python3), the first with Jupyter"),
     def("notebook.plots", Kind::Bool, "true", "plots", "draw image outputs (matplotlib) under their cell"),
     def("notebook.plot_rows", num(4.0, 60.0), "16", "plot height", "most text rows a plot takes"),
     def("notebook.plot_theme", Kind::Bool, "true", "themed plots", "matplotlib in the theme's colours on a clear background; restart the kernel to apply"),
     def("notebook.output_lines", num(1.0, 500.0), "40", "output lines", "most lines shown per output; the rest is counted"),
+    def("debug.width", num(240.0, 900.0), "400", "debug panel width", "px; the panel shows from F5 until Shift+F5 after the session"),
     def("layout", Kind::Choice(LAYOUTS), "grid", "layout", "grid: equal cells · niri: scrolling columns · hyprland: dwindle splits · vertical: rows scrolling up and down"),
     def("tiles.gap", num(0.0, 40.0), "1", "gap", "px between tiles"),
     def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
@@ -217,6 +219,12 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "d", "folder"),
     ("alt", "k", "keys"),
     ("alt", "r", "run"),
+    ("", "f5", "debug_start"),
+    ("shift", "f5", "debug_stop"),
+    ("", "f9", "breakpoint"),
+    ("", "f10", "debug_over"),
+    ("", "f11", "debug_into"),
+    ("shift", "f11", "debug_out"),
     ("alt", "1", "workspace_1"),
     ("alt", "2", "workspace_2"),
     ("alt", "3", "workspace_3"),
@@ -232,7 +240,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "none",
+    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -277,7 +285,9 @@ fn parse(d: &Def, text: &str) -> Option<Val> {
 }
 
 /// A settings-page row for one lazy.nvim plugin (`ours`: in VVIM's default set). Its
-/// value lives in `plugins.off`; rows are made once per session, so leaking is bounded.
+/// value lives in `plugins.off`.
+// shortcut: leaks one small Def per plugin each time lazy.nvim reports (once per start);
+// keep owned rows in SettingsPage if the list is ever reported repeatedly.
 pub fn plugin_def(name: &str, ours: bool) -> &'static Def {
     let key: &'static str = Box::leak(format!("plugin:{name}").into_boxed_str());
     let help = if ours { "vvim · VVIM's default set" } else { "lazy.nvim · your spec in lua/plugins/" };

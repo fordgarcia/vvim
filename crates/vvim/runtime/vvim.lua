@@ -333,6 +333,100 @@ function M.report_state()
   end
 end
 
+-- Debugging (VVIM runs the debugger): breakpoints are signs that move with the text;
+-- VVIM gets each file's lines after F9 and after edits, and marks the paused line.
+local breakpoints = vim.api.nvim_create_namespace("vvim_breakpoints")
+local paused = vim.api.nvim_create_namespace("vvim_debug_line")
+
+local function report_breakpoints(buf)
+  local lines = {}
+  for _, m in ipairs(vim.api.nvim_buf_get_extmarks(buf, breakpoints, 0, -1, {})) do
+    table.insert(lines, m[2] + 1)
+  end
+  notify("breakpoints", vim.api.nvim_buf_get_name(buf), lines)
+end
+
+--- F9: a breakpoint on the cursor's line, or off if there is one.
+function M.breakpoint()
+  local buf = vim.api.nvim_get_current_buf()
+  if vim.api.nvim_buf_get_name(buf) == "" or vim.bo[buf].buftype ~= "" then
+    return
+  end
+  local row = vim.api.nvim_win_get_cursor(0)[1] - 1
+  local here = vim.api.nvim_buf_get_extmarks(buf, breakpoints, { row, 0 }, { row, -1 }, {})
+  if #here > 0 then
+    for _, m in ipairs(here) do
+      vim.api.nvim_buf_del_extmark(buf, breakpoints, m[1])
+    end
+  else
+    vim.api.nvim_buf_set_extmark(buf, breakpoints, row, 0, { sign_text = "●", sign_hl_group = "VvimBreakpoint", priority = 20 })
+  end
+  report_breakpoints(buf)
+end
+
+vim.api.nvim_create_autocmd({ "TextChanged", "InsertLeave", "BufWritePost" }, {
+  group = group,
+  callback = function(ev)
+    if #vim.api.nvim_buf_get_extmarks(ev.buf, breakpoints, 0, -1, { limit = 1 }) > 0 then
+      report_breakpoints(ev.buf)
+    end
+  end,
+})
+
+-- A closed file's signs are gone, so its breakpoints go too (none left unseen).
+vim.api.nvim_create_autocmd("BufUnload", {
+  group = group,
+  callback = function(ev)
+    if #vim.api.nvim_buf_get_extmarks(ev.buf, breakpoints, 0, -1, { limit = 1 }) > 0 then
+      notify("breakpoints", vim.api.nvim_buf_get_name(ev.buf), {})
+    end
+  end,
+})
+
+--- Shows `path` at `line` (in a tile already showing it, else the current one) and marks
+--- it as where the program is paused; no arguments: clears the mark.
+function M.debug_line(path, line)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    vim.api.nvim_buf_clear_namespace(buf, paused, 0, -1)
+  end
+  if not path then
+    return
+  end
+  local win
+  for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(w).relative == "" and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(w)) == path then
+      win = w
+      break
+    end
+  end
+  if not win then
+    win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      return
+    end
+    vim.api.nvim_win_call(win, function()
+      vim.cmd.edit(vim.fn.fnameescape(path))
+    end)
+  end
+  vim.api.nvim_set_current_win(win)
+  local buf = vim.api.nvim_win_get_buf(win)
+  line = math.max(1, math.min(line, vim.api.nvim_buf_line_count(buf)))
+  vim.api.nvim_win_set_cursor(win, { line, 0 })
+  vim.api.nvim_buf_set_extmark(buf, paused, line - 1, 0, { line_hl_group = "VvimDebugLine", sign_text = "▶", sign_hl_group = "VvimDebugArrow", priority = 30 })
+  vim.api.nvim_win_call(win, function()
+    vim.cmd("normal! zz")
+  end)
+end
+
+-- Colours for any colour scheme; theme.lua sets them for VVIM's own.
+local function debug_colours()
+  vim.api.nvim_set_hl(0, "VvimBreakpoint", { default = true, link = "DiagnosticError" })
+  vim.api.nvim_set_hl(0, "VvimDebugLine", { default = true, link = "Visual" })
+  vim.api.nvim_set_hl(0, "VvimDebugArrow", { default = true, link = "WarningMsg" })
+end
+debug_colours()
+vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = debug_colours })
+
 -- Notebooks: the module loads with the first .ipynb.
 vim.api.nvim_create_autocmd("BufReadCmd", {
   group = group,

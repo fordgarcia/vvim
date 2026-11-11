@@ -4,6 +4,7 @@
 //! Arguments go to Neovim unchanged (`vvim file.py`, `vvim --clean`).
 
 mod chrome;
+mod debug;
 mod keys;
 mod popup;
 mod render;
@@ -119,6 +120,9 @@ struct App {
     pngs: HashMap<String, Option<gtk4::cairo::ImageSurface>>,
     /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
     cell_sent: (f64, f64),
+    debug: debug::Debug,
+    /// `editor.relative_numbers` as last pushed to Neovim.
+    rel_sent: Option<bool>,
     /// A VVIM message (config errors, failed commands) shown on the message line.
     notice: Option<String>,
     /// Clickable parts of the chrome, from the last draw.
@@ -257,7 +261,8 @@ impl App {
         let (w, h) = self.size;
         let top = self.top_h();
         let left = self.tree_area().map_or(0.0, |r| r.w + 1.0);
-        Rect { x: left, y: top, w: (w - left).max(0.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) }
+        let right = self.debug_area().map_or(0.0, |r| r.w);
+        Rect { x: left, y: top, w: (w - left - right).max(0.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) }
     }
 
     fn ws(&self) -> &Workspace {
@@ -401,14 +406,19 @@ impl App {
         // VVIM's statusline already shows the mode and position, its top bar the tabpages.
         let own = if statusline == "nvim" { "laststatus=3 showmode ruler" } else { "laststatus=0 noshowmode noruler" };
         let tabline = if self.settings.flag("topbar.show") { 0 } else { 1 };
-        self.rpc.command(&format!("set {own} cmdheight={} showtabline={tabline} shortmess+=I", u8::from(message_line)));
-        // No `~` below the last line; relative numbers in every tile that shows numbers.
-        self.lua(
-            "local rel = ... vim.opt.fillchars:append({ eob = ' ' }) vim.go.relativenumber = rel \
-             for _, w in ipairs(vim.api.nvim_list_wins()) do \
-               if vim.api.nvim_win_get_config(w).relative == '' and vim.wo[w].number then vim.wo[w].relativenumber = rel end end",
-            vec![self.settings.flag("editor.relative_numbers").into()],
-        );
+        self.rpc.command(&format!("set {own} cmdheight={} showtabline={tabline} shortmess+=I fillchars+=eob:\\ ", u8::from(message_line)));
+        // Only a change (or turning it on at start) touches the windows, so a config's own
+        // relativenumber stays.
+        let rel = self.settings.flag("editor.relative_numbers");
+        if self.rel_sent.map_or(rel, |sent| sent != rel) {
+            self.lua(
+                "local rel = ... vim.go.relativenumber = rel \
+                 for _, w in ipairs(vim.api.nvim_list_wins()) do \
+                   if vim.api.nvim_win_get_config(w).relative == '' and vim.wo[w].number then vim.wo[w].relativenumber = rel end end",
+                vec![rel.into()],
+            );
+        }
+        self.rel_sent = Some(rel);
         if font_changed {
             self.resize_outer();
         }
@@ -561,6 +571,12 @@ impl App {
                 let list = data.first().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
                 self.plugins = list.iter().filter_map(|p| Some(settings::plugin_def(field(p, "name")?.as_str()?, field(p, "ours").and_then(Value::as_bool) == Some(true)))).collect();
             }
+            "breakpoints" => {
+                if let Some(path) = data.first().and_then(Value::as_str) {
+                    let lines = data.get(1).and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().filter_map(|l| l.as_u64().map(|n| n as u32)).collect();
+                    self.debug_breakpoints(path, lines);
+                }
+            }
             "images" => {
                 let win = data.first().and_then(screen::handle_number).unwrap_or(0);
                 let textoff = data.get(1).and_then(Value::as_f64).or_else(|| data.get(1).and_then(Value::as_i64).map(|n| n as f64)).unwrap_or(0.0);
@@ -571,7 +587,28 @@ impl App {
                 } else {
                     self.plots.insert(win, (textoff, list));
                 }
+                let plots = &self.plots;
+                self.pngs.retain(|path, _| plots.values().any(|(_, l)| l.iter().any(|p| &p.path == path)));
                 self.area.queue_draw();
+            }
+            // A notebook's kernel needs a Python: the one VVIM runs files with (chosen for
+            // the folder, the nearest virtualenv, python3), the first with Jupyter.
+            "python" => {
+                let (Some(buf), Some(file)) = (data.first().cloned(), data.get(1).and_then(Value::as_str)) else { return };
+                let set = self.settings.text("notebook.python").to_string();
+                let file = PathBuf::from(file);
+                let stop = PathBuf::from(&self.cwd);
+                std::thread::spawn(move || {
+                    let python = if set.is_empty() {
+                        let all = vvim_core::python::candidates(file.parent().unwrap_or(Path::new("/")), Some(&stop));
+                        all.iter().find(|p| vvim_core::python::imports(p, "jupyter_client, ipykernel")).or(all.first()).cloned().unwrap_or_else(|| "python3".into())
+                    } else {
+                        PathBuf::from(set)
+                    };
+                    glib::idle_add_once(move || {
+                        with(|a| a.lua("require('vvim.notebook').start(...)", vec![buf, python.display().to_string().into()]));
+                    });
+                });
             }
             "rows" => {
                 if let Some(r) = data.first() {
@@ -599,6 +636,9 @@ impl App {
     }
 
     fn action(&mut self, action: &str) {
+        if self.debug_action(action) {
+            return;
+        }
         let (area, gap) = (self.tiles_area(), self.gap());
         let dir = |prefix: &str| action.strip_prefix(prefix).and_then(direction);
         match action {
@@ -782,8 +822,11 @@ impl App {
             return self.popup_key(key, state);
         }
         let mods = keys::mods(state);
-        if !mods.is_empty()
-            && let Some(action) = self.settings.action(&mods, &keys::name(key)).map(str::to_string)
+        let name = keys::name(key);
+        // F-keys are VVIM's (debug) when bound, even without a modifier.
+        let function_key = name.len() > 1 && name.starts_with('f') && name[1..].parse::<u8>().is_ok();
+        if (!mods.is_empty() || function_key)
+            && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
         {
             self.action(&action);
             return true;
@@ -1004,6 +1047,9 @@ impl App {
         if let Some(r) = self.tree_area() {
             let rows = tree::draw(cr, s, &self.tree, r, self.tree_focus);
             hits.extend(rows.into_iter().map(|(r, h)| (r, chrome::Hit::Tree(h))));
+        }
+        if let Some(r) = self.debug_area() {
+            hits.extend(debug::draw(cr, s, &self.debug, r).into_iter().map(|(r, h)| (r, chrome::Hit::Debug(h))));
         }
         // Floats (lazy.nvim, hover, completion) sit over VVIM's chrome, the tree included.
         // One as big as the screen is a plugin's backdrop (meant blended): a half dim.
@@ -1790,6 +1836,7 @@ impl App {
                 self.tree_open_selected(false);
             }
             chrome::Hit::Tree(tree::Hit::Button(b)) => self.tree_button(b),
+            chrome::Hit::Debug(h) => self.debug_click(h),
         }
     }
 }
@@ -1908,6 +1955,12 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                 let max = a.tree.rows.len().saturating_sub(rows);
                 a.tree.top = a.tree.top.saturating_add_signed(dy.round() as isize * 3).min(max);
                 a.area.queue_draw();
+            } else if a.debug_area().is_some_and(|r| x >= r.x && y >= r.y) {
+                let over = match chrome::hit_at(&a.hits, x, y) {
+                    Some(chrome::Hit::Debug(h)) => Some(h),
+                    _ => None,
+                };
+                a.debug_wheel(over, dy.round() as isize * 3);
             } else if let Some(at) = a.cell_at(x, y) {
                 for _ in 0..(dy.abs().round() as usize).max(1) {
                     a.mouse("wheel", if dy > 0.0 { "down" } else { "up" }, state, at);
@@ -2074,6 +2127,8 @@ fn build(app: &gtk4::Application, args: &[String]) {
         plots: HashMap::new(),
         pngs: HashMap::new(),
         cell_sent: (0.0, 0.0),
+        rel_sent: None,
+        debug: debug::Debug::default(),
         notice: None,
         hits: Vec::new(),
         cursor_on: true,
@@ -2208,4 +2263,31 @@ fn main() -> glib::ExitCode {
         APP.set(None);
     });
     app.run_with_args(&[] as &[&str])
+}
+
+#[cfg(test)]
+mod tests {
+    /// Saving writes the user's file, so it is checked in a real Neovim (skipped without one).
+    #[test]
+    fn notebooks_round_trip_through_neovim() {
+        if vvim_core::python::which("nvim").is_none() {
+            eprintln!("skipped: no nvim on PATH");
+            return;
+        }
+        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let dir = std::env::temp_dir().join(format!("vvim-notebook-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let book = dir.join("t.ipynb");
+        std::fs::copy(here.join("tests/fixture.ipynb"), &book).unwrap();
+        let out = std::process::Command::new("nvim")
+            .args(["--headless", "--clean", "-l"])
+            .arg(here.join("tests/notebook.lua"))
+            .arg(here.join("runtime/notebook.lua"))
+            .arg(&book)
+            .arg(dir.join("copy.ipynb"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "vvim-dap"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VVIM's debug adapter client: DAP framing, sessions, adapter table (no GTK)"
+publish = false
+
+[dependencies]
+vvim-core = { path = "../vvim-core" }
+serde_json = "1"
+libc = "0.2"

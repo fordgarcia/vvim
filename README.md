@@ -52,6 +52,20 @@ standard nbformat 4 that Jupyter opens as usual.
 
 The mock it follows: [notebook design](docs/design/VVIM%20%C2%B7%20notebook%20(.ipynb).png).
 
+## Debugging
+
+![debugger](docs/screenshots/debug.png)
+
+**F9** sets a breakpoint (it moves with your edits), **F5** starts the debugger on the
+focused file or continues, **F10 / F11 / Shift+F11** step over / into / out, **Shift+F5**
+stops (again: hides the panel). The panel shows where the program is, the call stack
+(click a frame to go there), the variables (click to open, wheel to scroll) and the output.
+
+- **Python:** debugpy, from the same Python as Alt+R (the folder's chosen one,
+  `$VIRTUAL_ENV`, the nearest virtualenv, `python3`): `pip install debugpy`.
+- **C, C++, Rust:** gdb ≥ 14 (built with debug info first; a Cargo project builds its binary).
+- **JavaScript, TypeScript:** js-debug (`vscode-js-debug-bin`).
+
 ## Settings
 
 ![settings, plugins section](docs/screenshots/settings-plugins.png)
@@ -61,6 +75,7 @@ in `~/.config/vvim/vvim.lua`. Changes apply at once and are kept in
 `~/.local/state/vvim/state.lua`; what you set in `vvim.lua` wins and shows locked.
 
 - **editor:** relative line numbers, notebooks, plot size and colours.
+- **debug:** the debug panel's width.
 - **plugins:** every plugin lazy.nvim knows, labelled **vvim** (VVIM's default set) or
   **lazy.nvim** (your own specs in `~/.config/vvim/lua/plugins/`), each with an on/off
   toggle. A plugin turned off stays installed but isn't loaded (restart VVIM to apply). In
@@ -75,7 +90,8 @@ h/j/k/l too), Alt+Shift+arrows resize, Ctrl+Alt+Shift+arrows move, Alt+S split b
 Alt+Shift+V next layout, Alt+Z wrap, Alt+T themes, Alt+, settings, Alt+O / Alt+D change
 folder, Alt+C copy, Alt+V paste (files, terminals, prompts), Alt+Shift+P plugins
 (lazy.nvim), Alt+Shift+C config workspace, Alt+I hover, Alt+1…0 workspaces, Alt+= / Alt+-
-code size, Alt+Esc quit. Code: F12 definition, Shift+F12 references, F2 rename, Ctrl+.
+code size, Alt+Esc quit. Debug: F5 start/continue, F9 breakpoint, F10/F11/Shift+F11
+step, Shift+F5 stop. Code: F12 definition, Shift+F12 references, F2 rename, Ctrl+.
 code actions, Ctrl+Shift+I format, Ctrl+S save. Esc closes popups.
 
 - **Mouse:** right-click a file or folder in the tree for open / split / rename / move /

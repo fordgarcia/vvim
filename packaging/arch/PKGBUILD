@@ -4,7 +4,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=vvim
-pkgver=0.7.0alpha11
+pkgver=0.7.0alpha13
 pkgrel=1
 pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
 arch=('x86_64' 'aarch64')
@@ -17,6 +17,8 @@ optdepends=('ttf-jetbrains-mono: the designed font (falls back to the default mo
             'curl: downloads the completion engine binary'
             'python-jupyter-client: run notebook (.ipynb) cells'
             'python-ipykernel: the Python kernel for notebooks'
+            'python-debugpy: debug Python (F5)'
+            'gdb: debug C, C++ and Rust (F5)'
             'omarchy: the palette button follows its theme')
 options=('!debug' '!lto')
 
@@ -39,7 +41,7 @@ check() {
   cd "$_root"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR="$srcdir/target"
-  cargo test --frozen --release -p vvim -p vvim-core
+  cargo test --frozen --release -p vvim -p vvim-core -p vvim-dap
 }
 
 package() {

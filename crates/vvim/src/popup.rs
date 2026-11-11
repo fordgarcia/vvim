@@ -54,7 +54,7 @@ pub enum Popup {
     Themes(Themes),
 }
 
-fn font(s: &Settings, bold: bool) -> pango::FontDescription {
+pub(crate) fn font(s: &Settings, bold: bool) -> pango::FontDescription {
     let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
     if bold {
         f.set_weight(pango::Weight::Bold);
@@ -63,7 +63,7 @@ fn font(s: &Settings, bold: bool) -> pango::FontDescription {
 }
 
 /// Draws `text` centred in the band `(y, h)` from `x`; returns its width.
-fn text(cr: &Context, layout: &pango::Layout, f: &pango::FontDescription, t: &str, colour: u32, x: f64, (y, h): (f64, f64)) -> f64 {
+pub(crate) fn text(cr: &Context, layout: &pango::Layout, f: &pango::FontDescription, t: &str, colour: u32, x: f64, (y, h): (f64, f64)) -> f64 {
     layout.set_attributes(None);
     layout.set_font_description(Some(f));
     layout.set_text(t);
@@ -72,6 +72,17 @@ fn text(cr: &Context, layout: &pango::Layout, f: &pango::FontDescription, t: &st
     cr.move_to(x, y + (h - th as f64) / 2.0);
     pangocairo::functions::show_layout(cr, layout);
     w as f64
+}
+
+/// `text`, cut with … to `max` px.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn clipped(cr: &Context, layout: &pango::Layout, f: &pango::FontDescription, t: &str, colour: u32, x: f64, band: (f64, f64), max: f64) -> f64 {
+    layout.set_width((max.max(1.0) * pango::SCALE as f64) as i32);
+    layout.set_ellipsize(pango::EllipsizeMode::End);
+    let w = text(cr, layout, f, t, colour, x, band);
+    layout.set_width(-1);
+    layout.set_ellipsize(pango::EllipsizeMode::None);
+    w
 }
 
 fn width(layout: &pango::Layout, f: &pango::FontDescription, t: &str) -> f64 {
@@ -171,7 +182,7 @@ fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: 
 }
 
 /// A box titled on its top border, with an optional count on its bottom border.
-fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Option<&str>) {
+pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Option<&str>) {
     let layout = pangocairo::functions::create_layout(cr);
     let f = font(s, false);
     rgb(cr, s.color("colors.box"));
@@ -342,6 +353,12 @@ fn describe(action: &str) -> (&'static str, String) {
         "toggle_omarchy" => ("view", "follow Omarchy's theme"),
         "code_bigger" => ("view", "code size up"),
         "code_smaller" => ("view", "code size down"),
+        "debug_start" => ("debug", "start debugging / continue"),
+        "debug_stop" => ("debug", "stop debugging (again: hide the panel)"),
+        "breakpoint" => ("debug", "breakpoint on this line"),
+        "debug_over" => ("debug", "step over"),
+        "debug_into" => ("debug", "step into"),
+        "debug_out" => ("debug", "step out"),
         other => ("other", other),
     };
     (group, words.to_string())
@@ -1241,11 +1258,7 @@ impl SettingsPage {
                 (true, false) => format!("{} · set in vvim.lua, locked here", d.help),
                 (false, _) => d.help.to_string(),
             };
-            layout.set_width(((rr.w * 0.58 - 18.0) * pango::SCALE as f64) as i32);
-            layout.set_ellipsize(pango::EllipsizeMode::End);
-            text(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0));
-            layout.set_width(-1);
-            layout.set_ellipsize(pango::EllipsizeMode::None);
+            clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), rr.w * 0.58 - 18.0);
 
             // The control, right-aligned.
             let band = (rr.y + 14.0, 36.0);

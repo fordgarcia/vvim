@@ -87,6 +87,8 @@ local function png_size(bytes)
   return be(17), be(21)
 end
 
+-- shortcut: plot files stay in ~/.cache/vvim/plots (a few KB each); clean old ones if the
+-- folder ever grows large.
 local function plot_file(b64)
   b64 = (type(b64) == "table" and table.concat(b64) or b64):gsub("%s", "")
   local dir = vim.fn.stdpath("cache") .. "/vvim/plots"
@@ -109,6 +111,28 @@ local function plot_file(b64)
 end
 
 -- Outputs -----------------------------------------------------------------------------
+
+--- `\r` as a terminal treats it: what follows replaces the line, so a progress bar keeps
+--- only its latest state. A line ending in `\r` keeps it, so the next piece of the
+--- stream still replaces that line.
+function M.carriage(text)
+  text = text:gsub("\r\n", "\n")
+  if not text:find("\r", 1, true) then
+    return text
+  end
+  local out = {}
+  for _, line in ipairs(vim.split(text, "\n", { plain = true })) do
+    local parts, last = vim.split(line, "\r", { plain = true }), ""
+    for i = #parts, 1, -1 do
+      if parts[i] ~= "" then
+        last = parts[i]
+        break
+      end
+    end
+    table.insert(out, line:sub(-1) == "\r" and last .. "\r" or last)
+  end
+  return table.concat(out, "\n")
+end
 
 local function text_of(v)
   return type(v) == "table" and table.concat(v) or tostring(v or "")
@@ -164,6 +188,8 @@ end
 
 local report_images
 
+-- shortcut: every change redraws every cell's marks (and the run clock does twice a
+-- second), fine up to a few hundred cells; redraw only the changed cells if big notebooks lag.
 local function render(book)
   local buf = book.buf
   if not api.nvim_buf_is_valid(buf) then
@@ -306,25 +332,6 @@ end
 
 -- Kernel ------------------------------------------------------------------------------
 
-local function python(book)
-  local p = setting("notebook.python", "")
-  if p ~= "" then
-    return p
-  end
-  for _, dir in ipairs({ vim.fn.fnamemodify(book.path, ":p:h"), vim.fn.getcwd() }) do
-    for _, venv in ipairs({ ".venv", "venv" }) do
-      local py = dir .. "/" .. venv .. "/bin/python"
-      if vim.fn.executable(py) == 1 then
-        return py
-      end
-    end
-  end
-  if vim.env.VIRTUAL_ENV then
-    return vim.env.VIRTUAL_ENV .. "/bin/python"
-  end
-  return "python3"
-end
-
 -- Plots in the theme's colours: a matplotlibrc read only when the kernel imports
 -- matplotlib, so nothing loads up front.
 local function plot_style()
@@ -361,8 +368,11 @@ local function on_event(book, ev)
     local last = rec.outputs[#rec.outputs]
     local o = ev.output
     if last and o.output_type == "stream" and last.output_type == "stream" and last.name == o.name then
-      last.text = text_of(last.text) .. o.text
+      last.text = M.carriage(text_of(last.text) .. o.text)
     else
+      if o.output_type == "stream" then
+        o.text = M.carriage(text_of(o.text))
+      end
       table.insert(rec.outputs, o)
     end
   elseif ev.ev == "clear" and rec then
@@ -383,7 +393,7 @@ local function on_event(book, ev)
 end
 
 local bridge_source
-local function start(book)
+local function start(book, python)
   local script = vim.fn.stdpath("cache") .. "/vvim/bridge.py"
   vim.fn.mkdir(vim.fn.fnamemodify(script, ":h"), "p")
   vim.fn.writefile(vim.split(bridge_source, "\n", { plain = true }), script)
@@ -393,7 +403,7 @@ local function start(book)
   end
   local partial = ""
   book.state = "starting"
-  book.job = vim.fn.jobstart({ python(book), script, book.kernel, vim.fn.fnamemodify(book.path, ":p:h") }, {
+  book.job = vim.fn.jobstart({ python, script, book.kernel, vim.fn.fnamemodify(book.path, ":p:h") }, {
     env = env,
     on_stdout = function(_, data)
       data[1] = partial .. data[1]
@@ -419,7 +429,7 @@ local function start(book)
   if book.job <= 0 then
     book.job = nil
     book.state = "off"
-    vim.notify("vvim notebook: cannot run " .. python(book), vim.log.levels.ERROR)
+    vim.notify("vvim notebook: cannot run " .. python, vim.log.levels.ERROR)
   end
 end
 
@@ -427,6 +437,25 @@ local function send(book, msg)
   if book.job then
     vim.fn.chansend(book.job, vim.json.encode(msg) .. "\n")
   end
+end
+
+--- VVIM's answer to "python": the Python for this notebook's kernel. Cells run before
+--- it came are sent now, or stop running when the kernel can't start.
+function M.start(buf, python)
+  local book = books[buf]
+  if not book or book.job then
+    return
+  end
+  start(book, python)
+  for _, msg in ipairs(book.queue) do
+    if book.job then
+      send(book, msg)
+    elseif book.by_key[msg.id] then
+      book.by_key[msg.id].running = nil
+    end
+  end
+  book.queue = {}
+  schedule_render(book)
 end
 
 -- The clock on running cells.
@@ -490,12 +519,18 @@ function M.run(buf, advance)
     return
   end
   if c.rec.kind == "code" then
-    if not book.job then
-      start(book)
-    end
     local rec = c.rec
     rec.outputs, rec.count, rec.took, rec.running = {}, nil, nil, vim.uv.hrtime()
-    send(book, { op = "execute", id = rec.key, code = source(lines, c) })
+    local msg = { op = "execute", id = rec.key, code = source(lines, c) }
+    if book.job then
+      send(book, msg)
+    else
+      table.insert(book.queue, msg)
+      if #book.queue == 1 then
+        book.state = "starting"
+        vvim.notify("python", buf, book.path)
+      end
+    end
     tick()
   end
   if advance then
@@ -633,6 +668,9 @@ end
 
 function M.read(buf, path, bridge)
   bridge_source = bridge
+  if books[buf] and books[buf].job then
+    vim.fn.jobstop(books[buf].job)
+  end
   if setting("notebook.enabled", true) == false then
     return raw(buf, path)
   end
@@ -657,6 +695,7 @@ function M.read(buf, path, bridge)
     recs = {},
     by_key = {},
     saved = {},
+    queue = {},
     kernel = spec.name or "python3",
     lang = info.name or spec.language or "python",
     state = "off",
@@ -732,7 +771,7 @@ function M.read(buf, path, bridge)
     report_images()
   end })
   api.nvim_create_autocmd("BufWriteCmd", { group = group, buffer = buf, callback = function(ev)
-    M.write(buf, api.nvim_buf_get_name(ev.buf))
+    M.write(buf, ev.match)
   end })
   enter_window(book, api.nvim_get_current_win())
   if api.nvim_get_current_buf() == buf then
@@ -752,11 +791,12 @@ function M.write(buf, path)
   for _, c in ipairs(list) do
     local rec = c.rec
     local src = vim.list_slice(lines, c.row + 2, c.last + 1)
-    if src[#src] == "" then
-      table.remove(src)
-    end
     for i = 1, #src - 1 do
       src[i] = src[i] .. "\n"
+    end
+    -- nbformat lists lines; a final "" adds nothing (an empty cell is []).
+    if src[#src] == "" then
+      table.remove(src)
     end
     local cell = { cell_type = rec.kind, metadata = rec.meta, source = src, attachments = rec.attachments }
     cell.id = rec.id or ((book.nb.nbformat or 4) * 100 + (book.nb.nbformat_minor or 0) >= 405 and random_id() or nil)
@@ -786,7 +826,10 @@ function M.write(buf, path)
     vim.notify("vvim notebook: cannot save: " .. rerr, vim.log.levels.ERROR)
     return
   end
-  vim.bo[buf].modified = false
+  -- `:w copy.ipynb` writes a copy; the buffer stays unsaved.
+  if vim.fn.fnamemodify(path, ":p") == vim.fn.fnamemodify(api.nvim_buf_get_name(buf), ":p") then
+    vim.bo[buf].modified = false
+  end
   api.nvim_exec_autocmds("BufWritePost", { buffer = buf })
 end
 
