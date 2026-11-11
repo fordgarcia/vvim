@@ -720,14 +720,14 @@ dependencies = [
 
 [[package]]
 name = "vvim-core"
-version = "0.7.0-alpha.15"
+version = "0.7.0-alpha.18"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vvim-dap"
-version = "0.7.0-alpha.15"
+version = "0.7.0-alpha.18"
 dependencies = [
  "libc",
  "serde_json",

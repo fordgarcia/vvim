@@ -62,11 +62,11 @@ pub enum Popup {
 
 /// The code font at the interface size (output in popups).
 pub(crate) fn code_font(s: &Settings) -> pango::FontDescription {
-    pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")))
+    pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.ui_px("popup.font_size")))
 }
 
 pub(crate) fn font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px("popup.font_size")));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -341,6 +341,7 @@ fn describe(action: &str) -> (&'static str, String) {
         "vsplit" => ("tiles", "split right"),
         "close" => ("tiles", "close tile (file or terminal)"),
         "wrap" => ("tiles", "wrap lines"),
+        "zen" => ("view", "zen mode: hide the bars, name tags and tree"),
         "next_layout" => ("tiles", "next layout (grid, niri, hyprland, vertical)"),
         "close_workspace" => ("workspaces", "close workspace"),
         "config_workspace" => ("workspaces", "workspace on VVIM's config"),
@@ -1018,7 +1019,7 @@ pub struct SettingsPage {
 
 /// The first-start setup's rows: the look, in a few picks.
 pub const SETUP: &[&str] = &[
-    "theme", "theme.omarchy", "layout", "code.font", "code.size", "ui.size", "tree.open", "topbar.show", "statusline.source", "welcome.quotes", "cmdline.popup", "cursor.blink", "window.opaque",
+    "theme", "theme.omarchy", "layout", "code.font", "code.size", "ui.size", "editor.vim_keys", "tree.open", "topbar.show", "statusline.source", "welcome.quotes", "cmdline.popup", "cursor.blink", "window.opaque",
 ];
 
 /// Width of the `◀` end of a `◀ value ▶` control.

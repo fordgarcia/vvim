@@ -25,8 +25,9 @@ pub enum Hit {
     Debug(crate::debug::Hit),
 }
 
-fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+/// The interface font at the size setting `size` (see `Settings::ui_px`).
+fn ui_font(s: &Settings, size: &str, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px(size)));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -78,11 +79,12 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
     cr.rectangle(0.0, 0.0, w, h);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);
-    let (font, bold) = (ui_font(s, false), ui_font(s, true));
+    let (font, bold) = (ui_font(s, "topbar.font_size", false), ui_font(s, "topbar.font_size", true));
+    let k = s.num("topbar.icon_size") / 16.0;
     let mut x = 12.0;
     if s.flag("topbar.tree_toggle") {
         // Design 004 §6.1: a teal block while the tree shows, teal text while hidden.
-        let tw = width(&layout, &bold, "tree") + 20.0;
+        let tw = width(&layout, &bold, "tree") + 14.0 * k + 6.0;
         let seg = tw + 2.0 * 12.0 + SLANT;
         let ink = if bar.tree_open {
             segment(cr, (0.0, 0.0, seg, h), false, true, s.color("colors.tree_toggle"));
@@ -90,8 +92,8 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         } else {
             s.color("colors.tree_toggle_text")
         };
-        tree_icon(cr, 12.0, h / 2.0, ink);
-        label(cr, &layout, &bold, "tree", ink, 32.0, (0.0, h));
+        scaled(cr, k, (12.0, h / 2.0), || tree_icon(cr, 12.0, h / 2.0, ink));
+        label(cr, &layout, &bold, "tree", ink, 12.0 + 14.0 * k + 6.0, (0.0, h));
         hits.push((Rect { x: 0.0, y: 0.0, w: seg, h }, Hit::TreeToggle));
         x = seg + 8.0;
     }
@@ -119,7 +121,7 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
 
     let mut right = w;
     if s.flag("topbar.tools") {
-        let button = 28.0;
+        let button = 28.0_f64.max(16.0 * k + 12.0);
         let block = 2.0 * button + SLANT + 12.0;
         right -= block;
         segment(cr, (right, 0.0, block, h), true, false, s.color("colors.tools"));
@@ -131,11 +133,11 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
             rgb(cr, ink);
             cr.rectangle(palette.x + 2.0, palette.y + 2.0, palette.w - 4.0, palette.h - 4.0);
             let _ = cr.fill();
-            palette_icon(cr, palette, s.color("colors.tools"));
+            scaled(cr, k, centre(palette), || palette_icon(cr, palette, s.color("colors.tools")));
         } else {
-            palette_icon(cr, palette, ink);
+            scaled(cr, k, centre(palette), || palette_icon(cr, palette, ink));
         }
-        gear_icon(cr, gear, ink);
+        scaled(cr, k, centre(gear), || gear_icon(cr, gear, ink));
         hits.push((palette, Hit::Palette));
         hits.push((gear, Hit::Settings));
     }
@@ -145,6 +147,20 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         label(cr, &layout, &font, &bar.clock, s.color("colors.clock"), right, (0.0, h));
     }
     hits
+}
+
+fn centre(r: Rect) -> (f64, f64) {
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+/// Runs `draw` scaled by `k` about `at`: the icons are drawn at 16 px.
+pub fn scaled(cr: &Context, k: f64, at: (f64, f64), draw: impl FnOnce()) {
+    let _ = cr.save();
+    cr.translate(at.0, at.1);
+    cr.scale(k, k);
+    cr.translate(-at.0, -at.1);
+    draw();
+    let _ = cr.restore();
 }
 
 fn tree_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
@@ -231,20 +247,28 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) {
     cr.rectangle(0.0, y, w, h);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);
-    let (font, bold) = (ui_font(s, false), ui_font(s, true));
+    let (font, bold) = (ui_font(s, "statusline.font_size", false), ui_font(s, "statusline.font_size", true));
     let pad = 12.0;
+    let k = s.num("statusline.icon_size") / 16.0;
 
-    let (mode, fill) = mode_label(st.mode);
-    let seg = width(&layout, &bold, mode) + 2.0 * pad + SLANT;
-    segment(cr, (0.0, y, seg, h), false, true, s.color(fill));
-    label(cr, &layout, &bold, mode, s.color("colors.on_fill"), pad, (y, h));
-    let mut x = seg - SLANT;
+    // Without Vim keys there are no modes to show.
+    let mut x = if s.flag("editor.vim_keys") {
+        let (mode, fill) = mode_label(st.mode);
+        let seg = width(&layout, &bold, mode) + 2.0 * pad + SLANT;
+        segment(cr, (0.0, y, seg, h), false, true, s.color(fill));
+        label(cr, &layout, &bold, mode, s.color("colors.on_fill"), pad, (y, h));
+        seg - SLANT
+    } else {
+        -SLANT
+    };
     let chained = |cr: &Context, icon: fn(&Context, f64, f64, u32), text: &str, fill: u32, x: &mut f64| {
         let tw = width(&layout, &font, text);
-        let seg = tw + 2.0 * pad + 2.0 * SLANT + 18.0;
+        let iw = 14.0 * k + 4.0;
+        let seg = tw + 2.0 * pad + 2.0 * SLANT + iw;
         segment(cr, (*x, y, seg, h), true, true, fill);
-        icon(cr, *x + SLANT + pad, y + h / 2.0, s.color("colors.bar_text"));
-        label(cr, &layout, &font, text, s.color("colors.bar_text"), *x + SLANT + pad + 18.0, (y, h));
+        let at = (*x + SLANT + pad, y + h / 2.0);
+        scaled(cr, k, at, || icon(cr, at.0, at.1, s.color("colors.bar_text")));
+        label(cr, &layout, &font, text, s.color("colors.bar_text"), *x + SLANT + pad + iw, (y, h));
         *x += seg - SLANT;
     };
     if s.flag("statusline.branch")
@@ -339,7 +363,7 @@ pub fn name_tag(cr: &Context, s: &Settings, r: Rect, name: &str, modified: bool,
         return;
     }
     let layout = pangocairo::functions::create_layout(cr);
-    let font = ui_font(s, focused);
+    let font = ui_font(s, "tiles.name_tag_size", focused);
     let text = if focused && modified { format!("{name} [+]") } else { name.to_string() };
     let tw = width(&layout, &font, &text);
     let colour = if focused { s.color("colors.focus") } else { s.color("colors.name_tag") };

@@ -107,8 +107,8 @@ local plugins = {
 
 -- Omarchy's current theme is a lazy.nvim spec list (LazyVim style): the colour scheme
 -- plugin(s), and LazyVim's opts naming the scheme.
-local function omarchy()
-  local file = vim.fn.expand("~/.local/state/omarchy/current/theme/neovim.lua")
+local function omarchy(file)
+  file = file or vim.fn.expand("~/.local/state/omarchy/current/theme/neovim.lua")
   if not vim.uv.fs_stat(file) then
     return {}, nil
   end
@@ -134,12 +134,15 @@ end
 
 --- Applies Omarchy's current theme now (VVIM calls this when Omarchy switches theme or
 --- the palette button turns following on). Like Omarchy's own hot reload: the theme
---- plugin's modules are reloaded so its setup() takes the new colours.
-function M.apply_omarchy()
-  local specs, scheme = omarchy()
+--- plugin's modules are reloaded so its setup() takes the new colours. `file`: another
+--- theme's neovim.lua (a theme picked in VVIM) instead of the current one.
+function M.apply_omarchy(file)
+  local specs, scheme = omarchy(file)
   local ok, Config = pcall(require, "lazy.core.config")
   vim.cmd("highlight clear")
-  vim.o.background = "dark"
+  local r, g, b = require("vvim.theme").colors.bg:match("#(%x%x)(%x%x)(%x%x)")
+  local light = r and (tonumber(r, 16) + tonumber(g, 16) + tonumber(b, 16)) > 3 * 128
+  vim.o.background = light and "light" or "dark"
   local missing = {}
   for _, s in ipairs(specs) do
     local name = plugin_name(s)
@@ -155,9 +158,12 @@ function M.apply_omarchy()
       vim.fn.system(cmd)
     end
     if plugin and plugin._.installed or (dir and vim.uv.fs_stat(dir)) then
-      require("lazy.core.util").walkmods(dir .. "/lua", function(mod)
-        package.loaded[mod] = nil
-      end)
+      local has_util, Util = pcall(require, "lazy.core.util")
+      if has_util then
+        Util.walkmods(dir .. "/lua", function(mod)
+          package.loaded[mod] = nil
+        end)
+      end
       if plugin then
         require("lazy").load({ plugins = { name } })
       else

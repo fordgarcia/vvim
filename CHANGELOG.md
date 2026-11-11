@@ -1,5 +1,23 @@
 # Changelog
 
+## VVIM 0.7.0-alpha.18 (2026-11-11): Vim keys optional, zen mode, sizes per part, full Omarchy themes
+
+- **New: Vim keys can be turned off** (settings → editor → Vim keys, also on the first-start page). VVIM then has no modes: you always type, Ctrl+S saves, Ctrl+Z / Ctrl+Y undo / redo, Ctrl+A selects all, Ctrl+F finds, Shift+arrows or a mouse drag select (typing replaces the selection), Ctrl+C / X / V copy, cut and paste. The mode block leaves the statusline.
+- **New: zen mode (Alt+Shift+Z).** Hides the top bar, statusline, message line, name tags and file tree; Alt+Shift+Z again brings them back. Also a setting (bars → zen mode).
+- **New: text and icon sizes per part.** The top bar, statusline, file tree, name tags and popups each have their own text size (0 = the interface size, as before), and the top bar, statusline and tree have an icon size.
+- **New: Omarchy themes in full.** Picking an `omarchy/<name>` theme now also colours the code with that theme's own Neovim colour scheme (fetched once on first use), not only the window.
+- **New: Alt+N opens a new workspace.** The welcome line now reads `Alt+F file · Alt+D folder · Alt+N workspace · Alt+B tree · Alt+K keys`.
+- **README:** "Why VVIM" lists what VVIM is for; planned parts are marked *coming*.
+
+## VVIM 0.7.0-alpha.17 (2026-11-11): README
+
+- **README:** new "Why VVIM" section (what it adds to Neovim, and its purpose), a themes gallery, and every screenshot retaken at 1920 × 1080 (a 1536 × 864 window at 125 %). The main picture no longer shows the file tree.
+- **Planned:** tiles pushed off-screen by a layout (niri) will peek in from the window's edge, so an overflowed terminal or file is never invisible.
+
+## VVIM 0.7.0-alpha.16 (2026-11-11): smooth scrolling on scaled displays
+
+- **Fixed: scrolling still lagged on scaled displays (e.g. 125 %).** VVIM drew the text at 200 % and the window shrank it to 125 % on every frame, which took about 60 ms a frame. The text is now drawn at the display's own scale, so a frame takes about 1 ms and scrolling and the glide are smooth. Text is also sharper there.
+
 ## VVIM 0.7.0-alpha.15 (2026-11-11): launch configs, tests
 
 - **New: launch configs (Alt+L).** Pick a configuration from the workspace folder's `.vscode/launch.json` (comments and trailing commas are fine); Alt+R and F5 then run or debug that program with its arguments, environment and working folder, in this workspace. Pick "the focused file" to go back.

@@ -134,6 +134,8 @@ struct App {
     gliding: bool,
     /// `editor.relative_numbers` as last pushed to Neovim.
     rel_sent: Option<bool>,
+    /// The last `editor.vim_keys` sent to Neovim, negated (`vvim.modeless`).
+    modeless_sent: Option<bool>,
     /// A VVIM message (config errors, failed commands) shown on the message line.
     notice: Option<String>,
     /// Clickable parts of the chrome, from the last draw.
@@ -235,17 +237,31 @@ fn font(s: &Settings) -> pango::FontDescription {
     pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("code.size")))
 }
 
+/// The display's real scale (`scale_factor` rounds 1.25 up to 2); whole until it is shown.
+fn scale(area: &gtk4::DrawingArea) -> f64 {
+    area.native().and_then(|n| n.surface()).map_or(area.scale_factor() as f64, |s| s.scale())
+}
+
 impl App {
     fn gap(&self) -> f64 {
         self.settings.num("tiles.gap")
     }
 
     fn message_h(&self) -> f64 {
-        if self.settings.flag("message_line") { self.painter.cell.1 } else { 0.0 }
+        if self.settings.flag("message_line") && !self.zen() { self.painter.cell.1 } else { 0.0 }
+    }
+
+    /// Zen mode hides the bars, name tags and tree.
+    fn zen(&self) -> bool {
+        self.settings.flag("zen")
+    }
+
+    fn statusline(&self) -> &str {
+        if self.zen() { "off" } else { self.settings.text("statusline.source") }
     }
 
     fn status_h(&self) -> f64 {
-        match self.settings.text("statusline.source") {
+        match self.statusline() {
             "vvim" => self.settings.num("statusline.height"),
             "nvim" => self.painter.cell.1,
             _ => 0.0,
@@ -253,12 +269,12 @@ impl App {
     }
 
     fn top_h(&self) -> f64 {
-        if self.settings.flag("topbar.show") { self.settings.num("topbar.height") } else { 0.0 }
+        if self.settings.flag("topbar.show") && !self.zen() { self.settings.num("topbar.height") } else { 0.0 }
     }
 
     /// The tree shows when open, unless this workspace has no folder yet.
     fn tree_shown(&self) -> bool {
-        self.tree_open.unwrap_or(false) && !self.nofolder
+        self.tree_open.unwrap_or(false) && !self.nofolder && !self.zen()
     }
 
     /// Left of the tiles: the tree panel and its 1px line.
@@ -382,7 +398,10 @@ impl App {
         });
         new.apply_theme(&themes::chrome_colours(&roles));
         let lua_roles = Value::Map(roles.iter().map(|(k, v)| ((*k).into(), format!("#{v:06x}").into())).collect());
-        self.rpc.call("nvim_exec_lua", vec!["require('vvim.theme').use(...)".into(), Value::Array(vec![lua_roles])]);
+        let following = new.flag("theme.omarchy");
+        // An Omarchy theme brings its own Neovim colour scheme for the code (its neovim.lua).
+        let scheme = if following { Value::Nil } else { themes::omarchy_file(new.text("theme"), "neovim.lua").map_or(Value::Nil, |p| p.to_string_lossy().into_owned().into()) };
+        self.rpc.call("nvim_exec_lua", vec!["require('vvim.theme').use(...)".into(), Value::Array(vec![lua_roles, scheme, following.into()])]);
         if self.tree_open.is_none() {
             self.tree_open = Some(new.flag("tree.open"));
         }
@@ -398,14 +417,14 @@ impl App {
         let font_keys = ["code.font", "code.size", "code.line_height"];
         let font_changed = font_keys.iter().any(|k| format!("{:?}", new.text_or_num(k)) != format!("{:?}", self.settings.text_or_num(k)));
         let kind = layout_kind(new.text("layout"));
-        let statusline = new.text("statusline.source").to_string();
-        let message_line = new.flag("message_line");
         self.settings = new;
+        let statusline = self.statusline().to_string();
+        let message_line = self.settings.flag("message_line") && !self.zen();
         let omarchy = self.settings.flag("theme.omarchy").then(omarchy_colours).flatten();
         let (fg, bg) = omarchy.unwrap_or((self.settings.color("colors.fg"), self.settings.color("colors.bg")));
         self.screen.set_fallback(fg, bg);
         if font_changed {
-            self.painter = Painter::new(&self.area.pango_context(), font(&self.settings), self.settings.num("code.line_height"), self.area.scale_factor());
+            self.painter = Painter::new(&self.area.pango_context(), font(&self.settings), self.settings.num("code.line_height"), scale(&self.area));
             self.asked.clear();
             for g in self.screen.grids.values_mut() {
                 g.dirty.fill(true);
@@ -417,7 +436,7 @@ impl App {
         }
         // VVIM's statusline already shows the mode and position, its top bar the tabpages.
         let own = if statusline == "nvim" { "laststatus=3 showmode ruler" } else { "laststatus=0 noshowmode noruler" };
-        let tabline = if self.settings.flag("topbar.show") { 0 } else { 1 };
+        let tabline = if self.settings.flag("topbar.show") || self.zen() { 0 } else { 1 };
         self.rpc.command(&format!("set {own} cmdheight={} showtabline={tabline} shortmess+=I fillchars+=eob:\\ ", u8::from(message_line)));
         // Only a change (or turning it on at start) touches the windows, so a config's own
         // relativenumber stays.
@@ -431,6 +450,11 @@ impl App {
             );
         }
         self.rel_sent = Some(rel);
+        let modeless = !self.settings.flag("editor.vim_keys");
+        if self.modeless_sent.map_or(modeless, |sent| sent != modeless) {
+            self.lua("local ok, v = pcall(require, 'vvim') if ok then v.modeless(...) end", vec![modeless.into()]);
+        }
+        self.modeless_sent = Some(modeless);
         if font_changed {
             self.resize_outer();
         }
@@ -731,6 +755,14 @@ impl App {
             }
             "close_workspace" => self.lua("if #vim.api.nvim_list_tabpages() > 1 then vim.cmd('tabclose') else vim.cmd('confirm qa') end", vec![]),
             "wrap" => self.rpc.command("setlocal wrap!"),
+            "zen" => {
+                let on = !self.settings.flag("zen");
+                if self.save_state("zen", Val::Bool(on)) {
+                    self.apply_settings(self.settings.clone());
+                } else {
+                    self.notice = Some("zen is set in vvim.lua, locked here".into());
+                }
+            }
             "copy" => {
                 let lua = "local m = vim.fn.mode() if m ~= 'v' and m ~= 'V' and m ~= '\\22' then return vim.NIL end \
                     local text = table.concat(vim.fn.getregion(vim.fn.getpos('v'), vim.fn.getpos('.'), { type = m }), '\\n') \
@@ -901,6 +933,21 @@ impl App {
         self.painter.paint(cr, grid, x, y);
     }
 
+    /// Repaints at the window's new scale; the cell may change with it, so the grids follow.
+    fn rescale(&mut self, scale: f64) {
+        if self.painter.scale == scale {
+            return;
+        }
+        self.painter = Painter::new(&self.area.pango_context(), font(&self.settings), self.settings.num("code.line_height"), scale);
+        for g in self.screen.grids.values_mut() {
+            g.dirty.fill(true);
+        }
+        self.painter.update(&mut self.screen);
+        self.resize_outer();
+        self.relayout();
+        self.area.queue_draw();
+    }
+
     /// Redraws every frame (~120 Hz) while a scroll glides.
     fn keep_gliding(&mut self) {
         if self.gliding || !self.painter.gliding() {
@@ -1008,7 +1055,7 @@ impl App {
                     }
                 }
             }
-            if s.flag("tiles.name_tags") && rects.len() > 1 {
+            if s.flag("tiles.name_tags") && !self.zen() && rects.len() > 1 {
                 chrome::name_tag(cr, s, *r, &Self::tag(&info), info.modified, focused == Some(grid));
             }
             let _ = cr.restore();
@@ -1035,12 +1082,12 @@ impl App {
             let _ = cr.restore();
         };
         let line_y = h - self.message_h();
-        match s.text("statusline.source") {
+        match self.statusline() {
             "nvim" if laststatus == 3 => outer_row(cmdheight + 1, line_y - ch),
             "vvim" => chrome::statusline(cr, s, &self.status(), line_y - self.status_h(), w),
             _ => {}
         }
-        if s.flag("message_line") || commandline {
+        if (s.flag("message_line") && !self.zen()) || commandline {
             render::rgb(cr, self.screen.bg);
             cr.rectangle(0.0, h - ch, w, ch);
             let _ = cr.fill();
@@ -1074,7 +1121,7 @@ impl App {
         }
 
         let mut hits = Vec::new();
-        if s.flag("topbar.show") {
+        if s.flag("topbar.show") && !self.zen() {
             let names: Vec<String> = self.workspaces.iter().map(|ws| self.tab_names.iter().find(|t| t.0 == ws.tab).map_or_else(String::new, |t| t.1.clone())).collect();
             let order: Vec<String> = self.tab_names.iter().map(|t| t.1.clone()).collect();
             let current = self.tab_names.iter().position(|t| t.0 == self.ws().tab).unwrap_or(self.current);
@@ -1097,7 +1144,7 @@ impl App {
             let backdrop = self.screen.grids.get(&1).zip(self.screen.grids.get(&grid)).is_some_and(|(o, g)| g.w >= o.w && g.h + 1 >= o.h);
             if let Some((x, y)) = self.origin(grid, &rects)
                 && let Some(surface) = self.painter.surface(grid)
-                && cr.set_source_surface(surface, x, y).is_ok()
+                && cr.set_source_surface(surface, self.painter.snap(x), self.painter.snap(y)).is_ok()
             {
                 let _ = cr.paint_with_alpha(if backdrop { 0.5 } else { 1.0 });
             }
@@ -1122,7 +1169,9 @@ impl App {
     }
 
     fn snapshot(&mut self, path: &str) -> Result<(), String> {
-        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, self.size.0 as i32, self.size.1 as i32).map_err(|e| e.to_string())?;
+        let k = self.painter.scale;
+        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, (self.size.0 * k).ceil() as i32, (self.size.1 * k).ceil() as i32).map_err(|e| e.to_string())?;
+        surface.set_device_scale(k, k);
         self.draw(&gtk4::cairo::Context::new(&surface).map_err(|e| e.to_string())?);
         let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
         surface.write_to_png(&mut file).map_err(|e| e.to_string())
@@ -1199,6 +1248,20 @@ fn run_script(mut steps: std::collections::VecDeque<String>) {
         }
         "action" => {
             with(|a| a.action(arg));
+        }
+        // Screenshots as a given display shows them (Broadway is 1× at its own size):
+        // `size:1536,864;scale:1.25` gives 1920×1080 PNGs.
+        "size" => {
+            if let Some((w, h)) = arg.split_once(',').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))) {
+                with(|a| {
+                    a.size = (w, h);
+                    a.resize_outer();
+                    a.relayout();
+                });
+            }
+        }
+        "scale" => {
+            with(|a| a.rescale(arg.parse().unwrap_or(1.0)));
         }
         "snapshot" => {
             let result = with(|a| a.snapshot(arg));
@@ -2216,7 +2279,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
         }
     };
     let settings = Settings::default();
-    let painter = Painter::new(&area.pango_context(), font(&settings), settings.num("code.line_height"), area.scale_factor());
+    let painter = Painter::new(&area.pango_context(), font(&settings), settings.num("code.line_height"), scale(&area));
     let first = Workspace { tab: 0, layout: Layout::new(layout_kind(settings.text("layout")), 0.5), tiles: HashMap::new() };
     let state_file = xdg("XDG_STATE_HOME", ".local/state").join("vvim/state.lua");
     let state = App {
@@ -2245,6 +2308,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
         pngs: HashMap::new(),
         cell_sent: (0.0, 0.0),
         rel_sent: None,
+        modeless_sent: None,
         debug: debug::Debug::default(),
         launch_pick: HashMap::new(),
         launch_shown: Vec::new(),
@@ -2302,19 +2366,12 @@ fn build(app: &gtk4::Application, args: &[String]) {
             a.relayout();
         });
     });
-    area.connect_scale_factor_notify(|area| {
-        let scale = area.scale_factor();
-        with(|a| {
-            if a.painter.scale != scale {
-                let s = a.settings.clone();
-                a.painter = Painter::new(&a.area.pango_context(), font(&s), s.num("code.line_height"), scale);
-                for g in a.screen.grids.values_mut() {
-                    g.dirty.fill(true);
-                }
-                a.painter.update(&mut a.screen);
-                a.area.queue_draw();
-            }
-        });
+    // The window's own scale (1.25…) is known once it is shown, and changes with the monitor.
+    area.connect_realize(|area| {
+        if let Some(surface) = area.native().and_then(|n| n.surface()) {
+            surface.connect_scale_notify(|_| with(|a| a.rescale(scale(&a.area))).unwrap_or(()));
+        }
+        with(|a| a.rescale(scale(&a.area)));
     });
     let keys = gtk4::EventControllerKey::new();
     keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.key(key, state)).unwrap_or(false)));

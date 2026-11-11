@@ -17,7 +17,9 @@ pub struct Painter {
     /// Cell width and height in px.
     pub cell: (f64, f64),
     pub font: pango::FontDescription,
-    pub scale: i32,
+    /// Device pixels per px: the display's real scale (1.25…), so placing a surface on
+    /// the window copies pixels instead of resampling them every frame.
+    pub scale: f64,
     /// Top of the text inside a cell (centres the font's line in the taller cell).
     text_y: f64,
     surfaces: HashMap<u64, ImageSurface>,
@@ -59,8 +61,10 @@ pub fn metrics(context: &pango::Context, font: &pango::FontDescription, line_hei
 }
 
 impl Painter {
-    pub fn new(context: &pango::Context, font: pango::FontDescription, line_height: f64, scale: i32) -> Painter {
-        let (cell, text_y) = metrics(context, &font, line_height);
+    pub fn new(context: &pango::Context, font: pango::FontDescription, line_height: f64, scale: f64) -> Painter {
+        let ((cw, ch), text_y) = metrics(context, &font, line_height);
+        // Rows on whole device pixels: a scroll's shifted rows then stay sharp.
+        let cell = (cw, (ch * scale).round() / scale);
         Painter { cell, font, scale, text_y, surfaces: HashMap::new(), glide_ms: 0.0, glides: HashMap::new() }
     }
 
@@ -71,11 +75,12 @@ impl Painter {
     /// Places `grid`'s surface at `(x, y)`, mid-glide where it scrolled.
     pub fn paint(&self, cr: &Context, grid: u64, x: f64, y: f64) {
         let Some(surface) = self.surfaces.get(&grid) else { return };
+        let (x, y) = (self.snap(x), self.snap(y));
         if cr.set_source_surface(surface, x, y).is_ok() {
             let _ = cr.paint();
         }
         let Some(g) = self.glides.get(&grid) else { return };
-        let off = g.offset();
+        let off = self.snap(g.offset());
         if off.abs() < 0.5 {
             return;
         }
@@ -95,6 +100,11 @@ impl Painter {
         let _ = cr.restore();
     }
 
+    /// `v` on a whole device pixel: off it, cairo resamples the whole surface (slow).
+    pub fn snap(&self, v: f64) -> f64 {
+        (v * self.scale).round() / self.scale
+    }
+
     /// How far `grid`'s picture is from its place (the cursor rides along).
     pub fn glide_offset(&self, grid: u64) -> f64 {
         self.glides.get(&grid).map_or(0.0, Glide::offset)
@@ -110,7 +120,7 @@ impl Painter {
     /// starts a glide from what is on screen now.
     fn shift(&mut self, id: u64, s: &Scroll, glide: bool) {
         let (cw, ch) = self.cell;
-        let scale = self.scale.max(1) as f64;
+        let scale = self.scale;
         let n = s.rows.unsigned_abs() as usize;
         let span = s.bot.saturating_sub(s.top);
         if n == 0 || n >= span || s.right <= s.left {
@@ -157,17 +167,17 @@ impl Painter {
         self.surfaces.retain(|g, _| grids.contains_key(g));
         self.glides.retain(|g, _| grids.contains_key(g));
         let (cw, ch) = self.cell;
-        let scale = self.scale.max(1);
+        let scale = self.scale;
         for (&id, grid) in grids.iter_mut() {
             let scrolls = std::mem::take(&mut grid.scrolls);
             if !grid.dirty.iter().any(|&d| d) && scrolls.is_empty() {
                 continue;
             }
-            let (pw, ph) = (((grid.w as f64 * cw) * scale as f64).ceil() as i32, ((grid.h as f64 * ch) * scale as f64).ceil() as i32);
+            let (pw, ph) = ((grid.w as f64 * cw * scale).ceil() as i32, (grid.h as f64 * ch * scale).ceil() as i32);
             let fits = self.surfaces.get(&id).is_some_and(|s| s.width() == pw.max(1) && s.height() == ph.max(1));
             if !fits {
                 let Ok(surface) = ImageSurface::create(cairo::Format::Rgb24, pw.max(1), ph.max(1)) else { continue };
-                surface.set_device_scale(scale as f64, scale as f64);
+                surface.set_device_scale(scale, scale);
                 // Rounding up leaves a sliver past the last cell: give it the background.
                 if let Ok(cr) = Context::new(&surface) {
                     rgb(&cr, *bg);
@@ -335,27 +345,31 @@ mod tests {
         s.data().unwrap().to_vec()
     }
 
-    /// A scroll shifts the painted rows; the result must equal painting the moved cells anew.
+    /// A scroll shifts the painted rows; the result must equal painting the moved cells anew,
+    /// on whole and fractional displays alike.
     #[test]
     fn a_shifted_scroll_matches_a_full_repaint() {
         let context = pangocairo::FontMap::default().create_context();
         let font = pango::FontDescription::from_string("monospace 12px");
-        let mut painter = Painter::new(&context, font.clone(), 1.5, 1);
-        let mut screen = Screen::new();
-        screen.apply(&[ev("grid_resize", vec![2.into(), 6.into(), 5.into()])]);
-        for (r, t) in ["aaaa", "bbbb", "cccc", "dddd", "eeee"].iter().enumerate() {
-            screen.apply(&[line(r as u64, t)]);
+        for scale in [1.0, 1.25] {
+            let mut painter = Painter::new(&context, font.clone(), 1.5, scale);
+            let mut screen = Screen::new();
+            screen.apply(&[ev("grid_resize", vec![2.into(), 6.into(), 5.into()])]);
+            for (r, t) in ["aaaa", "bbbb", "cccc", "dddd", "eeee"].iter().enumerate() {
+                screen.apply(&[line(r as u64, t)]);
+            }
+            painter.update(&mut screen);
+            // Down one row (an odd one lands between device pixels unless rows are snapped),
+            // then Neovim fills the row that came in.
+            screen.apply(&[ev("grid_scroll", vec![2.into(), 0.into(), 5.into(), 0.into(), 6.into(), 1.into(), 0.into()]), line(4, "ffff")]);
+            painter.update(&mut screen);
+            let shifted = pixels(&mut painter);
+            for g in screen.grids.values_mut() {
+                g.dirty.fill(true);
+            }
+            let mut fresh = Painter::new(&context, font.clone(), 1.5, scale);
+            fresh.update(&mut screen);
+            assert!(shifted == pixels(&mut fresh), "shifted pixels differ from a repaint at {scale}x");
         }
-        painter.update(&mut screen);
-        // Down two rows, then Neovim fills the two rows that came in.
-        screen.apply(&[ev("grid_scroll", vec![2.into(), 0.into(), 5.into(), 0.into(), 6.into(), 2.into(), 0.into()]), line(3, "ffff"), line(4, "gggg")]);
-        painter.update(&mut screen);
-        let shifted = pixels(&mut painter);
-        for g in screen.grids.values_mut() {
-            g.dirty.fill(true);
-        }
-        let mut fresh = Painter::new(&context, font, 1.5, 1);
-        fresh.update(&mut screen);
-        assert!(shifted == pixels(&mut fresh), "shifted pixels differ from a repaint");
     }
 }

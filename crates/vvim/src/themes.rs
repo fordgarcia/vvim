@@ -166,10 +166,9 @@ pub fn load(name: &str, themes_dir: &Path) -> Result<Roles, String> {
     if name == "bbs" {
         return Ok(bbs());
     }
-    let omarchy = name.strip_prefix("omarchy/").filter(|n| !n.contains('/'));
     let text = match BUILT_IN.iter().find(|(n, _)| *n == name) {
         Some((_, text)) => text.to_string(),
-        None if omarchy.is_some() => omarchy_dirs().iter().find_map(|d| std::fs::read_to_string(d.join(omarchy?).join("colors.toml")).ok()).ok_or_else(|| format!("theme {name}: Omarchy has no such theme"))?,
+        None if name.starts_with("omarchy/") => omarchy_file(name, "colors.toml").and_then(|p| std::fs::read_to_string(p).ok()).ok_or_else(|| format!("theme {name}: Omarchy has no such theme"))?,
         None => std::fs::read_to_string(themes_dir.join(format!("{name}.txt"))).map_err(|_| format!("theme {name}: no such theme (built in: bbs, {})", names().join(", ")))?,
     };
     roles(&parse(&text)).ok_or_else(|| format!("theme {name}: needs Everforest (bg0, fg, red…) or ANSI (Background, Red…) colour names"))
@@ -188,6 +187,12 @@ pub fn all(themes_dir: &Path) -> Vec<String> {
     omarchy.dedup();
     out.extend(omarchy);
     out
+}
+
+/// A file of the installed Omarchy theme `omarchy/<name>`, the user's own copy first.
+pub fn omarchy_file(name: &str, file: &str) -> Option<PathBuf> {
+    let theme = name.strip_prefix("omarchy/").filter(|n| !n.contains('/'))?;
+    omarchy_dirs().into_iter().map(|d| d.join(theme).join(file)).find(|p| p.is_file())
 }
 
 /// Where Omarchy keeps themes, the user's own first.

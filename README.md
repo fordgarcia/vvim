@@ -5,13 +5,13 @@
 **versatile vim: real Neovim in a tiling, riceable window**
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-6B9E63)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.7.0--alpha.15-B9A05E)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.7.0--alpha.17-B9A05E)](CHANGELOG.md)
 [![Neovim](https://img.shields.io/badge/Neovim-%E2%89%A5%200.10-4C827D?logo=neovim&logoColor=white)](https://neovim.io)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20GTK%204-B06482)](#installation)
 
-[Features](#features) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Roadmap](#roadmap)
+[Why VVIM](#why-vvim) · [Features](#features) · [Themes](#themes) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Roadmap](#roadmap)
 
-![VVIM: the welcome page with the file tree open](docs/screenshots/welcome.png)
+![VVIM: the welcome page](docs/screenshots/welcome.png)
 
 </div>
 
@@ -20,11 +20,49 @@ workspaces, a file tree, a statusline, popups. Your Vim keys, lazy.nvim and plug
 unchanged; VVIM adds tiling-window-manager keys on Alt, notebooks, a debugger, and a
 look you can change down to every colour.
 
+## Why VVIM
+
+1. **Easy to learn, plug and play.** A first-start setup page, a ready-made Neovim config
+   (LSP, completion, treesitter, git signs) and Alt+K listing every key.
+2. **Customizable down to every part.** Each visible part has a setting to show or hide it,
+   with its own text and icon size; **zen mode** (Alt+Shift+Z) hides everything but your
+   code. *Coming:* arranging the bars and panels by drag and drop.
+3. **Vim keys optional, mouse throughout.** Turn Vim keys off (settings → editor) and VVIM
+   behaves like any editor: no modes, Ctrl+S / Ctrl+Z / Ctrl+C / Ctrl+V, Shift+arrows to
+   select. Click, drag gaps to resize, Alt+drag tiles, right-click for menus.
+4. **A plugin manager in the settings** (lazy.nvim underneath). *Coming:* importing VS Code
+   themes and snippets, and matching your VS Code extensions to Neovim plugins.
+5. **Rices and themes from others.** Every installed Omarchy theme works, code colours
+   included. *Coming:* importing other people's rices (layout, look, plugins) in one step.
+6. **Take your setup anywhere.** *Coming:* exporting your plugins and rice for another
+   device or another person.
+7. **Workspaces like a tiling window manager:** Alt+1…0, each with its own folder, tree and
+   layout.
+
+Neovim is a superb editor, but in a terminal it owns only a grid of characters: splits,
+file trees, statuslines, pickers and pictures all have to be faked with text, one plugin
+at a time, and an IDE setup means weeks of config. VVIM keeps Neovim as the editor and
+gives it a real window:
+
+| | Neovim in a terminal | VVIM |
+|---|---|---|
+| Editing, keys, plugins | Neovim | **the same Neovim** (`nvim --embed`), your config works |
+| Windows | `Ctrl+W` splits | **tiles** in four tiling-WM layouts, moved with Alt keys or the mouse |
+| Projects | one `:cd` per tabpage | **workspaces**, each with its own folder, tree and layout |
+| Tree, pickers, statusline | plugins drawn in text | drawn by VVIM, one design, never in the way of your buffers |
+| Notebooks, plots | plugins + an image protocol | **built in**: `.ipynb` cells in Neovim, plots drawn under them |
+| Debugger, run, tests | nvim-dap etc. to configure | **built in**: F5, Alt+R, Alt+Shift+R work on first start |
+| Scrolling | jumps line by line | **smooth**, at your display's own scale |
+| Look | colourscheme + statusline plugin | **themes for the whole window**, follows Omarchy, a setting for every part |
+
+**Purpose:** an IDE for people who live in tiling window managers, keyboard-first but fine
+with the mouse. Vim keys stay Vim's (or off, if you prefer); everything VVIM adds is on Alt.
+
 ## Features
 
 - **Tiling, four ways:** grid, hyprland (dwindle), niri (scrolling columns) and vertical.
-  Drag a gap to resize, Alt+drag a tile to move it.
-- **Workspaces:** each is a Neovim tabpage with its own folder, tree and layout.
+  Drag a gap to resize, Alt+drag a tile to move it, Alt+Return for a terminal tile.
+- **Workspaces:** each is a Neovim tabpage with its own folder, tree and layout (Alt+1…0).
 - **File tree, pickers and popups:** find file, change folder, run output, keys list,
   right-click menus, all in one design (design 004, "BBS").
 - **Jupyter notebooks (`.ipynb`):** cells edited in Neovim, outputs and plots drawn under
@@ -35,8 +73,10 @@ look you can change down to every colour.
   project's virtualenv or Cargo project, or a `.vscode/launch.json` config (Alt+L).
 - **Tests (Alt+Shift+R):** pytest on the test at the cursor, the file or everything, with
   each failure's report; F8 goes to the next failure.
-- **Smooth scrolling**, themes (built-in, your own palette files, every Omarchy theme),
-  and a settings page where every visible part has a row.
+- **Zen mode** (Alt+Shift+Z), **Vim keys off** for a modeless editor, and per-part text
+  and icon sizes (top bar, statusline, tree, name tags, popups).
+- **Smooth scrolling**, a settings page where every visible part has a row, and a
+  ready-made Neovim config (lazy.nvim, treesitter, LSP via mason, completion, git signs).
 
 ## Screenshots
 
@@ -47,6 +87,18 @@ look you can change down to every colour.
 | ![niri](docs/screenshots/niri.png) | ![vertical](docs/screenshots/vertical.png) |
 | **notebook** | **debugger** |
 | ![notebook](docs/screenshots/notebook.png) | ![debugger](docs/screenshots/debug.png) |
+
+## Themes
+
+A theme colours the whole window: tiles, tree, bars, popups and Neovim's syntax. `bbs`
+(above) is the default; Alt+T previews the others live, and with Omarchy VVIM follows the
+system theme.
+
+| kanagawa-dragon | medium-everforest-dark |
+|---|---|
+| ![kanagawa-dragon](docs/screenshots/theme-kanagawa-dragon.png) | ![medium-everforest-dark](docs/screenshots/theme-medium-everforest-dark.png) |
+| **soft-everforest-light** | **base16-ocean** |
+| ![soft-everforest-light](docs/screenshots/theme-soft-everforest-light.png) | ![base16-ocean](docs/screenshots/theme-base16-ocean.png) |
 
 <details>
 <summary>Design mocks (design 004)</summary>
@@ -95,15 +147,17 @@ NVIM_APPNAME=nvim vvim   # VVIM on your existing Neovim config instead
 vvim --settings          # every setting with its default
 ```
 
-Vim keys are Neovim's. VVIM's own keys are on Alt (Alt+K lists them all):
+Vim keys are Neovim's (settings → editor → Vim keys turns them off). VVIM's own keys are
+on Alt (Alt+K lists them all):
 
 | Keys | Action |
 |---|---|
 | Alt+Return · Alt+W · Alt+S | terminal · close tile · split below |
 | Alt+arrows · Alt+Shift+arrows · Ctrl+Alt+Shift+arrows | focus · resize · move a tile |
 | Alt+Shift+V | next layout (grid, niri, hyprland, vertical) |
-| Alt+1…0 · Alt+Shift+W | workspaces · close workspace |
-| Alt+P / Alt+F · Alt+E · Alt+B · Alt+O | find file · open in a new tile · file tree · change folder |
+| Alt+1…0 · Alt+N · Alt+Shift+W | workspaces · new workspace · close workspace |
+| Alt+F / Alt+P · Alt+E · Alt+B · Alt+D / Alt+O | find file · open in a new tile · file tree · change folder |
+| Alt+Shift+Z | zen mode |
 | Alt+R · Alt+L | run the file · pick a `.vscode/launch.json` config for Alt+R and F5 |
 | Alt+Shift+R · F8 | run the test at the cursor / file / all (pytest) · next failure |
 | F5 · F9 · F10 / F11 / Shift+F11 · Shift+F5 | debug / continue · breakpoint · step over / into / out · stop |
@@ -140,14 +194,16 @@ require("vvim").setup({
   `~/.config/vvim/lua/plugins/`. Settings → plugins lists them, labelled **vvim** (the
   default set) or **lazy.nvim** (yours), with an on/off toggle.
 - **Themes:** `bbs` (design 004, default), `base16-ocean`, `kanagawa-dragon`,
-  `{hard,medium,soft}-everforest-{dark,light}`, every installed Omarchy theme, or
+  `{hard,medium,soft}-everforest-{dark,light}`, every installed Omarchy theme (with its
+  own Neovim colour scheme for the code), or
   `~/.config/vvim/themes/<name>.txt` (`name - #rrggbb` lines). Alt+T previews them.
 - **Python:** notebooks, Alt+R and the debugger use the folder's chosen Python,
   `$VIRTUAL_ENV`, or the nearest virtualenv, then `python3`.
 
 ## Roadmap
 
-Next: debugging notebook cells and tests, conditional breakpoints. See [docs/roadmap.md](docs/roadmap.md), the design in
+Next: debugging notebook cells and tests, conditional breakpoints, and tiles that peek in
+from the edge when a layout overflows. See [docs/roadmap.md](docs/roadmap.md), the design in
 [docs/design/design.md](docs/design/design.md) and the [changelog](CHANGELOG.md).
 
 ## License

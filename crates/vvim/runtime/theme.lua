@@ -28,12 +28,36 @@ local c = {
 M.colors = c
 
 --- VVIM sends the chosen theme's roles (`{ bg = "#0b0d0b", … }`); applied now if this
---- scheme is the one in use.
-function M.use(roles)
+--- scheme is the one in use. `scheme_file`: a picked Omarchy theme's neovim.lua, whose
+--- colour scheme then draws the code; `following`: Omarchy's current theme does.
+function M.use(roles, scheme_file, following)
   for k, v in pairs(roles) do
     c[k] = v
   end
-  if vim.g.colors_name == "vvim" then
+  if scheme_file == vim.NIL then
+    scheme_file = nil
+  end
+  local was = M.scheme_file
+  M.scheme_file = scheme_file
+  if following then
+    return
+  end
+  if scheme_file then
+    if scheme_file ~= was then
+      local function apply()
+        local ok, distro = pcall(require, "vvim.distro")
+        if ok then
+          distro.apply_omarchy(scheme_file)
+        end
+      end
+      -- At start the config (and lazy.nvim with it) hasn't loaded yet.
+      if vim.v.vim_did_enter == 1 then
+        apply()
+      else
+        vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = apply })
+      end
+    end
+  elseif vim.g.colors_name == "vvim" or was then
     M.load()
   end
 end

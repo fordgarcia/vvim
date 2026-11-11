@@ -467,7 +467,7 @@ impl App {
 pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> {
     let layout = pangocairo::functions::create_layout(cr);
     let (f, bold) = (crate::popup::font(s, false), crate::popup::font(s, true));
-    let row = (s.num("ui.size") * 1.8).round();
+    let row = (s.ui_px("popup.font_size") * 1.8).round();
     let pad = 14.0;
     let inner = r.w - 2.0 * pad;
     let mut hits = Vec::new();

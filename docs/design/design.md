@@ -196,6 +196,7 @@ Right (plain text, then one block):
 - Search hits: `#3a3a1a` background with `#e8ec9a` text. The current hit is an Acid Olive fill with Near Black text.
 - Empty lines after the end of the file: `~` in the `line` color.
 - **Mouse**: drag the 1px gap to resize; Alt+drag a tile to move it.
+- **Peek (planned)**: a tile pushed off-screen by its layout must never be invisible. In niri, the next and previous columns show a 32px strip at the window's edge, dimmed, with their name tag turned sideways; a small `+N` badge counts the tiles further out. Clicking the strip (or Alt+←/→) scrolls to it. vertical already peeks the next tile at the bottom; grid fits every tile and needs none. Why: users opened a terminal or file, it overflowed off-screen, and they didn't know it existed.
 
 ---
 

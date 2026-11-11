@@ -479,3 +479,54 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
     end)
   end,
 })
+
+-- Without Vim keys (editor.vim_keys off) Neovim never rests in normal mode: any return
+-- to it goes back to typing, and the usual editor shortcuts stand in for Vim's commands.
+local modeless_group, modeless_opts
+local modeless_maps = {
+  { "i", "<Esc>", "<Nop>" },
+  { "i", "<C-o>", "<Nop>" },
+  { "i", "<C-s>", "<Cmd>write<CR>" },
+  { "i", "<C-z>", "<Cmd>undo<CR>" },
+  { "i", "<C-y>", "<Cmd>redo<CR>" },
+  { "i", "<C-a>", "<Esc>gggH<C-o>G" },
+  { "i", "<C-f>", "<Esc>/" },
+  { "i", "<C-v>", "<C-r><C-o>+" },
+  { "s", "<C-c>", '<C-g>"+y' },
+  { "s", "<C-x>", '<C-g>"+d' },
+  { "s", "<C-v>", '<C-g>"+P' },
+}
+
+local function back_to_typing()
+  vim.schedule(function()
+    if vim.fn.mode() == "n" and vim.bo.buftype == "" and vim.bo.modifiable and not vim.bo.readonly then
+      vim.cmd.startinsert()
+    end
+  end)
+end
+
+function M.modeless(on)
+  if on == (modeless_group ~= nil) then
+    return
+  end
+  if not on then
+    vim.api.nvim_del_augroup_by_id(modeless_group)
+    modeless_group = nil
+    for _, m in ipairs(modeless_maps) do
+      pcall(vim.keymap.del, m[1], m[2])
+    end
+    vim.o.keymodel, vim.o.selectmode = modeless_opts[1], modeless_opts[2]
+    vim.cmd.stopinsert()
+    return
+  end
+  modeless_opts = { vim.o.keymodel, vim.o.selectmode }
+  -- Shift+arrows and mouse drags select, and typing replaces the selection.
+  vim.o.keymodel, vim.o.selectmode = "startsel,stopsel", "mouse,key"
+  for _, m in ipairs(modeless_maps) do
+    vim.keymap.set(m[1], m[2], m[3], { desc = "VVIM: without Vim keys" })
+  end
+  modeless_group = vim.api.nvim_create_augroup("vvim_modeless", {})
+  vim.api.nvim_create_autocmd("ModeChanged", { group = modeless_group, pattern = "*:n", callback = back_to_typing })
+  vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, { group = modeless_group, callback = back_to_typing })
+  back_to_typing()
+end

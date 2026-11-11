@@ -203,7 +203,7 @@ pub enum Hit {
 }
 
 fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px("tree.font_size")));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -261,8 +261,9 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> 
         if s.flag("tree.guides") {
             x += text(&layout, &font, &Tree::guides(row), s.color("colors.tree_guide"), x, y, row_h);
         }
-        icon(cr, s, &row.path, row.dir, row.open, x, y + row_h / 2.0);
-        x += 24.0;
+        let size = s.num("tree.icon_size");
+        crate::chrome::scaled(cr, size / 16.0, (x, y + row_h / 2.0), || icon(cr, s, &row.path, row.dir, row.open, x, y + row_h / 2.0));
+        x += size + 8.0;
         let label = row.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         let colour = if row.dir || selected { s.color("colors.fg") } else { s.color("colors.bar_text") };
         let _ = cr.save();

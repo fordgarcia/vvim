@@ -50,7 +50,7 @@ pub fn section(key: &str) -> &'static str {
     match key {
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
-        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" => "bars",
+        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
@@ -68,7 +68,17 @@ pub const DEFS: &[Def] = &[
     def("code.size", num(6.0, 48.0), "14", "code size", "px; Alt+= / Alt+- change it"),
     def("code.line_height", num(1.0, 3.0), "1.7", "line height", "times the code size"),
     def("ui.font", Kind::Text, "JetBrains Mono", "interface font", "bars and popups"),
-    def("ui.size", num(8.0, 32.0), "14", "interface size", "px"),
+    def("ui.size", num(8.0, 32.0), "14", "interface size", "px; the parts below set 0 to use it"),
+    def("topbar.font_size", num(0.0, 32.0), "0", "top bar text", "px; 0 = interface size"),
+    def("topbar.icon_size", num(8.0, 40.0), "16", "top bar icons", "px"),
+    def("statusline.font_size", num(0.0, 32.0), "0", "statusline text", "px; 0 = interface size"),
+    def("statusline.icon_size", num(8.0, 40.0), "16", "statusline icons", "px"),
+    def("tree.font_size", num(0.0, 32.0), "0", "tree text", "px; 0 = interface size"),
+    def("tree.icon_size", num(8.0, 40.0), "16", "tree icons", "px"),
+    def("tiles.name_tag_size", num(0.0, 32.0), "0", "name tag text", "px; 0 = interface size"),
+    def("popup.font_size", num(0.0, 32.0), "0", "popup text", "px (popups, settings, debug panel); 0 = interface size"),
+    def("zen", Kind::Bool, "false", "zen mode", "hides the top bar, statusline, message line, name tags and tree; Alt+Shift+Z toggles"),
+    def("editor.vim_keys", Kind::Bool, "true", "Vim keys", "off: no modes, you always type; Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+A all, Ctrl+F find, Shift+arrows or the mouse select, Ctrl+C/X/V"),
     def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
     def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),
     def("notebook.python", Kind::Text, "", "notebook Python", "runs the kernel (needs jupyter_client + ipykernel); empty: the Python Alt+R uses (chosen for the folder, $VIRTUAL_ENV, the nearest virtualenv, python3), the first with Jupyter"),
@@ -99,7 +109,7 @@ pub const DEFS: &[Def] = &[
     def("welcome.show", Kind::Bool, "true", "welcome", "art and hints in an empty tile"),
     def("welcome.quotes", Kind::Bool, "true", "quotes", "a quote under the art instead of \"versatile vim\", changing every few seconds"),
     def("welcome.quote_seconds", num(3.0, 600.0), "10", "quote time", "seconds each quote shows"),
-    def("welcome.hint", Kind::Text, "nothing open · Alt+P file · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
+    def("welcome.hint", Kind::Text, "Alt+F file · Alt+D folder · Alt+N workspace · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
     def("motion.smooth_scroll", num(0.0, 400.0), "120", "smooth scroll", "ms a scroll glides into place; 0 = off; off when the system asks for reduced motion"),
     def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
     def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
@@ -192,6 +202,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "f", "files"),
     ("alt", "s", "split"),
     ("alt", "z", "wrap"),
+    ("alt+shift", "z", "zen"),
     ("alt+shift", "v", "next_layout"),
     ("alt", "c", "copy"),
     ("alt", "v", "paste"),
@@ -219,6 +230,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "p", "files"),
     ("alt", "o", "folder"),
     ("alt", "d", "folder"),
+    ("alt", "n", "new_workspace"),
     ("alt", "k", "keys"),
     ("alt", "r", "run"),
     ("alt", "l", "launch"),
@@ -244,7 +256,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
-    "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "next_layout", "themes",
+    "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "next_layout", "themes",
     "config_workspace", "hover", "quit", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
 ];
 
@@ -408,6 +420,12 @@ impl Settings {
             off.push(name);
         }
         Val::Text(off.join(","))
+    }
+
+    /// A part's own interface size, or `ui.size` when it is 0.
+    pub fn ui_px(&self, key: &str) -> f64 {
+        let v = self.num(key);
+        if v > 0.0 { v } else { self.num("ui.size") }
     }
 
     pub fn flag(&self, key: &str) -> bool {
