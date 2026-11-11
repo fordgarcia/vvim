@@ -1,5 +1,18 @@
 # Changelog
 
+## VVIM 0.7.0-alpha.15 (2026-11-11): launch configs, tests
+
+- **New: launch configs (Alt+L).** Pick a configuration from the workspace folder's `.vscode/launch.json` (comments and trailing commas are fine); Alt+R and F5 then run or debug that program with its arguments, environment and working folder, in this workspace. Pick "the focused file" to go back.
+- **New: tests (Alt+Shift+R).** Runs pytest on the test at the cursor, else the focused test file, else everything, with the same Python as Alt+R. A popup lists each test (✓ ✗ ○) with the selected failure's report; Enter goes to where it failed, r runs again. **F8** goes to the next failure, with the popup open or closed. Needs pytest (`pip install pytest`).
+
+## VVIM 0.7.0-alpha.14 (2026-11-11): smooth scrolling, no scroll lag
+
+- **New: smooth scrolling.** A scroll glides into place (120 ms, eased; the cursor moves with it). Setting: motion → smooth scroll (ms, 0 = off); off when the system asks for reduced motion.
+- **Fixed: scrolling lagged.** Each scroll step repainted the whole tile's text; now the picture moves and only the rows that came in are drawn.
+- **Fixed:** a terminal's text touched the tile's edges; terminals now have side padding (Settings → layout → terminal padding).
+- **Changed:** the settings page has no dotted lines between settings.
+- **Changed:** the README has a new layout, with the welcome page and its file tree up front.
+
 ## VVIM 0.7.0-alpha.13 (2026-11-11): debugger
 
 - **New: debugging.** F9 sets a breakpoint (a dot that moves with your edits), F5 starts the debugger on the focused file (or continues), F10 / F11 / Shift+F11 step over / into / out, Shift+F5 stops (press again to hide the panel). A panel on the right shows where the program is, the call stack (click a frame to go there), the variables (click to open; the wheel scrolls) and the output; the paused line is marked in the code. Python runs with debugpy from the same Python as Alt+R (`pip install debugpy`, or `python-debugpy`); C, C++ and Rust with gdb; JavaScript and TypeScript with js-debug. Setting: debug → debug panel width.

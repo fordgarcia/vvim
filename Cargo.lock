@@ -706,23 +706,28 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 
 [[package]]
 name = "vvim"
-version = "0.7.0-alpha.13"
+version = "0.7.0-alpha.15"
 dependencies = [
  "cairo-rs",
  "gtk4",
+ "libc",
  "pangocairo",
  "rmpv",
+ "serde_json",
  "vvim-core",
  "vvim-dap",
 ]
 
 [[package]]
 name = "vvim-core"
-version = "0.7.0-alpha.13"
+version = "0.7.0-alpha.15"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "vvim-dap"
-version = "0.7.0-alpha.13"
+version = "0.7.0-alpha.15"
 dependencies = [
  "libc",
  "serde_json",

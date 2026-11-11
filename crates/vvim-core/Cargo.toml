@@ -8,3 +8,4 @@ description = "VVIM's display-independent model: tile layouts and run plans"
 publish = false
 
 [dependencies]
+serde_json = "1"

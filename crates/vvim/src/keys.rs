@@ -20,6 +20,11 @@ pub fn name(key: gdk::Key) -> String {
     key.name().map(|n| n.to_lowercase()).unwrap_or_default()
 }
 
+/// F1…F35 (GDK names `f1`…): VVIM's when bound, even without a modifier.
+pub fn is_function(name: &str) -> bool {
+    name.len() > 1 && name.starts_with('f') && name[1..].parse::<u8>().is_ok()
+}
+
 pub fn nvim(key: gdk::Key, state: gdk::ModifierType) -> Option<String> {
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
     let alt = state.contains(gdk::ModifierType::ALT_MASK);

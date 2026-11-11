@@ -42,6 +42,10 @@ pub enum Outcome {
     Folder(PathBuf, bool),
     /// Settings page: save this value to state.lua and apply it.
     Set(&'static str, crate::settings::Val),
+    /// Tests popup: go to this file and 1-based line.
+    OpenAt(PathBuf, u32),
+    /// Tests popup: run the same tests again.
+    TestAgain,
 }
 
 pub enum Popup {
@@ -52,6 +56,13 @@ pub enum Popup {
     Run(Run),
     Menu(Menu),
     Themes(Themes),
+    /// Its data stays in `App::tests`, so F8 works after it closes.
+    Tests,
+}
+
+/// The code font at the interface size (output in popups).
+pub(crate) fn code_font(s: &Settings) -> pango::FontDescription {
+    pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")))
 }
 
 pub(crate) fn font(s: &Settings, bold: bool) -> pango::FontDescription {
@@ -115,7 +126,7 @@ pub fn frame_rect(w: f64, top: f64, bottom: f64) -> Rect {
 }
 
 /// Header contents: the tag, extra tags (the run's exit code), context text, the key.
-pub struct Header<'a> {
+pub(crate) struct Header<'a> {
     pub tag: &'a str,
     pub tag_colour: u32,
     pub extra: &'a [(String, u32)],
@@ -125,7 +136,7 @@ pub struct Header<'a> {
 
 /// Dims what's behind, draws the frame, header and footer; returns the body's rect.
 /// Footer items are `(key, action)`; the last one sits on the right (`Esc close`).
-fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
+pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
     let bg = s.color("colors.popup_bg");
     let (rr, gg, bb) = (((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0);
     cr.set_source_rgba(rr * 0.5, gg * 0.5, bb * 0.5, 1.0 - s.num("popup.dim"));
@@ -348,6 +359,9 @@ fn describe(action: &str) -> (&'static str, String) {
         "files" => ("files", "find file"),
         "folder" => ("files", "change this workspace's folder"),
         "run" => ("run", "run file / run again"),
+        "launch" => ("run", "pick what Alt+R and F5 launch (.vscode/launch.json)"),
+        "test" => ("run", "run the test at the cursor / the file / all (pytest)"),
+        "next_failure" => ("run", "go to the next failed test"),
         "keys" => ("view", "this list"),
         "settings" => ("view", "settings"),
         "toggle_omarchy" => ("view", "follow Omarchy's theme"),
@@ -688,7 +702,7 @@ impl Files {
                 }
             }
             boxed(cr, s, preview, &format!("{}:1", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())), Some(&format!("{count} lines")));
-            let code = pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")));
+            let code = code_font(s);
             let line_h = 28.0;
             let _ = cr.save();
             cr.rectangle(preview.x + 1.0, preview.y + 1.0, preview.w - 2.0, preview.h - 2.0);
@@ -1341,15 +1355,6 @@ impl SettingsPage {
             };
             let _ = cr.pop_group_to_source();
             let _ = cr.paint_with_alpha(if locked { 0.6 } else { 1.0 });
-            if i + 1 < rows.len() {
-                rgb(cr, s.color("colors.box"));
-                cr.set_dash(&[2.0, 3.0], 0.0);
-                cr.set_line_width(1.0);
-                cr.move_to(rr.x, rr.y + rr.h - 0.5);
-                cr.line_to(rr.x + rr.w, rr.y + rr.h - 0.5);
-                let _ = cr.stroke();
-                cr.set_dash(&[], 0.0);
-            }
             hits.push((rr, SettingsHit::Row(i)));
             hits.push((control, SettingsHit::Control(i)));
         }
@@ -1470,7 +1475,7 @@ impl Run {
         let body = shell(cr, s, dim, r, &head, &[]);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
-        let code = pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")));
+        let code = code_font(s);
         let out = Rect { h: body.h - 92.0, ..body };
         let errs = self.lines.iter().filter(|l| l.1).count();
         let count = if errs > 0 { format!("{} lines · {errs} to stderr", self.lines.len()) } else { format!("{} lines", self.lines.len()) };

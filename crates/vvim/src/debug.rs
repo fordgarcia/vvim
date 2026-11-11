@@ -150,18 +150,29 @@ impl App {
             return;
         }
         let file = self.focused_grid().and_then(|g| self.win_info(g)).filter(|i| i.buftype.is_empty() && !i.name.is_empty()).map(|i| PathBuf::from(&i.name));
+        let picked = self.picked_launch(file.as_deref());
         let breakpoints = std::mem::take(&mut self.debug.breakpoints);
         // Each F5 has its own generation: a newer F5 or Shift+F5 makes this one's build moot.
         let generation = self.debug.generation + 1;
         self.debug = super::debug::Debug { shown: true, breakpoints, generation, ..Default::default() };
         self.relayout();
-        let Some(file) = file else {
+        let launch = match picked.transpose() {
+            Ok(launch) => launch,
+            Err(e) => {
+                self.debug.title = "debug".into();
+                self.debug_state("can't debug", Tone::Failed);
+                self.debug_print(&format!("{e}\n"));
+                return;
+            }
+        };
+        // A picked launch config's program stands in for the focused file.
+        let Some(file) = launch.as_ref().map(|l| l.program.clone()).or(file) else {
             self.debug.title = "debug".into();
             self.debug_state("nothing to debug", Tone::Failed);
             self.debug_print("Focus a Python, C, C++, Rust, JavaScript or TypeScript file and press F5.\n");
             return;
         };
-        self.debug.title = file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        self.debug.title = launch.as_ref().map_or_else(|| file.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()), |l| l.name.clone());
         self.debug_state("building…", Tone::Plain);
         self.rpc.command("silent! wall");
         let folder = (!self.cwd.is_empty()).then(|| PathBuf::from(&self.cwd));
@@ -180,7 +191,11 @@ impl App {
                 node: vvim_core::python::which("node"),
                 js_debug: vvim_dap::js_debug(home.as_deref()),
             };
-            let result = vvim_dap::plan(&file, &out_dir, &host).and_then(|plan| build(&plan).map(|log| (plan, log)));
+            let planned = match &launch {
+                Some(l) => vvim_dap::plan_launch(l, &out_dir, &host),
+                None => vvim_dap::plan(&file, &out_dir, &host),
+            };
+            let result = planned.and_then(|plan| build(&plan).map(|log| (plan, log)));
             glib::idle_add_once(move || {
                 with(|a| a.debug_planned(generation, result));
             });

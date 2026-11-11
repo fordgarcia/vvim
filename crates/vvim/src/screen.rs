@@ -26,11 +26,24 @@ pub struct Grid {
     /// cell holds "".
     pub cells: Vec<(String, u64)>,
     pub dirty: Vec<bool>,
+    /// `grid_scroll`s since the last paint: the painter shifts the pixels the same way, so
+    /// only rows that are new or changed get repainted.
+    pub scrolls: Vec<Scroll>,
+}
+
+/// Rows `top..bot`, columns `left..right` moved up by `rows` (down when negative).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scroll {
+    pub top: usize,
+    pub bot: usize,
+    pub left: usize,
+    pub right: usize,
+    pub rows: i64,
 }
 
 impl Grid {
     fn new(w: usize, h: usize) -> Grid {
-        Grid { w, h, cells: vec![(" ".into(), 0); w * h], dirty: vec![true; h] }
+        Grid { w, h, cells: vec![(" ".into(), 0); w * h], dirty: vec![true; h], scrolls: Vec::new() }
     }
 
     fn resize(&mut self, w: usize, h: usize) {
@@ -51,7 +64,8 @@ impl Grid {
         for c in left..right.min(self.w) {
             self.cells[to * self.w + c] = self.cells[from * self.w + c].clone();
         }
-        self.dirty[to] = true;
+        // The row's pixels move with it (`scrolls`); only a row still to paint stays dirty.
+        self.dirty[to] = self.dirty[from];
     }
 }
 
@@ -283,6 +297,7 @@ impl Screen {
     fn grid_scroll(&mut self, grid: u64, top: usize, bot: usize, left: usize, right: usize, rows: i64) {
         let Some(g) = self.grids.get_mut(&grid) else { return };
         let bot = bot.min(g.h);
+        g.scrolls.push(Scroll { top, bot, left, right: right.min(g.w), rows });
         let n = rows.unsigned_abs() as usize;
         if rows > 0 {
             for r in top..bot.saturating_sub(n) {
@@ -348,6 +363,12 @@ mod tests {
         s.apply(&[ev("grid_scroll", vec![2.into(), 0.into(), 4.into(), 0.into(), 1.into(), 1.into(), 0.into()])]);
         let col: Vec<&str> = (0..4).map(|r| s.grids[&2].row(r)[0].0.as_str()).collect();
         assert_eq!(col, ["1", "2", "3", "3"], "the last row waits for Neovim's grid_line");
+        let g = s.grids.get_mut(&2).unwrap();
+        assert_eq!(g.scrolls, [Scroll { top: 0, bot: 4, left: 0, right: 1, rows: 1 }]);
+        g.dirty.fill(false);
+        g.scrolls.clear();
+        s.apply(&[ev("grid_scroll", vec![2.into(), 0.into(), 4.into(), 0.into(), 1.into(), (-1).into(), 0.into()])]);
+        assert_eq!(s.grids[&2].dirty, [false; 4], "moved rows keep their pixels; Neovim's grid_line marks the new one");
     }
 
     #[test]

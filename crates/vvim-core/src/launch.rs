@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Launch configs: a named program with its arguments, environment and working folder,
 //! shared by Run (`Alt+R`) and Debug (`F5`). They come from a project's
-//! `.vscode/launch.json` (and later from `vvim.lua`).
+//! `.vscode/launch.json` (`from_vscode`; ported from TileIDE).
 //! Values may use VS Code's variables (`${workspaceFolder}`, `${file}`, `${env:HOME}` …);
 //! a relative `program` or `cwd` is taken from the workspace folder, as VS Code does.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Launch {
@@ -108,8 +110,129 @@ pub fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
+/// VS Code's JSON with comments and trailing commas → plain JSON.
+pub fn strip_jsonc(text: &str) -> String {
+    let no_comments = scan(text, |chars, i, out| match (chars[*i], chars.get(*i + 1)) {
+        ('/', Some('/')) => {
+            while *i < chars.len() && chars[*i] != '\n' {
+                *i += 1;
+            }
+        }
+        ('/', Some('*')) => {
+            *i += 2;
+            while *i + 1 < chars.len() && !(chars[*i] == '*' && chars[*i + 1] == '/') {
+                *i += 1;
+            }
+            *i += 2;
+        }
+        (c, _) => {
+            out.push(c);
+            *i += 1;
+        }
+    });
+    // A comma whose next non-space character closes the object or array is dropped.
+    scan(&no_comments, |chars, i, out| {
+        let closes = chars[*i] == ',' && chars[*i + 1..].iter().find(|c| !c.is_whitespace()).is_some_and(|c| *c == '}' || *c == ']');
+        if !closes {
+            out.push(chars[*i]);
+        }
+        *i += 1;
+    })
+}
+
+/// Copies `text`, passing everything outside string literals to `outside`, which
+/// appends what it keeps and advances the index.
+fn scan(text: &str, mut outside: impl FnMut(&[char], &mut usize, &mut String)) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '"' {
+            outside(&chars, &mut i, &mut out);
+            continue;
+        }
+        out.push('"');
+        i += 1;
+        while i < chars.len() {
+            let c = chars[i];
+            out.push(c);
+            i += 1;
+            if c == '\\' && i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+            } else if c == '"' {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// A project's `.vscode/launch.json`: its `launch` configurations with a
+/// `program`, read for the common fields (name, program, args, env, cwd). Others (attach,
+/// a Python `module`, compounds) are named in the second list, as they can't be used.
+pub fn from_vscode(text: &str) -> Result<(Vec<Launch>, Vec<String>), String> {
+    let json: Value = serde_json::from_str(&strip_jsonc(text.trim_start_matches('\u{feff}'))).map_err(|e| format!("launch.json: {e}"))?;
+    let (mut used, mut skipped) = (Vec::new(), Vec::new());
+    let strings = |v: &Value| -> Vec<String> {
+        match v {
+            Value::Array(items) => items.iter().filter_map(|i| i.as_str().map(String::from)).collect(),
+            // Node's launch configs accept one string; it's split like a shell would.
+            Value::String(s) => s.split_whitespace().map(String::from).collect(),
+            _ => Vec::new(),
+        }
+    };
+    for config in json["configurations"].as_array().into_iter().flatten() {
+        let name = config["name"].as_str().unwrap_or("unnamed").to_string();
+        match (config["request"].as_str(), config["program"].as_str()) {
+            (Some("launch") | None, Some(program)) => {
+                let mut env: std::collections::BTreeMap<String, String> = config["env"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_str().map_or_else(|| v.to_string(), String::from))).collect();
+                // cppdbg's form: `environment: [{ name, value }]`.
+                for pair in config["environment"].as_array().into_iter().flatten() {
+                    if let (Some(k), Some(v)) = (pair["name"].as_str(), pair["value"].as_str()) {
+                        env.insert(k.into(), v.into());
+                    }
+                }
+                used.push(Launch { name, program: program.into(), args: strings(&config["args"]), env, cwd: config["cwd"].as_str().map(String::from) });
+            }
+            _ => skipped.push(name),
+        }
+    }
+    Ok((used, skipped))
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn reads_launch_json() {
+        let text = r#"{
+            // comments and trailing commas, as VS Code writes them
+            "version": "0.2.0",
+            "configurations": [
+                { "name": "App", "type": "debugpy", "request": "launch", "program": "${workspaceFolder}/app.py",
+                  "args": ["--port", "80"], "env": { "DEBUG": "1", "N": 2 }, "cwd": "${workspaceFolder}/run", },
+                { "name": "Native", "type": "cppdbg", "request": "launch", "program": "build/app", "args": "-v -x",
+                  "environment": [{ "name": "K", "value": "v" }] },
+                { "name": "Attach", "type": "debugpy", "request": "attach", "connect": { "port": 5678 } },
+                { "name": "Module", "type": "debugpy", "request": "launch", "module": "flask" },
+            ],
+        }"#;
+        let (used, skipped) = from_vscode(text).unwrap();
+        assert_eq!(skipped, ["Attach", "Module"]);
+        assert_eq!((used[0].args.as_slice(), used[0].cwd.as_deref()), (&["--port".to_string(), "80".into()][..], Some("${workspaceFolder}/run")));
+        assert_eq!(used[0].env.get("N").map(String::as_str), Some("2"));
+        assert_eq!((used[1].args.as_slice(), used[1].env.get("K").map(String::as_str)), (&["-v".to_string(), "-x".into()][..], Some("v")));
+    }
+
+    #[test]
+    fn jsonc_comments_and_trailing_commas_go() {
+        let text = "{\n // a comment\n \"a\": \"//not a comment\", /* block */ \"b\": [1, 2,],\n}";
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&strip_jsonc(text)).unwrap(), json!({"a": "//not a comment", "b": [1, 2]}));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&strip_jsonc("{\"s\": \"q\\\"uote, }\"}")).unwrap(), json!({"s": "q\"uote, }"}));
+    }
+
     use super::*;
 
     #[test]

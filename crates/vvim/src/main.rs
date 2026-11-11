@@ -7,6 +7,8 @@ mod chrome;
 mod debug;
 mod keys;
 mod popup;
+mod pytest;
+mod testing;
 mod render;
 mod rpc;
 mod screen;
@@ -121,6 +123,15 @@ struct App {
     /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
     cell_sent: (f64, f64),
     debug: debug::Debug,
+    /// The last pytest run (Alt+Shift+R) and its generation counter.
+    tests: Option<testing::Tests>,
+    test_generation: u64,
+    /// The launch config Alt+L picked, by workspace (tabpage).
+    launch_pick: HashMap<i64, String>,
+    /// The config names the Alt+L menu lists, in its order.
+    launch_shown: Vec<String>,
+    /// The glide timer runs (`keep_gliding`).
+    gliding: bool,
     /// `editor.relative_numbers` as last pushed to Neovim.
     rel_sent: Option<bool>,
     /// A VVIM message (config errors, failed commands) shown on the message line.
@@ -326,7 +337,8 @@ impl App {
         }
         let pad = self.settings.num("tiles.padding_top");
         for (grid, r) in self.rects() {
-            let want = (((r.w / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
+            let side = self.side_padding(grid);
+            let want = ((((r.w - 2.0 * side) / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
             if self.asked.get(&grid) != Some(&want) {
                 self.asked.insert(grid, want);
                 self.rpc.call("nvim_ui_try_resize_grid", vec![grid.into(), (want.0 as u64).into(), (want.1 as u64).into()]);
@@ -464,8 +476,11 @@ impl App {
                     }
                 }
                 Change::Flush => {
+                    let animations = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+                    self.painter.glide_ms = if animations { self.settings.num("motion.smooth_scroll") } else { 0.0 };
                     self.painter.update(&mut self.screen);
                     self.area.queue_draw();
+                    self.keep_gliding();
                 }
             }
         }
@@ -560,6 +575,8 @@ impl App {
             "state" => {
                 if let Some(s) = data.first() {
                     self.state(s);
+                    // A window that became a terminal takes its side padding.
+                    self.relayout();
                 }
             }
             "transparent" => {
@@ -638,6 +655,12 @@ impl App {
     fn action(&mut self, action: &str) {
         if self.debug_action(action) {
             return;
+        }
+        match action {
+            "launch" => return self.pick_launch(),
+            "test" => return self.test_start(),
+            "next_failure" => return self.next_failure(),
+            _ => {}
         }
         let (area, gap) = (self.tiles_area(), self.gap());
         let dir = |prefix: &str| action.strip_prefix(prefix).and_then(direction);
@@ -823,9 +846,7 @@ impl App {
         }
         let mods = keys::mods(state);
         let name = keys::name(key);
-        // F-keys are VVIM's (debug) when bound, even without a modifier.
-        let function_key = name.len() > 1 && name.starts_with('f') && name[1..].parse::<u8>().is_ok();
-        if (!mods.is_empty() || function_key)
+        if (!mods.is_empty() || keys::is_function(&name))
             && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
         {
             self.action(&action);
@@ -856,7 +877,7 @@ impl App {
             return Some((0.0, self.outer_top() + row as f64 * ch));
         }
         if let Some(r) = rects.get(&grid) {
-            return Some((r.x, r.y + self.settings.num("tiles.padding_top")));
+            return Some((r.x + self.side_padding(grid), r.y + self.settings.num("tiles.padding_top")));
         }
         let f = self.screen.floats.get(&grid)?;
         let (ax, ay) = self.origin(f.anchor_grid, rects)?;
@@ -871,12 +892,29 @@ impl App {
         Some((x, y))
     }
 
+    /// A terminal has no number column to keep its text off the tile's edges.
+    fn side_padding(&self, grid: u64) -> f64 {
+        if self.win_info(grid).is_some_and(|i| i.buftype == "terminal") { self.settings.num("tiles.terminal_padding") } else { 0.0 }
+    }
+
     fn blit(&self, cr: &gtk4::cairo::Context, grid: u64, x: f64, y: f64) {
-        if let Some(surface) = self.painter.surface(grid)
-            && cr.set_source_surface(surface, x, y).is_ok()
-        {
-            let _ = cr.paint();
+        self.painter.paint(cr, grid, x, y);
+    }
+
+    /// Redraws every frame (~120 Hz) while a scroll glides.
+    fn keep_gliding(&mut self) {
+        if self.gliding || !self.painter.gliding() {
+            return;
         }
+        self.gliding = true;
+        glib::timeout_add_local(Duration::from_millis(8), || {
+            with(|a| {
+                a.area.queue_draw();
+                a.gliding = a.painter.gliding();
+                if a.gliding { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+            })
+            .unwrap_or(glib::ControlFlow::Break)
+        });
     }
 
     fn status(&self) -> chrome::Status<'_> {
@@ -1076,7 +1114,7 @@ impl App {
                 cr.rectangle(r.x, r.y, r.w, r.h);
                 cr.clip();
             }
-            self.painter.cursor(cr, &self.screen, x, y);
+            self.painter.cursor(cr, &self.screen, x, y + self.painter.glide_offset(grid));
             let _ = cr.restore();
         }
         self.hits = hits;
@@ -1223,6 +1261,7 @@ impl App {
             Some(popup::Popup::Run(r)) => r.draw(cr, &s, dim, frame).into_iter().map(|(r, b)| (r, PopupHit::Run(b))).collect(),
             Some(popup::Popup::Themes(t)) => t.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Menu(m)) => m.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
+            Some(popup::Popup::Tests) => self.tests.as_mut().map_or_else(Vec::new, |t| t.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect()),
             None => Vec::new(),
         };
     }
@@ -1234,12 +1273,13 @@ impl App {
             self.close_popup();
             return true;
         }
-        // Alt binds that open popups still work (Alt+R runs again); others wait.
+        // Binds that open popups still work (Alt+R runs again, F8 next failure); others wait.
         let mods = keys::mods(state);
-        if !mods.is_empty()
-            && let Some(action) = self.settings.action(&mods, &keys::name(key)).map(str::to_string)
+        let name = keys::name(key);
+        if (!mods.is_empty() || keys::is_function(&name))
+            && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
         {
-            if ["files", "keys", "run"].contains(&action.as_str()) {
+            if ["files", "keys", "run", "test", "next_failure"].contains(&action.as_str()) {
                 self.action(&action);
             }
             return true;
@@ -1252,6 +1292,7 @@ impl App {
             Some(popup::Popup::Run(r)) => r.key(key, state),
             Some(popup::Popup::Menu(m)) => m.key(key, state),
             Some(popup::Popup::Themes(t)) => t.key(key, state),
+            Some(popup::Popup::Tests) => self.tests.as_mut().map_or(popup::Outcome::Close, |t| t.key(key, state)),
             None => popup::Outcome::Keep,
         };
         self.outcome(outcome);
@@ -1294,6 +1335,11 @@ impl App {
         match o {
             popup::Outcome::Keep => {}
             popup::Outcome::Close => self.close_popup(),
+            popup::Outcome::OpenAt(path, line) => {
+                self.close_popup();
+                self.open_at(&path, line);
+            }
+            popup::Outcome::TestAgain => self.test_again(),
             popup::Outcome::Open(path, how) => {
                 let cmd = match how {
                     popup::OpenHow::Here => "if vim.bo.buftype == 'terminal' then vim.cmd.vsplit(p) else vim.cmd.edit(p) end",
@@ -1340,14 +1386,18 @@ impl App {
                 }
             }
             popup::Outcome::Pick(id) => {
-                let path = match self.popup.take() {
-                    Some(popup::Popup::Menu(m)) => m.path,
+                let (path, selected) = match self.popup.take() {
+                    Some(popup::Popup::Menu(m)) => (m.path, m.selected),
                     other => {
                         self.popup = other;
-                        None
+                        (None, 0)
                     }
                 };
-                self.menu_pick(id, path);
+                if id == "launch" {
+                    self.launch_chosen(selected);
+                } else {
+                    self.menu_pick(id, path);
+                }
             }
             popup::Outcome::Preview(name) => {
                 let name = name.or_else(|| if let Some(popup::Popup::Themes(t)) = &self.popup { Some(t.original.clone()) } else { None });
@@ -1378,7 +1428,9 @@ impl App {
     /// shell, C, C++, Rust, Go, Java…) and shows the output popup while it runs.
     fn start_run(&mut self) {
         let info = self.focused_grid().and_then(|g| self.win_info(g)).cloned().unwrap_or_default();
-        if info.name.is_empty() || !info.buftype.is_empty() {
+        let file = (!info.name.is_empty() && info.buftype.is_empty()).then(|| PathBuf::from(&info.name));
+        let picked = self.picked_launch(file.as_deref());
+        if file.is_none() && picked.is_none() {
             self.notice = Some("run: the focused tile has no file to run".into());
             self.area.queue_draw();
             return;
@@ -1389,11 +1441,14 @@ impl App {
             let _ = c.kill();
         }
         self.rpc.command("if &modified && &buftype == '' | silent write | endif");
-        let file = PathBuf::from(&info.name);
         let cwd = if self.cwd.is_empty() { None } else { Some(PathBuf::from(&self.cwd)) };
         let out_dir = self.state_file.with_file_name("run");
         let _ = std::fs::create_dir_all(&out_dir);
-        let plan = match vvim_core::run::plan(Some(&file), cwd.as_deref(), &Default::default(), &out_dir, vvim_core::run::on_path) {
+        let planned = match picked {
+            Some(launch) => launch.and_then(|l| vvim_core::run::plan_launch(&l, cwd.as_deref(), &Default::default(), &out_dir, vvim_core::run::on_path)),
+            None => vvim_core::run::plan(file.as_deref(), cwd.as_deref(), &Default::default(), &out_dir, vvim_core::run::on_path),
+        };
+        let plan = match planned {
             Ok(plan) => plan,
             Err(e) => {
                 self.notice = Some(format!("run: {e}"));
@@ -1419,6 +1474,59 @@ impl App {
         let child_slot = self.run_child.clone();
         std::thread::spawn(move || run_plan(id, plan, child_slot));
         self.area.queue_draw();
+    }
+
+    /// The workspace folder's `.vscode/launch.json` configs that can be launched.
+    fn launch_configs(&self) -> Result<Vec<vvim_core::launch::Launch>, String> {
+        let file = Path::new(&self.cwd).join(".vscode/launch.json");
+        let text = std::fs::read_to_string(&file).map_err(|_| "no .vscode/launch.json in this workspace's folder".to_string())?;
+        let (used, skipped) = vvim_core::launch::from_vscode(&text)?;
+        if used.is_empty() {
+            return Err(format!("launch.json has nothing to launch (attach, module or no program: {})", skipped.join(", ")));
+        }
+        Ok(used)
+    }
+
+    /// The config Alt+L picked for this workspace, resolved for `file`; `None`: the file itself.
+    fn picked_launch(&self, file: Option<&Path>) -> Option<Result<vvim_core::launch::Resolved, String>> {
+        let name = self.launch_pick.get(&self.ws().tab)?;
+        let folder = (!self.cwd.is_empty()).then(|| Path::new(&self.cwd));
+        let launch = self.launch_configs().and_then(|c| c.into_iter().find(|l| &l.name == name).ok_or_else(|| format!("the launch config \"{name}\" is gone; Alt+L picks another")));
+        Some(launch.and_then(|l| l.resolve(&vvim_core::launch::Context { folder, file })))
+    }
+
+    /// Alt+L: picks what Alt+R and F5 launch in this workspace (a launch.json config, or
+    /// the focused file).
+    fn pick_launch(&mut self) {
+        let configs = match self.launch_configs() {
+            Ok(c) => c,
+            Err(e) => {
+                self.notice = Some(format!("launch: {e}"));
+                self.area.queue_draw();
+                return;
+            }
+        };
+        let current = self.launch_pick.get(&self.ws().tab).cloned();
+        let mark = |on: bool| if on { "● " } else { "   " };
+        let mut items = vec![(format!("{}the focused file", mark(current.is_none())), "launch", false)];
+        items.extend(configs.iter().map(|l| (format!("{}{} · {}", mark(current.as_deref() == Some(l.name.as_str())), l.name, l.program), "launch", false)));
+        self.launch_shown = configs.into_iter().map(|l| l.name).collect();
+        let r = self.tiles_area();
+        self.popup = Some(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
+        self.area.queue_draw();
+    }
+
+    fn launch_chosen(&mut self, index: usize) {
+        let tab = self.ws().tab;
+        let name = index.checked_sub(1).and_then(|i| self.launch_shown.get(i).cloned());
+        self.notice = Some(match &name {
+            Some(n) => format!("Alt+R and F5 launch \"{n}\" in this workspace"),
+            None => "Alt+R and F5 launch the focused file".into(),
+        });
+        match name {
+            Some(n) => self.launch_pick.insert(tab, n),
+            None => self.launch_pick.remove(&tab),
+        };
     }
 
     fn run_event(&mut self, id: u64, event: RunEvent) {
@@ -1656,8 +1764,17 @@ impl App {
                 (Some(PopupHit::FileRow(i)), Some(popup::Popup::Files(f))) => f.click_row(i),
                 (Some(PopupHit::FileRow(i)), Some(popup::Popup::Folder(f))) => f.click_row(i),
                 (Some(PopupHit::Run(b)), Some(popup::Popup::Run(r))) => r.button(b),
-                (Some(PopupHit::Item(i)), Some(popup::Popup::Menu(m))) => popup::Outcome::Pick(m.items[i].1),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Menu(m))) => {
+                    m.selected = i;
+                    popup::Outcome::Pick(m.items[i].1)
+                }
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Themes(t))) => t.click(i),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Tests)) => {
+                    if let Some(t) = self.tests.as_mut() {
+                        t.select(i);
+                    }
+                    popup::Outcome::Keep
+                }
                 (None, Some(popup::Popup::Menu(_) | popup::Popup::Themes(_))) => popup::Outcome::Close,
                 _ => popup::Outcome::Keep,
             };
@@ -2129,6 +2246,11 @@ fn build(app: &gtk4::Application, args: &[String]) {
         cell_sent: (0.0, 0.0),
         rel_sent: None,
         debug: debug::Debug::default(),
+        launch_pick: HashMap::new(),
+        launch_shown: Vec::new(),
+        tests: None,
+        test_generation: 0,
+        gliding: false,
         notice: None,
         hits: Vec::new(),
         cursor_on: true,

@@ -52,7 +52,7 @@ pub fn section(key: &str) -> &'static str {
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
-        "cursor.blink" => "motion",
+        "cursor.blink" | "motion.smooth_scroll" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
         k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") => "plugins",
@@ -80,6 +80,7 @@ pub const DEFS: &[Def] = &[
     def("layout", Kind::Choice(LAYOUTS), "grid", "layout", "grid: equal cells · niri: scrolling columns · hyprland: dwindle splits · vertical: rows scrolling up and down"),
     def("tiles.gap", num(0.0, 40.0), "1", "gap", "px between tiles"),
     def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
+    def("tiles.terminal_padding", num(0.0, 40.0), "12", "terminal padding", "px left and right of a terminal's text"),
     def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
     def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
@@ -99,6 +100,7 @@ pub const DEFS: &[Def] = &[
     def("welcome.quotes", Kind::Bool, "true", "quotes", "a quote under the art instead of \"versatile vim\", changing every few seconds"),
     def("welcome.quote_seconds", num(3.0, 600.0), "10", "quote time", "seconds each quote shows"),
     def("welcome.hint", Kind::Text, "nothing open · Alt+P file · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
+    def("motion.smooth_scroll", num(0.0, 400.0), "120", "smooth scroll", "ms a scroll glides into place; 0 = off; off when the system asks for reduced motion"),
     def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
     def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
     def("statusline.height", num(16.0, 64.0), "28", "statusline height", "px"),
@@ -219,6 +221,9 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "d", "folder"),
     ("alt", "k", "keys"),
     ("alt", "r", "run"),
+    ("alt", "l", "launch"),
+    ("alt+shift", "r", "test"),
+    ("", "f8", "next_failure"),
     ("", "f5", "debug_start"),
     ("shift", "f5", "debug_stop"),
     ("", "f9", "breakpoint"),
@@ -240,7 +245,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
+    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
