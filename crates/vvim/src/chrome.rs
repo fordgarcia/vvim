@@ -1,0 +1,513 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! What VVIM draws around Neovim (design 004): the top bar, the statusline, tile name
+//! tags and the welcome. Every colour and part comes from a setting.
+
+use crate::render::rgb;
+use crate::settings::Settings;
+use gtk4::cairo::Context;
+use gtk4::pango;
+use std::f64::consts::PI;
+use vvim_core::tiles::Rect;
+
+/// Slant of coloured segments' cut edges (design 004 §5).
+const SLANT: f64 = 10.0;
+
+/// Something clickable in the chrome.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hit {
+    /// Index into the workspace list.
+    Workspace(usize),
+    NewWorkspace,
+    Palette,
+    Settings,
+    TreeToggle,
+    Tree(crate::tree::Hit),
+}
+
+fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+    if bold {
+        f.set_weight(pango::Weight::Bold);
+    }
+    f
+}
+
+/// Draws `text` vertically centred in the band `y..y+h`; returns its width.
+fn label(cr: &Context, layout: &pango::Layout, font: &pango::FontDescription, text: &str, colour: u32, x: f64, (y, h): (f64, f64)) -> f64 {
+    layout.set_font_description(Some(font));
+    layout.set_text(text);
+    let (w, th) = layout.pixel_size();
+    rgb(cr, colour);
+    cr.move_to(x, y + (h - th as f64) / 2.0);
+    pangocairo::functions::show_layout(cr, layout);
+    w as f64
+}
+
+fn width(layout: &pango::Layout, font: &pango::FontDescription, text: &str) -> f64 {
+    layout.set_font_description(Some(font));
+    layout.set_text(text);
+    layout.pixel_size().0 as f64
+}
+
+/// A filled segment whose left and/or right edge is cut on a slant.
+fn segment(cr: &Context, (x, y, w, h): (f64, f64, f64, f64), left: bool, right: bool, colour: u32) {
+    rgb(cr, colour);
+    cr.move_to(x + if left { SLANT } else { 0.0 }, y);
+    cr.line_to(x + w, y);
+    cr.line_to(x + w - if right { SLANT } else { 0.0 }, y + h);
+    cr.line_to(x, y + h);
+    cr.close_path();
+    let _ = cr.fill();
+}
+
+pub struct TopBar<'a> {
+    pub workspaces: &'a [String],
+    pub current: usize,
+    pub clock: String,
+    pub omarchy: bool,
+    pub tree_open: bool,
+}
+
+/// Design 004 §6: wordmark, workspaces (the active one a slanted Moss block), `+`, the
+/// clock, and the theme + settings block. Returns the clickable parts.
+pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hit)> {
+    let h = s.num("topbar.height");
+    let mut hits = Vec::new();
+    rgb(cr, s.color("colors.bar"));
+    cr.rectangle(0.0, 0.0, w, h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (font, bold) = (ui_font(s, false), ui_font(s, true));
+    let mut x = 12.0;
+    if s.flag("topbar.tree_toggle") {
+        // Design 004 §6.1: a teal block while the tree shows, teal text while hidden.
+        let tw = width(&layout, &bold, "tree") + 20.0;
+        let seg = tw + 2.0 * 12.0 + SLANT;
+        let ink = if bar.tree_open {
+            segment(cr, (0.0, 0.0, seg, h), false, true, s.color("colors.tree_toggle"));
+            s.color("colors.on_fill")
+        } else {
+            s.color("colors.tree_toggle_text")
+        };
+        tree_icon(cr, 12.0, h / 2.0, ink);
+        label(cr, &layout, &bold, "tree", ink, 32.0, (0.0, h));
+        hits.push((Rect { x: 0.0, y: 0.0, w: seg, h }, Hit::TreeToggle));
+        x = seg + 8.0;
+    }
+    if s.flag("topbar.wordmark") {
+        let mut mark = bold.clone();
+        mark.set_style(pango::Style::Italic);
+        x += label(cr, &layout, &mark, "VVIM", s.color("colors.wordmark"), x, (0.0, h)) + 16.0;
+    }
+    for (i, name) in bar.workspaces.iter().enumerate() {
+        let text = format!("{} {}", i + 1, name);
+        let active = i == bar.current;
+        let tw = width(&layout, if active { &bold } else { &font }, &text);
+        let seg = tw + 24.0 + if active { 2.0 * SLANT } else { 0.0 };
+        if active {
+            segment(cr, (x, 0.0, seg, h), true, true, s.color("colors.workspace_active"));
+            label(cr, &layout, &bold, &text, s.color("colors.on_fill"), x + SLANT + 12.0, (0.0, h));
+        } else {
+            label(cr, &layout, &font, &text, s.color("colors.workspace"), x + 12.0, (0.0, h));
+        }
+        hits.push((Rect { x, y: 0.0, w: seg, h }, Hit::Workspace(i)));
+        x += seg;
+    }
+    let plus = label(cr, &layout, &bold, "+", s.color("colors.add"), x + 12.0, (0.0, h));
+    hits.push((Rect { x, y: 0.0, w: plus + 24.0, h }, Hit::NewWorkspace));
+
+    let mut right = w;
+    if s.flag("topbar.tools") {
+        let button = 28.0;
+        let block = 2.0 * button + SLANT + 12.0;
+        right -= block;
+        segment(cr, (right, 0.0, block, h), true, false, s.color("colors.tools"));
+        let ink = s.color("colors.on_fill");
+        let palette = Rect { x: right + SLANT + 4.0, y: (h - button) / 2.0, w: button, h: button };
+        let gear = Rect { x: palette.x + button, ..palette };
+        if bar.omarchy {
+            // Following Omarchy: the palette button shows pressed.
+            rgb(cr, ink);
+            cr.rectangle(palette.x + 2.0, palette.y + 2.0, palette.w - 4.0, palette.h - 4.0);
+            let _ = cr.fill();
+            palette_icon(cr, palette, s.color("colors.tools"));
+        } else {
+            palette_icon(cr, palette, ink);
+        }
+        gear_icon(cr, gear, ink);
+        hits.push((palette, Hit::Palette));
+        hits.push((gear, Hit::Settings));
+    }
+    if s.flag("topbar.clock") {
+        let cw = width(&layout, &font, &bar.clock);
+        right -= cw + 16.0;
+        label(cr, &layout, &font, &bar.clock, s.color("colors.clock"), right, (0.0, h));
+    }
+    hits
+}
+
+fn tree_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    rgb(cr, ink);
+    cr.rectangle(x, cy - 6.0, 6.0, 4.0);
+    cr.rectangle(x + 8.0, cy - 2.0, 6.0, 4.0);
+    cr.rectangle(x + 8.0, cy + 4.0, 6.0, 4.0);
+    let _ = cr.fill();
+    cr.set_line_width(1.4);
+    cr.move_to(x + 2.5, cy - 2.0);
+    cr.line_to(x + 2.5, cy + 6.0);
+    cr.line_to(x + 8.0, cy + 6.0);
+    cr.move_to(x + 2.5, cy);
+    cr.line_to(x + 8.0, cy);
+    let _ = cr.stroke();
+}
+
+fn palette_icon(cr: &Context, r: Rect, ink: u32) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    rgb(cr, ink);
+    cr.set_line_width(1.6);
+    cr.arc(cx, cy, 7.0, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    for (dx, dy) in [(-3.0, -2.5), (1.0, -3.5), (3.5, 0.5)] {
+        cr.arc(cx + dx, cy + dy, 1.3, 0.0, 2.0 * PI);
+        let _ = cr.fill();
+    }
+}
+
+fn gear_icon(cr: &Context, r: Rect, ink: u32) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    rgb(cr, ink);
+    cr.set_line_width(1.6);
+    cr.arc(cx, cy, 4.5, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    cr.set_line_width(2.2);
+    for i in 0..8 {
+        let a = i as f64 * PI / 4.0;
+        cr.move_to(cx + 5.0 * a.cos(), cy + 5.0 * a.sin());
+        cr.line_to(cx + 7.5 * a.cos(), cy + 7.5 * a.sin());
+    }
+    let _ = cr.stroke();
+}
+
+/// What the statusline shows about the focused tile.
+pub struct Status<'a> {
+    pub mode: &'a str,
+    pub branch: Option<&'a str>,
+    pub project: &'a str,
+    pub file: String,
+    pub modified: bool,
+    pub errors: u64,
+    pub warnings: u64,
+    /// Added, changed, removed lines (gitsigns).
+    pub git: Option<(u64, u64, u64)>,
+    pub lsp: &'a str,
+    pub filetype: &'a str,
+    /// A notebook's kernel and its state (`idle`, `busy`, `starting`, `off`).
+    pub kernel: Option<(&'a str, &'a str)>,
+    /// `8:7` and `Top`/`Bot`/`All`/`42%`.
+    pub position: Option<(String, String)>,
+}
+
+/// Mode name and fill colour key, as design 004 §7.
+pub fn mode_label(mode: &str) -> (&'static str, &'static str) {
+    match mode {
+        m if m.starts_with("insert") => ("INSERT", "colors.mode_insert"),
+        m if m.starts_with("visual") || m.starts_with("select") => ("VISUAL", "colors.mode_visual"),
+        m if m.starts_with("cmdline") => ("COMMAND", "colors.mode_command"),
+        m if m.starts_with("replace") => ("REPLACE", "colors.mode_insert"),
+        "terminal" => ("TERMINAL", "colors.mode_terminal"),
+        "picker" => ("PICKER", "colors.mode_picker"),
+        "settings" => ("SETTINGS", "colors.tools"),
+        "cell" => ("CELL", "colors.mode_cell"),
+        _ => ("NORMAL", "colors.mode_normal"),
+    }
+}
+
+/// Design 004 §7: chained slanted segments (mode, branch, project), the file, and on
+/// the right diagnostics, git changes, language servers, file type and the position block.
+pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) {
+    let h = s.num("statusline.height");
+    rgb(cr, s.color("colors.bar"));
+    cr.rectangle(0.0, y, w, h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (font, bold) = (ui_font(s, false), ui_font(s, true));
+    let pad = 12.0;
+
+    let (mode, fill) = mode_label(st.mode);
+    let seg = width(&layout, &bold, mode) + 2.0 * pad + SLANT;
+    segment(cr, (0.0, y, seg, h), false, true, s.color(fill));
+    label(cr, &layout, &bold, mode, s.color("colors.on_fill"), pad, (y, h));
+    let mut x = seg - SLANT;
+    let chained = |cr: &Context, icon: fn(&Context, f64, f64, u32), text: &str, fill: u32, x: &mut f64| {
+        let tw = width(&layout, &font, text);
+        let seg = tw + 2.0 * pad + 2.0 * SLANT + 18.0;
+        segment(cr, (*x, y, seg, h), true, true, fill);
+        icon(cr, *x + SLANT + pad, y + h / 2.0, s.color("colors.bar_text"));
+        label(cr, &layout, &font, text, s.color("colors.bar_text"), *x + SLANT + pad + 18.0, (y, h));
+        *x += seg - SLANT;
+    };
+    if s.flag("statusline.branch")
+        && let Some(branch) = st.branch.filter(|b| !b.is_empty())
+    {
+        chained(cr, branch_icon, branch, s.color("colors.branch"), &mut x);
+    }
+    if s.flag("statusline.project") && !st.project.is_empty() {
+        chained(cr, folder_icon, st.project, s.color("colors.project"), &mut x);
+    }
+    x += SLANT + pad;
+    x += label(cr, &layout, &font, &st.file, s.color("colors.bar_text"), x, (y, h));
+    if st.modified {
+        label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, (y, h));
+    }
+
+    let mut right = w;
+    if let Some((pos, scroll)) = &st.position {
+        let text = format!("{pos}  {scroll}");
+        let seg = width(&layout, &bold, &text) + 2.0 * pad + SLANT;
+        right -= seg;
+        segment(cr, (right, y, seg, h), true, false, s.color("colors.position"));
+        label(cr, &layout, &bold, &text, s.color("colors.on_fill"), right + SLANT + pad, (y, h));
+    }
+    // Right to left; `gap` is the room after each item (smaller inside a group).
+    let mut put = |text: &str, colour: u32, gap: f64| {
+        right -= width(&layout, &font, text) + gap;
+        label(cr, &layout, &font, text, colour, right, (y, h));
+    };
+    if s.flag("statusline.filetype") && !st.filetype.is_empty() {
+        put(st.filetype, s.color("colors.bar_text"), pad);
+    }
+    if s.flag("statusline.notebook")
+        && let Some((kernel, state)) = st.kernel
+    {
+        let colour = match state {
+            "busy" | "starting" => s.color("colors.warning"),
+            "idle" => s.color("colors.added"),
+            _ => s.color("colors.name_tag"),
+        };
+        put(&format!("● {state}"), colour, pad);
+        put(kernel, s.color("colors.bar_text"), 8.0);
+    }
+    if s.flag("statusline.lsp") && !st.lsp.is_empty() {
+        put(&format!("LSP {}", st.lsp), s.color("colors.bar_text"), pad);
+    }
+    if s.flag("statusline.git")
+        && let Some((added, changed, removed)) = st.git
+    {
+        put(&format!("-{removed}"), s.color("colors.error"), pad);
+        put(&format!("~{changed}"), s.color("colors.warning"), 6.0);
+        put(&format!("+{added}"), s.color("colors.added"), 6.0);
+    }
+    if s.flag("statusline.diagnostics") {
+        put(&format!("⚠ {}", st.warnings), s.color("colors.warning"), pad);
+        put(&format!("✗ {}", st.errors), s.color("colors.error"), 8.0);
+    }
+}
+
+fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    rgb(cr, ink);
+    cr.set_line_width(1.5);
+    cr.arc(x + 3.0, cy + 5.0, 2.0, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    cr.arc(x + 3.0, cy - 5.0, 2.0, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    cr.arc(x + 11.0, cy - 3.0, 2.0, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    cr.move_to(x + 3.0, cy - 3.0);
+    cr.line_to(x + 3.0, cy + 3.0);
+    cr.move_to(x + 11.0, cy - 1.0);
+    cr.curve_to(x + 11.0, cy + 2.0, x + 3.0, cy + 1.0, x + 3.0, cy + 3.0);
+    let _ = cr.stroke();
+}
+
+fn folder_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    rgb(cr, ink);
+    cr.move_to(x, cy - 5.0);
+    cr.line_to(x + 5.0, cy - 5.0);
+    cr.line_to(x + 7.0, cy - 3.0);
+    cr.line_to(x + 14.0, cy - 3.0);
+    cr.line_to(x + 14.0, cy + 5.0);
+    cr.line_to(x, cy + 5.0);
+    cr.close_path();
+    let _ = cr.fill();
+}
+
+/// Design 004 §8: the file name in a tile's top-right corner; Moss bold with `[+]` on the
+/// focused tile, muted on the others.
+pub fn name_tag(cr: &Context, s: &Settings, r: Rect, name: &str, modified: bool, focused: bool) {
+    if name.is_empty() {
+        return;
+    }
+    let layout = pangocairo::functions::create_layout(cr);
+    let font = ui_font(s, focused);
+    let text = if focused && modified { format!("{name} [+]") } else { name.to_string() };
+    let tw = width(&layout, &font, &text);
+    let colour = if focused { s.color("colors.focus") } else { s.color("colors.name_tag") };
+    label(cr, &layout, &font, &text, colour, r.x + r.w - 12.0 - tw, (r.y + 6.0, layout.pixel_size().1 as f64));
+}
+
+const ART: [&str; 6] = [
+    "██╗   ██╗██╗   ██╗██╗███╗   ███╗",
+    "██║   ██║██║   ██║██║████╗ ████║",
+    "██║   ██║██║   ██║██║██╔████╔██║",
+    "╚██╗ ██╔╝╚██╗ ██╔╝██║██║╚██╔╝██║",
+    " ╚████╔╝  ╚████╔╝ ██║██║ ╚═╝ ██║",
+    "  ╚═══╝    ╚═══╝  ╚═╝╚═╝     ╚═╝",
+];
+
+/// Design 004 §11: slanted stripes, the VVIM art with a hard shadow, "versatile vim"
+/// with a block cursor, and one hint line; scaled down to fit small tiles.
+/// Quotes the welcome shows in turn: (words, who).
+const QUOTES: &[(&str, &str)] = &[
+    ("He who has a why to live can bear almost any how.", "Friedrich Nietzsche"),
+    ("One must still have chaos in oneself to give birth to a dancing star.", "Friedrich Nietzsche"),
+    ("That which does not kill us makes us stronger.", "Friedrich Nietzsche"),
+    ("We suffer more often in imagination than in reality.", "Seneca"),
+    ("It is not that we have a short time to live, but that we waste a lot of it.", "Seneca"),
+    ("The impediment to action advances action. What stands in the way becomes the way.", "Marcus Aurelius"),
+    ("Waste no more time arguing what a good man should be. Be one.", "Marcus Aurelius"),
+    ("The unexamined life is not worth living.", "Socrates"),
+    ("No man ever steps in the same river twice.", "Heraclitus"),
+    ("Well begun is half done.", "Aristotle"),
+    ("Nothing in life is to be feared, it is only to be understood.", "Marie Curie"),
+    ("The best way to predict the future is to invent it.", "Alan Kay"),
+    ("Simple things should be simple, complex things should be possible.", "Alan Kay"),
+    ("Programs must be written for people to read, and only incidentally for machines to execute.", "Harold Abelson"),
+    ("Premature optimization is the root of all evil.", "Donald Knuth"),
+    ("Talk is cheap. Show me the code.", "Linus Torvalds"),
+];
+
+/// The quote showing now: the clock picks it, so every tile and redraw agree.
+pub fn quote(s: &Settings) -> Option<(&'static str, &'static str)> {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    s.flag("welcome.quotes").then(|| QUOTES[(secs / s.num("welcome.quote_seconds").max(1.0) as u64) as usize % QUOTES.len()])
+}
+
+pub fn welcome(cr: &Context, s: &Settings, r: Rect, cursor_on: bool) {
+    let layout = pangocairo::functions::create_layout(cr);
+    let art_font = pango::FontDescription::from_string(&format!("{} 34px", s.text("code.font")));
+    layout.set_font_description(Some(&art_font));
+    layout.set_text(&ART.join("\n"));
+    // Rows touch, as `line-height: 1` in the design.
+    layout.set_line_spacing(0.86);
+    let (aw, ah) = layout.pixel_size();
+    let (aw, ah) = (aw as f64, ah as f64);
+    let stripes = 90.0;
+    let text_h = 26.0 * 2.0 + 44.0;
+    let k = ((r.w * 0.9) / (aw + stripes)).min((r.h * 0.9) / (ah + text_h)).min(1.0);
+    if k < 0.25 {
+        return;
+    }
+    let (total_w, total_h) = ((aw + stripes) * k, (ah + text_h) * k);
+    let (x0, y0) = (r.x + (r.w - total_w) / 2.0, r.y + (r.h - total_h) / 2.0);
+    let _ = cr.save();
+    cr.translate(x0, y0);
+    cr.scale(k, k);
+    let shear = |cr: &Context| cr.transform(gtk4::cairo::Matrix::new(1.0, 0.0, -(14.0f64.to_radians().tan()), 1.0, 0.0, 0.0));
+    let _ = cr.save();
+    cr.translate(0.0, ah / 2.0 - 45.0);
+    shear(cr);
+    let colours = ["colors.stripe_1", "colors.stripe_2", "colors.stripe_3", "colors.stripe_4", "colors.stripe_5"].map(|k| s.color(k));
+    for (i, (w, c)) in [78.0, 58.0, 78.0, 44.0, 66.0].into_iter().zip(colours).enumerate() {
+        rgb(cr, c);
+        cr.rectangle(stripes - 12.0 - w, i as f64 * 18.0, w, 11.0);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+    let _ = cr.save();
+    cr.translate(stripes + 20.0, 0.0);
+    shear(cr);
+    rgb(cr, s.color("colors.welcome_shadow"));
+    cr.move_to(5.0, 5.0);
+    pangocairo::functions::show_layout(cr, &layout);
+    rgb(cr, s.color("colors.welcome_art"));
+    cr.move_to(0.0, 0.0);
+    pangocairo::functions::show_layout(cr, &layout);
+    let _ = cr.restore();
+    let mut italic = pango::FontDescription::from_string(&format!("{} 18px", s.text("code.font")));
+    italic.set_style(pango::Style::Italic);
+    let mid = (aw + stripes) / 2.0;
+    let y = ah + 26.0;
+    let quoted = quote(s);
+    let line = match quoted {
+        Some((words, who)) => {
+            italic.set_absolute_size(15.0 * pango::SCALE as f64);
+            format!("“{words}” — {who}")
+        }
+        None => "versatile vim".to_string(),
+    };
+    // A quote wider than the tile wraps onto more lines, centred; the hint moves down.
+    let sw = width(&layout, &italic, &line).min(r.w / k - 32.0);
+    layout.set_width((sw * pango::SCALE as f64) as i32);
+    layout.set_wrap(pango::WrapMode::Word);
+    layout.set_alignment(pango::Alignment::Center);
+    layout.set_line_spacing(0.0);
+    layout.set_font_description(Some(&italic));
+    layout.set_text(&line);
+    let th = layout.pixel_size().1 as f64;
+    rgb(cr, s.color("colors.welcome_text"));
+    cr.move_to(mid - sw / 2.0, y + ((26.0 - th) / 2.0).max(0.0));
+    pangocairo::functions::show_layout(cr, &layout);
+    layout.set_width(-1);
+    layout.set_alignment(pango::Alignment::Left);
+    let extra = (th - 26.0).max(0.0);
+    if cursor_on && quoted.is_none() {
+        rgb(cr, s.color("colors.welcome_text"));
+        cr.rectangle(mid + sw / 2.0 + 6.0, y + 3.0, 10.0, 20.0);
+        let _ = cr.fill();
+    }
+    let hint_font = pango::FontDescription::from_string(&format!("{} 15px", s.text("ui.font")));
+    let hint = s.text("welcome.hint");
+    let hw = width(&layout, &hint_font, hint);
+    label(cr, &layout, &hint_font, hint, s.color("colors.welcome_hint"), mid - hw / 2.0, (y + 44.0 + extra, 26.0));
+    let _ = cr.restore();
+}
+
+/// Neovim's ruler words: `All`, `Top`, `Bot` or the percentage through the file.
+pub fn scroll_word(top: u64, bottom: u64, lines: u64) -> String {
+    let shown = bottom.saturating_sub(top);
+    match (top == 0, bottom >= lines) {
+        (true, true) => "All".into(),
+        (true, false) => "Top".into(),
+        (false, true) => "Bot".into(),
+        _ => format!("{}%", top * 100 / lines.saturating_sub(shown).max(1)),
+    }
+}
+
+/// The clickable part under `(x, y)`.
+pub fn hit_at(hits: &[(Rect, Hit)], x: f64, y: f64) -> Option<Hit> {
+    hits.iter().rev().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(_, h)| *h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ruler_words_follow_neovim() {
+        assert_eq!(scroll_word(0, 10, 10), "All");
+        assert_eq!(scroll_word(0, 10, 100), "Top");
+        assert_eq!(scroll_word(90, 100, 100), "Bot");
+        assert_eq!(scroll_word(45, 55, 100), "50%");
+    }
+
+    #[test]
+    fn every_mode_has_a_colour_setting() {
+        let s = Settings::default();
+        for mode in ["normal", "insert", "visual", "select", "cmdline_normal", "replace", "terminal"] {
+            s.color(mode_label(mode).1);
+        }
+    }
+
+    #[test]
+    fn the_top_bar_reports_what_is_clickable_in_order() {
+        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, 1200, 40).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        let names = ["code".to_string(), "data".to_string()];
+        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), omarchy: false, tree_open: true }, 1200.0);
+        let kinds: Vec<Hit> = hits.iter().map(|h| h.1).collect();
+        assert_eq!(kinds, [Hit::TreeToggle, Hit::Workspace(0), Hit::Workspace(1), Hit::NewWorkspace, Hit::Palette, Hit::Settings]);
+        let (r, _) = hits[2];
+        assert_eq!(hit_at(&hits, r.x + 5.0, 10.0), Some(Hit::Workspace(1)));
+        assert_eq!(hit_at(&hits, 1199.0, 39.0), None, "below the buttons");
+    }
+}

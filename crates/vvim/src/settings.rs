@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Every setting VVIM has, in one table (`DEFS`): its key, kind, default and the words the
+//! settings page shows. Values come from defaults ← `state.lua` (what the settings page
+//! saved) ← `vvim.lua` (the user's config, which wins and locks those rows).
+//! A new piece of UI adds its rows here; nothing else needs to know the list.
+
+use rmpv::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Text,
+    Number { min: f64, max: f64 },
+    Bool,
+    Choice(&'static [&'static str]),
+    /// `#rrggbb`.
+    Color,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Val {
+    Text(String),
+    Num(f64),
+    Bool(bool),
+}
+
+pub struct Def {
+    pub key: &'static str,
+    pub kind: Kind,
+    pub default: &'static str,
+    pub label: &'static str,
+    pub help: &'static str,
+}
+
+const fn def(key: &'static str, kind: Kind, default: &'static str, label: &'static str, help: &'static str) -> Def {
+    Def { key, kind, default, label, help }
+}
+
+const fn num(min: f64, max: f64) -> Kind {
+    Kind::Number { min, max }
+}
+
+pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
+pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
+
+/// The settings page's sections, in order; `section` puts each setting in one.
+pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "plugins", "theme editor"];
+
+pub fn section(key: &str) -> &'static str {
+    match key {
+        k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
+        k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
+        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" => "bars",
+        k if k == "layout" || k.starts_with("tiles.") => "layout",
+        "cursor.blink" => "motion",
+        k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
+        k if k.starts_with("plugins.") || k.starts_with("plugin:") => "plugins",
+        _ => "appearance",
+    }
+}
+
+pub const DEFS: &[Def] = &[
+    def("theme", Kind::Text, "bbs", "theme", "bbs (design 004), base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
+    def("window.opaque", Kind::Bool, "true", "opaque window", "turn off the compositor's transparency and blur (Hyprland/Omarchy) so the theme's background shows"),
+    def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = design 004 (palette button toggles)"),
+    def("code.font", Kind::Text, "JetBrains Mono", "code font", "font family of the tiles' text"),
+    def("code.size", num(6.0, 48.0), "14", "code size", "px; Alt+= / Alt+- change it"),
+    def("code.line_height", num(1.0, 3.0), "1.7", "line height", "times the code size"),
+    def("ui.font", Kind::Text, "JetBrains Mono", "interface font", "bars and popups"),
+    def("ui.size", num(8.0, 32.0), "14", "interface size", "px"),
+    def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
+    def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),
+    def("notebook.python", Kind::Text, "", "notebook Python", "runs the kernel (needs jupyter_client + ipykernel); empty: the project's .venv, $VIRTUAL_ENV, then python3"),
+    def("notebook.plots", Kind::Bool, "true", "plots", "draw image outputs (matplotlib) under their cell"),
+    def("notebook.plot_rows", num(4.0, 60.0), "16", "plot height", "most text rows a plot takes"),
+    def("notebook.plot_theme", Kind::Bool, "true", "themed plots", "matplotlib in the theme's colours on a clear background; restart the kernel to apply"),
+    def("notebook.output_lines", num(1.0, 500.0), "40", "output lines", "most lines shown per output; the rest is counted"),
+    def("layout", Kind::Choice(LAYOUTS), "grid", "layout", "grid: equal cells · niri: scrolling columns · hyprland: dwindle splits · vertical: rows scrolling up and down"),
+    def("tiles.gap", num(0.0, 40.0), "1", "gap", "px between tiles"),
+    def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
+    def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
+    def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
+    def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
+    def("topbar.wordmark", Kind::Bool, "true", "wordmark", "VVIM in the top bar"),
+    def("topbar.clock", Kind::Bool, "true", "clock", "HH:MM in the top bar"),
+    def("topbar.tools", Kind::Bool, "true", "theme + settings", "palette and gear buttons"),
+    def("tree.open", Kind::Bool, "true", "file tree", "shown at start; Alt+B or the top bar's tree button toggles it"),
+    def("tree.width", num(160.0, 600.0), "280", "tree width", "px"),
+    def("tree.row_height", num(18.0, 40.0), "26", "tree row height", "px"),
+    def("tree.header_height", num(28.0, 64.0), "44", "tree header height", "px"),
+    def("tree.guides", Kind::Bool, "true", "tree guides", "├ └ │ lines"),
+    def("tree.git_marks", Kind::Bool, "true", "git marks", "M, A, ? beside files"),
+    def("tree.show_hidden", Kind::Bool, "true", "hidden files", "dotfiles in the tree (.git never shows)"),
+    def("topbar.tree_toggle", Kind::Bool, "true", "tree button", "in the top bar's left corner"),
+    def("tiles.name_tags", Kind::Bool, "true", "name tags", "file name in each tile's top-right corner"),
+    def("welcome.show", Kind::Bool, "true", "welcome", "art and hints in an empty tile"),
+    def("welcome.quotes", Kind::Bool, "true", "quotes", "a quote under the art instead of \"versatile vim\", changing every few seconds"),
+    def("welcome.quote_seconds", num(3.0, 600.0), "10", "quote time", "seconds each quote shows"),
+    def("welcome.hint", Kind::Text, "nothing open · Alt+P file · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
+    def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
+    def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
+    def("statusline.height", num(16.0, 64.0), "28", "statusline height", "px"),
+    def("statusline.branch", Kind::Bool, "true", "branch", "git branch segment"),
+    def("statusline.project", Kind::Bool, "true", "project", "folder segment"),
+    def("statusline.diagnostics", Kind::Bool, "true", "diagnostics", "error and warning counts"),
+    def("statusline.git", Kind::Bool, "true", "git changes", "+added ~changed -removed"),
+    def("statusline.lsp", Kind::Bool, "true", "LSP", "language servers attached"),
+    def("statusline.filetype", Kind::Bool, "true", "file type", ""),
+    def("statusline.notebook", Kind::Bool, "true", "notebook kernel", "kernel and its state (idle, busy) in a notebook"),
+    def("cmdline.popup", Kind::Bool, "false", "command-line popup", "the : and / line as a popup in the middle, as LazyVim (noice.nvim); restart VVIM to apply"),
+    def("plugins.off", Kind::Text, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
+    def("message_line", Kind::Bool, "true", "message line", "under the statusline; when off, it shows only while you type a command"),
+    def("colors.bg", Kind::Color, "#0b0d0b", "background", "tiles, when the colour scheme leaves it transparent"),
+    def("colors.fg", Kind::Color, "#dcd7c3", "text", "when the colour scheme sets none"),
+    def("colors.gap", Kind::Color, "#262b25", "gap colour", "between tiles"),
+    def("colors.bar", Kind::Color, "#000200", "bar colour", "statusline background"),
+    def("colors.bar_text", Kind::Color, "#a7a897", "bar text", "statusline text"),
+    def("colors.on_fill", Kind::Color, "#000200", "text on fills", "mode block text"),
+    def("colors.focus", Kind::Color, "#6B9E63", "focus colour", "focus line"),
+    def("colors.modified", Kind::Color, "#B9A05E", "modified mark", "[+] on unsaved files"),
+    def("colors.mode_normal", Kind::Color, "#6B9E63", "NORMAL", "mode block fill"),
+    def("colors.mode_insert", Kind::Color, "#B9A05E", "INSERT", "mode block fill"),
+    def("colors.mode_visual", Kind::Color, "#B06482", "VISUAL", "mode block fill"),
+    def("colors.mode_command", Kind::Color, "#B1BB1C", "COMMAND", "mode block fill"),
+    def("colors.mode_cell", Kind::Color, "#86A699", "CELL", "mode block fill in a notebook's cell mode"),
+    def("colors.mode_terminal", Kind::Color, "#5e9a94", "TERMINAL", "mode block fill"),
+    def("colors.wordmark", Kind::Color, "#6B9E63", "wordmark", ""),
+    def("colors.workspace", Kind::Color, "#dcd7c3", "workspace", "inactive workspace names"),
+    def("colors.workspace_active", Kind::Color, "#6B9E63", "active workspace", "fill"),
+    def("colors.add", Kind::Color, "#B9A05E", "add workspace", "+"),
+    def("colors.tools", Kind::Color, "#B06482", "theme + settings", "block fill"),
+    def("colors.clock", Kind::Color, "#dcd7c3", "clock", ""),
+    def("colors.name_tag", Kind::Color, "#7f8477", "name tag", "unfocused tiles"),
+    def("colors.branch", Kind::Color, "#262b25", "branch segment", "fill"),
+    def("colors.project", Kind::Color, "#171b17", "project segment", "fill"),
+    def("colors.error", Kind::Color, "#b8697a", "errors", "statusline count, removed lines"),
+    def("colors.warning", Kind::Color, "#B9A05E", "warnings", "statusline count, changed lines"),
+    def("colors.added", Kind::Color, "#6B9E63", "added lines", ""),
+    def("colors.welcome_art", Kind::Color, "#6B9E63", "welcome art", ""),
+    def("colors.welcome_text", Kind::Color, "#86A699", "welcome subtitle", ""),
+    def("colors.welcome_hint", Kind::Color, "#a7a897", "welcome hint", ""),
+    def("colors.welcome_shadow", Kind::Color, "#1f2e1f", "welcome shadow", "hard shadow under the art"),
+    def("colors.stripe_1", Kind::Color, "#B06482", "stripe 1", "welcome stripes, top to bottom"),
+    def("colors.stripe_2", Kind::Color, "#4C827D", "stripe 2", ""),
+    def("colors.stripe_3", Kind::Color, "#B9A05E", "stripe 3", ""),
+    def("colors.stripe_4", Kind::Color, "#99505F", "stripe 4", ""),
+    def("colors.stripe_5", Kind::Color, "#86A699", "stripe 5", ""),
+    def("colors.select", Kind::Color, "#1e231e", "selected row", "tree and lists"),
+    def("colors.tree_select_idle", Kind::Color, "#171b17", "selected row (unfocused)", "tree row when the tiles have focus"),
+    def("colors.tree_guide", Kind::Color, "#3d4842", "tree guides", ""),
+    def("colors.tree_toggle", Kind::Color, "#4C827D", "tree button", "fill while the tree shows"),
+    def("colors.tree_toggle_text", Kind::Color, "#5e9a94", "tree button text", "while the tree is hidden"),
+    def("colors.icon_folder", Kind::Color, "#5e9a94", "folder icon", ""),
+    def("colors.icon_folder_back", Kind::Color, "#4C827D", "open folder back", ""),
+    def("colors.icon_py", Kind::Color, "#6B9E63", ".py icon", ""),
+    def("colors.icon_ipynb", Kind::Color, "#B06482", ".ipynb icon", ""),
+    def("colors.icon_csv", Kind::Color, "#5e9a94", ".csv icon", ""),
+    def("colors.icon_md", Kind::Color, "#86A699", ".md icon", ""),
+    def("colors.icon_lua", Kind::Color, "#a7a897", ".lua icon", ""),
+    def("colors.icon_file", Kind::Color, "#a7a897", "other files", ""),
+    def("popup.dim", num(0.0, 1.0), "0.35", "behind popups", "how much of the tiles shows behind a popup (1 = all)"),
+    def("colors.popup_bg", Kind::Color, "#0e110e", "popup background", ""),
+    def("colors.popup_shadow", Kind::Color, "#000200", "popup shadow", "hard shadow"),
+    def("colors.box", Kind::Color, "#3d4842", "box border", "boxes in popups"),
+    def("colors.box_title", Kind::Color, "#86A699", "box title", "on the border"),
+    def("colors.picker", Kind::Color, "#B1BB1C", "find file", "tag, prompt, matches"),
+    def("colors.folder_tag", Kind::Color, "#B9A05E", "change folder", "tag, prompt, new path, matches"),
+    def("colors.keys_tag", Kind::Color, "#86A699", "keys", "tag and prompt"),
+    def("colors.run_tag", Kind::Color, "#6B9E63", "run", "tag, exit 0, run again"),
+    def("colors.mode_picker", Kind::Color, "#5e9a94", "PICKER", "mode block fill while a picker is open"),
+    def("colors.position", Kind::Color, "#4C827D", "position block", "line:col block fill"),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Bind {
+    /// Lower case, `+`-joined, sorted: `alt`, `alt+shift`, `ctrl+alt+shift`.
+    pub mods: String,
+    /// GDK key name, lower case: `return`, `left`, `q`.
+    pub key: String,
+    pub action: String,
+}
+
+pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
+    ("alt", "return", "terminal"),
+    ("alt", "w", "close"),
+    ("alt+shift", "w", "close_workspace"),
+    ("alt", "e", "open_file"),
+    ("alt", "f", "files"),
+    ("alt", "s", "split"),
+    ("alt", "z", "wrap"),
+    ("alt+shift", "v", "next_layout"),
+    ("alt", "c", "copy"),
+    ("alt", "v", "paste"),
+    ("alt+shift", "p", "plugins"),
+    ("alt", "t", "themes"),
+    ("alt+shift", "c", "config_workspace"),
+    ("alt", "comma", "settings"),
+    ("alt", "i", "hover"),
+    ("alt", "escape", "quit"),
+    ("alt", "left", "focus_left"),
+    ("alt", "right", "focus_right"),
+    ("alt", "up", "focus_up"),
+    ("alt", "down", "focus_down"),
+    ("alt+shift", "left", "resize_left"),
+    ("alt+shift", "right", "resize_right"),
+    ("alt+shift", "up", "resize_up"),
+    ("alt+shift", "down", "resize_down"),
+    ("alt+ctrl+shift", "left", "move_left"),
+    ("alt+ctrl+shift", "right", "move_right"),
+    ("alt+ctrl+shift", "up", "move_up"),
+    ("alt+ctrl+shift", "down", "move_down"),
+    ("alt", "equal", "code_bigger"),
+    ("alt", "minus", "code_smaller"),
+    ("alt", "b", "toggle_tree"),
+    ("alt", "p", "files"),
+    ("alt", "o", "folder"),
+    ("alt", "d", "folder"),
+    ("alt", "k", "keys"),
+    ("alt", "r", "run"),
+    ("alt", "1", "workspace_1"),
+    ("alt", "2", "workspace_2"),
+    ("alt", "3", "workspace_3"),
+    ("alt", "4", "workspace_4"),
+    ("alt", "5", "workspace_5"),
+    ("alt", "6", "workspace_6"),
+    ("alt", "7", "workspace_7"),
+    ("alt", "8", "workspace_8"),
+    ("alt", "9", "workspace_9"),
+    ("alt", "0", "workspace_10"),
+];
+
+pub const ACTIONS: &[&str] = &[
+    "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
+    "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "next_layout", "themes",
+    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "none",
+];
+
+/// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
+pub fn known_action(action: &str) -> bool {
+    ACTIONS.contains(&action) || action.strip_prefix("workspace_").and_then(|n| n.parse::<u8>().ok()).is_some_and(|n| (1..=10).contains(&n))
+}
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    values: BTreeMap<&'static str, Val>,
+    /// What `state.lua` holds (the settings page's and toggles' choices), rewritten whole.
+    state: BTreeMap<&'static str, Val>,
+    /// Keys set in `vvim.lua`: shown locked on the settings page.
+    pub locked: BTreeSet<&'static str>,
+    pub binds: Vec<Bind>,
+}
+
+impl Default for Settings {
+    fn default() -> Settings {
+        let values = DEFS.iter().map(|d| (d.key, parse(d, d.default).expect("defaults are valid"))).collect();
+        let binds = DEFAULT_BINDS.iter().map(|&(m, k, a)| Bind { mods: m.into(), key: k.into(), action: a.into() }).collect();
+        Settings { values, state: BTreeMap::new(), locked: BTreeSet::new(), binds }
+    }
+}
+
+fn parse(d: &Def, text: &str) -> Option<Val> {
+    match d.kind {
+        Kind::Text => Some(Val::Text(text.into())),
+        Kind::Number { min, max } => text.parse::<f64>().ok().filter(|n| (min..=max).contains(n)).map(Val::Num),
+        Kind::Bool => text.parse().ok().map(Val::Bool),
+        Kind::Choice(options) => {
+            let text = match text {
+                "columns" => "niri",
+                "dwindle" => "hyprland",
+                "stack" => "vertical",
+                t => t,
+            };
+            options.contains(&text).then(|| Val::Text(text.into()))
+        }
+        Kind::Color => rgb(text).map(|_| Val::Text(text.into())),
+    }
+}
+
+/// A settings-page row for one lazy.nvim plugin (`ours`: in VVIM's default set). Its
+/// value lives in `plugins.off`; rows are made once per session, so leaking is bounded.
+pub fn plugin_def(name: &str, ours: bool) -> &'static Def {
+    let key: &'static str = Box::leak(format!("plugin:{name}").into_boxed_str());
+    let help = if ours { "vvim · VVIM's default set" } else { "lazy.nvim · your spec in lua/plugins/" };
+    Box::leak(Box::new(def(key, Kind::Bool, "true", &key[7..], help)))
+}
+
+/// `#rrggbb` → 0xrrggbb.
+pub fn rgb(text: &str) -> Option<u32> {
+    let hex = text.strip_prefix('#').filter(|h| h.len() == 6)?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// A Lua value as the text `parse` reads.
+fn as_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => s.as_str().map(str::to_string),
+        Value::Boolean(b) => Some(b.to_string()),
+        Value::Integer(i) => Some(i.to_string()),
+        Value::F32(f) => Some(f.to_string()),
+        Value::F64(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+/// Nested tables to dotted keys: `{ tiles = { gap = 2 } }` → `tiles.gap = 2`.
+fn flatten(prefix: &str, v: &Value, out: &mut Vec<(String, Value)>) {
+    match v.as_map() {
+        Some(map) => {
+            for (k, v) in map {
+                let Some(k) = k.as_str() else { continue };
+                let key = if prefix.is_empty() { k.to_string() } else { format!("{prefix}.{k}") };
+                // A table setting a known key directly (none are tables today) would stop here.
+                flatten(&key, v, out);
+            }
+        }
+        // An empty Lua table arrives as an empty array.
+        None if prefix.is_empty() || v.as_array().is_some_and(Vec::is_empty) => {}
+        None => out.push((prefix.to_string(), v.clone())),
+    }
+}
+
+impl Settings {
+    /// Merges the tables the Lua side read: `{ state = {…}, config = {…}, binds = {…} }`.
+    /// Returns a message per bad entry; bad entries keep the earlier value.
+    pub fn load(read: &Value) -> (Settings, Vec<String>) {
+        let mut s = Settings::default();
+        let mut errors = Vec::new();
+        let field = |name: &str| read.as_map().and_then(|m| m.iter().find(|(k, _)| k.as_str() == Some(name))).map(|(_, v)| v.clone());
+        for (source, lock) in [("state", false), ("config", true)] {
+            let mut entries = Vec::new();
+            if let Some(table) = field(source) {
+                flatten("", &table, &mut entries);
+            }
+            for (key, value) in entries {
+                let file = if lock { "vvim.lua" } else { "state.lua" };
+                let Some(d) = DEFS.iter().find(|d| d.key == key) else {
+                    errors.push(format!("{file}: unknown setting {key}"));
+                    continue;
+                };
+                match as_text(&value).and_then(|t| parse(d, &t)) {
+                    Some(v) => {
+                        s.values.insert(d.key, v.clone());
+                        if !lock {
+                            s.state.insert(d.key, v);
+                        }
+                        if lock {
+                            s.locked.insert(d.key);
+                        }
+                    }
+                    None => errors.push(format!("{file}: {key} = {value} is not a valid {}", kind_name(d.kind))),
+                }
+            }
+        }
+        for b in field("binds").as_ref().and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
+            let get = |k: &str| b.as_map().and_then(|m| m.iter().find(|(key, _)| key.as_str() == Some(k))).and_then(|(_, v)| v.as_str()).map(str::to_lowercase);
+            let (Some(mods), Some(key), Some(action)) = (get("mods"), get("key"), get("action")) else {
+                errors.push("vvim.bind needs (mods, key, action)".into());
+                continue;
+            };
+            if !known_action(&action) {
+                errors.push(format!("vvim.bind: unknown action {action}"));
+                continue;
+            }
+            let mods = normal_mods(&mods);
+            s.binds.retain(|old| !(old.mods == mods && old.key == key));
+            s.binds.push(Bind { mods, key, action });
+        }
+        (s, errors)
+    }
+
+    pub fn text(&self, key: &str) -> &str {
+        match self.values.get(key) {
+            Some(Val::Text(t)) => t,
+            _ => panic!("{key} is not a text setting"),
+        }
+    }
+
+    pub fn num(&self, key: &str) -> f64 {
+        match self.values.get(key) {
+            Some(Val::Num(n)) => *n,
+            _ => panic!("{key} is not a number setting"),
+        }
+    }
+
+    pub fn plugin_on(&self, name: &str) -> bool {
+        !self.text("plugins.off").split(',').any(|n| n.trim() == name)
+    }
+
+    /// `plugins.off` with `name` switched.
+    pub fn toggle_plugin(&self, name: &str) -> Val {
+        let mut off: Vec<&str> = self.text("plugins.off").split(',').map(str::trim).filter(|n| !n.is_empty() && *n != name).collect();
+        if self.plugin_on(name) {
+            off.push(name);
+        }
+        Val::Text(off.join(","))
+    }
+
+    pub fn flag(&self, key: &str) -> bool {
+        match self.values.get(key) {
+            Some(Val::Bool(b)) => *b,
+            _ => panic!("{key} is not a bool setting"),
+        }
+    }
+
+    pub fn color(&self, key: &str) -> u32 {
+        rgb(self.text(key)).unwrap_or(0)
+    }
+
+    /// For in-session changes (Alt+= etc.); ignored for locked keys and bad values.
+    pub fn set_num(&mut self, key: &'static str, value: f64) -> bool {
+        let Some(d) = DEFS.iter().find(|d| d.key == key) else { return false };
+        if self.locked.contains(key) {
+            return false;
+        }
+        match parse(d, &value.to_string()) {
+            Some(v) => {
+                self.values.insert(d.key, v);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets `key` for this session only (theme previews); false when locked or invalid.
+    pub fn set_session(&mut self, key: &str, value: &str) -> bool {
+        let Some(d) = DEFS.iter().find(|d| d.key == key) else { return false };
+        match parse(d, value).filter(|_| !self.locked.contains(d.key)) {
+            Some(v) => {
+                self.values.insert(d.key, v);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Sets `key` for this session and in `state.lua`; returns that file's new text, or
+    /// `None` when vvim.lua locks the key or the value doesn't fit.
+    pub fn set_state(&mut self, key: &str, value: Val) -> Option<String> {
+        let d = DEFS.iter().find(|d| d.key == key)?;
+        if self.locked.contains(d.key) {
+            return None;
+        }
+        let text = match &value {
+            Val::Text(t) => t.clone(),
+            Val::Num(n) => n.to_string(),
+            Val::Bool(b) => b.to_string(),
+        };
+        let value = parse(d, &text)?;
+        self.values.insert(d.key, value.clone());
+        self.state.insert(d.key, value);
+        let mut out = String::from("-- Written by VVIM (settings page and toggles). vvim.lua wins over this file.\nreturn {\n");
+        for (k, v) in &self.state {
+            let v = match v {
+                Val::Text(t) => format!("{t:?}"),
+                Val::Num(n) => n.to_string(),
+                Val::Bool(b) => b.to_string(),
+            };
+            out.push_str(&format!("  [{k:?}] = {v},\n"));
+        }
+        out.push_str("}\n");
+        Some(out)
+    }
+
+    /// A theme's colours for every colour setting the user hasn't set (in vvim.lua or
+    /// state.lua).
+    pub fn apply_theme(&mut self, colours: &[(&str, u32)]) {
+        for (key, colour) in colours {
+            if let Some(d) = DEFS.iter().find(|d| d.key == *key)
+                && !self.locked.contains(d.key)
+                && !self.state.contains_key(d.key)
+            {
+                self.values.insert(d.key, Val::Text(format!("#{colour:06x}")));
+            }
+        }
+    }
+
+    pub fn action(&self, mods: &str, key: &str) -> Option<&str> {
+        self.binds.iter().rev().find(|b| b.mods == mods && b.key == key).map(|b| b.action.as_str()).filter(|a| *a != "none")
+    }
+}
+
+fn kind_name(kind: Kind) -> String {
+    match kind {
+        Kind::Text => "text".into(),
+        Kind::Number { min, max } => format!("number from {min} to {max}"),
+        Kind::Bool => "true/false".into(),
+        Kind::Choice(o) => format!("choice ({})", o.join(", ")),
+        Kind::Color => "#rrggbb colour".into(),
+    }
+}
+
+/// `Shift+Alt` → `alt+shift`: modifiers in one order, so binds compare as strings.
+pub fn normal_mods(mods: &str) -> String {
+    let mut parts: Vec<&str> = mods.split(['+', '-', ' ']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    let rank = |p: &&str| ["alt", "ctrl", "shift", "super"].iter().position(|r| r == p).unwrap_or(9);
+    parts.sort_by_key(rank);
+    parts.join("+").to_lowercase()
+}
+
+/// A Lua value for `template`.
+fn lua_value(d: &Def) -> String {
+    match d.kind {
+        Kind::Number { .. } | Kind::Bool => d.default.to_string(),
+        _ => format!("{:?}", d.default),
+    }
+}
+
+/// The `vvim.lua` written on first start: every setting, commented out at its default.
+pub fn template() -> String {
+    let mut out = String::from(
+        "-- VVIM's settings. Uncomment a line to set it; settings made here are locked on the\n\
+         -- settings page. `vvim --settings` lists them with their help.\n\
+         local vvim = require(\"vvim\")\n\nvvim.setup({\n",
+    );
+    for d in DEFS {
+        out.push_str(&format!("  -- [{:?}] = {}, -- {}: {}\n", d.key, lua_value(d), d.label, d.help));
+    }
+    out.push_str("})\n\n-- Keys: vvim.bind(mods, key, action); \"none\" removes a default.\n");
+    out.push_str(&format!("-- Actions: {}\n", ACTIONS.join(", ")));
+    out.push_str("-- vvim.bind(\"alt\", \"t\", \"terminal\")\n");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(pairs: Vec<(&str, Value)>) -> Value {
+        Value::Map(pairs.into_iter().map(|(k, v)| (Value::from(k), v)).collect())
+    }
+
+    #[test]
+    fn config_wins_over_state_and_locks() {
+        let read = map(vec![
+            ("state", map(vec![("tiles", map(vec![("gap", 4.into())])), ("layout", "columns".into())])),
+            ("config", map(vec![("tiles", map(vec![("gap", 8.into())])), ("statusline", map(vec![("source", "nvim".into())]))])),
+        ]);
+        let (s, errors) = Settings::load(&read);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(s.num("tiles.gap"), 8.0);
+        assert_eq!(s.text("layout"), "niri", "old layout names still load");
+        assert_eq!(s.text("statusline.source"), "nvim");
+        assert!(s.locked.contains("tiles.gap") && !s.locked.contains("layout"));
+    }
+
+    #[test]
+    fn plugins_toggle_in_and_out_of_the_off_list() {
+        let read = map(vec![("state", map(vec![("plugins", map(vec![("off", "noice.nvim, gitsigns.nvim".into())]))]))]);
+        let (s, _) = Settings::load(&read);
+        assert!(!s.plugin_on("gitsigns.nvim") && s.plugin_on("which-key.nvim"));
+        assert_eq!(s.toggle_plugin("gitsigns.nvim"), Val::Text("noice.nvim".into()));
+        assert_eq!(s.toggle_plugin("which-key.nvim"), Val::Text("noice.nvim,gitsigns.nvim,which-key.nvim".into()));
+    }
+
+    #[test]
+    fn bad_entries_keep_the_default_and_say_why() {
+        let read = map(vec![("config", map(vec![("tiles", map(vec![("gap", 400.into()), ("gapp", 1.into())])), ("layout", "spiral".into())]))]);
+        let (s, errors) = Settings::load(&read);
+        assert_eq!(s.num("tiles.gap"), 1.0);
+        assert_eq!(s.text("layout"), "grid");
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().any(|e| e.contains("unknown setting tiles.gapp")));
+    }
+
+    #[test]
+    fn binds_replace_defaults_and_none_unbinds() {
+        let bind = |m: &str, k: &str, a: &str| map(vec![("mods", m.into()), ("key", k.into()), ("action", a.into())]);
+        let read = map(vec![("binds", Value::Array(vec![bind("Shift+Alt", "Left", "move_left"), bind("alt", "q", "none"), bind("alt", "x", "explode")]))]);
+        let (s, errors) = Settings::load(&read);
+        assert_eq!(s.action("alt+shift", "left"), Some("move_left"));
+        assert_eq!(s.action("alt", "q"), None);
+        assert_eq!(s.action("alt", "return"), Some("terminal"));
+        assert_eq!(errors, ["vvim.bind: unknown action explode"]);
+    }
+
+    #[test]
+    fn state_keeps_earlier_choices_and_respects_locks() {
+        let read = map(vec![("state", map(vec![("layout", "columns".into())])), ("config", map(vec![("tiles", map(vec![("gap", 3.into())]))]))]);
+        let (mut s, _) = Settings::load(&read);
+        let text = s.set_state("theme.omarchy", Val::Bool(true)).unwrap();
+        assert!(s.flag("theme.omarchy"));
+        assert!(text.contains("[\"layout\"] = \"niri\",") && text.contains("[\"theme.omarchy\"] = true,"), "{text}");
+        assert!(!text.contains("tiles.gap"), "vvim.lua's values stay out of state.lua");
+        assert!(s.set_state("tiles.gap", Val::Num(5.0)).is_none(), "locked");
+    }
+
+    #[test]
+    fn a_theme_fills_only_colours_the_user_left_alone() {
+        let read = map(vec![("config", map(vec![("colors", map(vec![("focus", "#123456".into())]))]))]);
+        let (mut s, _) = Settings::load(&read);
+        s.apply_theme(&[("colors.focus", 0xff0000), ("colors.gap", 0x00ff00)]);
+        assert_eq!(s.color("colors.focus"), 0x123456);
+        assert_eq!(s.color("colors.gap"), 0x00ff00);
+    }
+
+    #[test]
+    fn empty_lua_tables_are_no_settings() {
+        let read = map(vec![("state", Value::Array(vec![])), ("config", map(vec![("tiles", Value::Array(vec![]))]))]);
+        assert!(Settings::load(&read).1.is_empty());
+    }
+
+    #[test]
+    fn the_template_lists_every_setting_commented_out() {
+        let t = template();
+        for d in DEFS {
+            assert!(t.contains(&format!("-- [{:?}]", d.key)), "{}", d.key);
+        }
+        assert!(t.contains("-- [\"tiles.gap\"] = 1,") && t.contains("-- [\"layout\"] = \"grid\","));
+    }
+
+    #[test]
+    fn every_default_parses() {
+        let s = Settings::default();
+        for d in DEFS {
+            assert!(s.values.contains_key(d.key), "{}", d.key);
+        }
+        for (_, _, a) in DEFAULT_BINDS {
+            assert!(known_action(a), "{a}");
+        }
+        assert!(!known_action("workspace_11") && !known_action("explode"));
+    }
+}

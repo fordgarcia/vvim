@@ -1,0 +1,53 @@
+# Maintainer: fordgarcia
+#
+# Builds VVIM from the checkout this file lives in (no download):
+#   cd packaging/arch && makepkg -si
+
+pkgname=vvim
+pkgver=0.7.0alpha11
+pkgrel=1
+pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
+arch=('x86_64' 'aarch64')
+url="https://github.com/fordgarcia/vvim"
+license=('GPL-3.0-or-later')
+depends=('neovim>=0.10' 'gtk4' 'cairo' 'pango' 'glib2' 'gcc-libs' 'glibc' 'git')
+makedepends=('cargo')
+optdepends=('ttf-jetbrains-mono: the designed font (falls back to the default monospace)'
+            'tree-sitter-cli: syntax parsers beyond the ones Neovim ships'
+            'curl: downloads the completion engine binary'
+            'python-jupyter-client: run notebook (.ipynb) cells'
+            'python-ipykernel: the Python kernel for notebooks'
+            'omarchy: the palette button follows its theme')
+options=('!debug' '!lto')
+
+_root="$(realpath "$startdir/../..")"
+
+prepare() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p vvim
+}
+
+check() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --release -p vvim -p vvim-core
+}
+
+package() {
+  cd "$_root"
+  install -Dm755 "$srcdir/target/release/vvim" "$pkgdir/usr/bin/vvim"
+  install -Dm644 crates/vvim/data/dev.vvim.VVIM.desktop "$pkgdir/usr/share/applications/dev.vvim.VVIM.desktop"
+  install -Dm644 crates/vvim/data/dev.vvim.VVIM.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.vvim.VVIM.svg"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

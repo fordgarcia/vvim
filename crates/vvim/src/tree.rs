@@ -1,0 +1,504 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The file tree (design 004 §9–10): the workspace folder's entries as rows with guides,
+//! filled icons and git marks. The model is plain data; `draw` paints it.
+
+use crate::render::rgb;
+use crate::settings::Settings;
+use gtk4::cairo::Context;
+use gtk4::pango;
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+use std::path::{Path, PathBuf};
+use vvim_core::tiles::Rect;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Row {
+    pub path: PathBuf,
+    pub dir: bool,
+    pub open: bool,
+    /// For each level down to this row: whether that ancestor (and last, this row) is
+    /// the last of its siblings; draws `│ ` / `  ` and `├ ` / `└ `.
+    pub lasts: Vec<bool>,
+}
+
+#[derive(Default)]
+pub struct Tree {
+    pub root: PathBuf,
+    expanded: HashSet<PathBuf>,
+    pub rows: Vec<Row>,
+    pub selected: usize,
+    /// First row shown.
+    pub top: usize,
+    /// Path → `M`, `A` or `?` from `git status`.
+    pub git: HashMap<PathBuf, char>,
+    pub show_hidden: bool,
+}
+
+/// A directory's entries: folders first, then by name ignoring case; `.git` never shows.
+fn list(dir: &Path, hidden: bool) -> Vec<(PathBuf, bool)> {
+    let mut out: Vec<(PathBuf, bool)> = std::fs::read_dir(dir)
+        .map(|it| {
+            it.filter_map(Result::ok)
+                .filter(|e| {
+                    let name = e.file_name();
+                    let name = name.to_string_lossy();
+                    name != ".git" && (hidden || !name.starts_with('.'))
+                })
+                .map(|e| {
+                    let path = e.path();
+                    let dir = path.is_dir();
+                    (path, dir)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort_by_key(|(p, dir)| (!dir, p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()));
+    out
+}
+
+impl Tree {
+    pub fn set_root(&mut self, root: &Path) {
+        if self.root != root {
+            self.root = root.to_path_buf();
+            self.expanded.clear();
+            self.selected = 0;
+            self.top = 0;
+            self.git.clear();
+            self.rebuild();
+        }
+    }
+
+    pub fn rebuild(&mut self) {
+        let selected = self.rows.get(self.selected).map(|r| r.path.clone());
+        self.rows.clear();
+        let root = self.root.clone();
+        self.walk(&root, &mut Vec::new());
+        self.selected = selected.and_then(|p| self.rows.iter().position(|r| r.path == p)).unwrap_or(0).min(self.rows.len().saturating_sub(1));
+    }
+
+    fn walk(&mut self, dir: &Path, lasts: &mut Vec<bool>) {
+        let entries = list(dir, self.show_hidden);
+        let n = entries.len();
+        for (i, (path, is_dir)) in entries.into_iter().enumerate() {
+            lasts.push(i + 1 == n);
+            let open = is_dir && self.expanded.contains(&path);
+            self.rows.push(Row { path: path.clone(), dir: is_dir, open, lasts: lasts.clone() });
+            if open {
+                self.walk(&path, lasts);
+            }
+            lasts.pop();
+        }
+    }
+
+    pub fn selected_row(&self) -> Option<&Row> {
+        self.rows.get(self.selected)
+    }
+
+    pub fn move_by(&mut self, delta: isize) {
+        if !self.rows.is_empty() {
+            self.selected = self.selected.saturating_add_signed(delta).min(self.rows.len() - 1);
+        }
+    }
+
+    /// Opens or closes the folder at row `i`.
+    pub fn toggle(&mut self, i: usize) {
+        let Some(row) = self.rows.get(i).filter(|r| r.dir) else { return };
+        let path = row.path.clone();
+        if !self.expanded.remove(&path) {
+            self.expanded.insert(path);
+        }
+        self.selected = i;
+        self.rebuild();
+    }
+
+    /// `h`: closes the selected folder, else goes to its parent folder's row.
+    pub fn collapse(&mut self) {
+        let Some(row) = self.selected_row() else { return };
+        if row.open {
+            self.toggle(self.selected);
+        } else if let Some(parent) = row.path.parent().map(Path::to_path_buf)
+            && let Some(i) = self.rows.iter().position(|r| r.path == parent)
+        {
+            self.selected = i;
+        }
+    }
+
+    pub fn collapse_all(&mut self) {
+        self.expanded.clear();
+        self.rebuild();
+    }
+
+    /// Keeps the selected row among `visible` rows from `top`.
+    pub fn scroll_to_selected(&mut self, visible: usize) {
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if visible > 0 && self.selected >= self.top + visible {
+            self.top = self.selected + 1 - visible;
+        }
+    }
+
+    pub fn guides(row: &Row) -> String {
+        let mut out = String::new();
+        for (i, &last) in row.lasts.iter().enumerate() {
+            let own = i + 1 == row.lasts.len();
+            out.push_str(match (own, last) {
+                (true, true) => "└ ",
+                (true, false) => "├ ",
+                (false, true) => "  ",
+                (false, false) => "│ ",
+            });
+        }
+        out
+    }
+}
+
+/// `git status --porcelain=v1 -z` → path → `M`, `A` or `?` (files only).
+pub fn parse_git_status(root: &Path, out: &[u8]) -> HashMap<PathBuf, char> {
+    let mut marks = HashMap::new();
+    let mut fields = out.split(|&b| b == 0).filter(|f| f.len() > 3);
+    while let Some(f) = fields.next() {
+        let (xy, path) = (&f[..2], String::from_utf8_lossy(&f[3..]).into_owned());
+        let mark = if xy.contains(&b'?') {
+            '?'
+        } else if xy.contains(&b'A') {
+            'A'
+        } else {
+            'M'
+        };
+        // A rename lists the old path next; skip it.
+        if xy.contains(&b'R') {
+            fields.next();
+        }
+        marks.insert(root.join(path.trim_end_matches('/')), mark);
+    }
+    marks
+}
+
+pub fn git_status(root: &Path) -> HashMap<PathBuf, char> {
+    let out = std::process::Command::new("git").arg("-C").arg(root).args(["status", "--porcelain=v1", "-z"]).output();
+    match out {
+        Ok(o) if o.status.success() => {
+            // Paths are relative to the repository's top, which may be above `root`.
+            let top = std::process::Command::new("git").arg("-C").arg(root).args(["rev-parse", "--show-toplevel"]).output().ok().map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+            parse_git_status(&top.unwrap_or_else(|| root.to_path_buf()), &o.stdout)
+        }
+        _ => HashMap::new(),
+    }
+}
+
+/// Header buttons, left to right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Button {
+    NewFile,
+    NewFolder,
+    Refresh,
+    CollapseAll,
+}
+
+/// A click target in the drawn tree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Hit {
+    Row(usize),
+    Button(Button),
+}
+
+fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+    if bold {
+        f.set_weight(pango::Weight::Bold);
+    }
+    f
+}
+
+/// Rows that fit under the header.
+pub fn visible_rows(s: &Settings, r: Rect) -> usize {
+    ((r.h - s.num("tree.header_height")) / s.num("tree.row_height")).max(0.0) as usize
+}
+
+/// Design 004 §9: header (folder name + four buttons), then rows. Returns click targets.
+pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    rgb(cr, s.color("colors.bg"));
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (font, bold) = (ui_font(s, false), ui_font(s, true));
+    let header = s.num("tree.header_height");
+    let text = |layout: &pango::Layout, f: &pango::FontDescription, t: &str, colour: u32, x: f64, y: f64, h: f64| {
+        layout.set_font_description(Some(f));
+        layout.set_text(t);
+        let (w, th) = layout.pixel_size();
+        rgb(cr, colour);
+        cr.move_to(x, y + (h - th as f64) / 2.0);
+        pangocairo::functions::show_layout(cr, layout);
+        w as f64
+    };
+    let name = tree.root.file_name().map_or_else(|| tree.root.display().to_string(), |n| n.to_string_lossy().into_owned());
+    let _ = cr.save();
+    cr.rectangle(r.x, r.y, r.w - 4.0 * 28.0 - 12.0, header);
+    cr.clip();
+    text(&layout, &bold, &name, s.color("colors.fg"), r.x + 16.0, r.y, header);
+    let _ = cr.restore();
+    let buttons = [Button::NewFile, Button::NewFolder, Button::Refresh, Button::CollapseAll];
+    for (i, b) in buttons.into_iter().enumerate() {
+        let br = Rect { x: r.x + r.w - 12.0 - (4 - i) as f64 * 28.0, y: r.y + (header - 28.0) / 2.0, w: 28.0, h: 28.0 };
+        button_icon(cr, b, br, s.color("colors.bar_text"));
+        hits.push((br, Hit::Button(b)));
+    }
+
+    let row_h = s.num("tree.row_height");
+    let visible = visible_rows(s, r);
+    for (n, row) in tree.rows.iter().enumerate().skip(tree.top).take(visible) {
+        let y = r.y + header + (n - tree.top) as f64 * row_h;
+        let rr = Rect { x: r.x + 8.0, y, w: r.w - 16.0, h: row_h };
+        let selected = n == tree.selected;
+        if selected {
+            rgb(cr, s.color(if focused { "colors.select" } else { "colors.tree_select_idle" }));
+            cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+            let _ = cr.fill();
+        }
+        let mut x = rr.x + 4.0;
+        if s.flag("tree.guides") {
+            x += text(&layout, &font, &Tree::guides(row), s.color("colors.tree_guide"), x, y, row_h);
+        }
+        icon(cr, s, &row.path, row.dir, row.open, x, y + row_h / 2.0);
+        x += 24.0;
+        let label = row.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let colour = if row.dir || selected { s.color("colors.fg") } else { s.color("colors.bar_text") };
+        let _ = cr.save();
+        cr.rectangle(x, y, (rr.x + rr.w - 24.0 - x).max(0.0), row_h);
+        cr.clip();
+        text(&layout, if selected { &bold } else { &font }, &label, colour, x, y, row_h);
+        let _ = cr.restore();
+        if s.flag("tree.git_marks")
+            && let Some(&mark) = tree.git.get(&row.path)
+        {
+            let key = match mark {
+                'A' => "colors.added",
+                '?' => "colors.name_tag",
+                _ => "colors.modified",
+            };
+            text(&layout, &font, &mark.to_string(), s.color(key), rr.x + rr.w - 16.0, y, row_h);
+        }
+        hits.push((rr, Hit::Row(n)));
+    }
+    hits
+}
+
+fn button_icon(cr: &Context, b: Button, r: Rect, ink: u32) {
+    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+    rgb(cr, ink);
+    cr.set_line_width(1.6);
+    match b {
+        Button::NewFile | Button::NewFolder => {
+            if b == Button::NewFile {
+                cr.rectangle(cx - 5.0, cy - 7.0, 10.0, 14.0);
+            } else {
+                cr.rectangle(cx - 7.0, cy - 5.0, 14.0, 11.0);
+            }
+            cr.move_to(cx - 3.0, cy);
+            cr.line_to(cx + 3.0, cy);
+            cr.move_to(cx, cy - 3.0);
+            cr.line_to(cx, cy + 3.0);
+        }
+        Button::Refresh => {
+            cr.arc(cx, cy, 6.0, 0.3, 1.75 * PI);
+            cr.move_to(cx + 6.0, cy - 5.0);
+            cr.line_to(cx + 6.0, cy - 1.0);
+            cr.line_to(cx + 2.0, cy - 1.0);
+        }
+        Button::CollapseAll => {
+            for (x0, y0, x1, y1) in [(-6.0, 6.0, -1.0, 1.0), (6.0, -6.0, 1.0, -1.0)] {
+                cr.move_to(cx + x0, cy + y0);
+                cr.line_to(cx + x1, cy + y1);
+            }
+            cr.move_to(cx - 4.0, cy + 1.0);
+            cr.line_to(cx - 1.0, cy + 1.0);
+            cr.line_to(cx - 1.0, cy + 4.0);
+            cr.move_to(cx + 4.0, cy - 1.0);
+            cr.line_to(cx + 1.0, cy - 1.0);
+            cr.line_to(cx + 1.0, cy - 4.0);
+        }
+    }
+    let _ = cr.stroke();
+}
+
+/// Design 004 §10: filled 16px icons on a 24-unit grid, marks in the fill's ink colour.
+pub fn icon(cr: &Context, s: &Settings, path: &Path, dir: bool, open: bool, x: f64, cy: f64) {
+    let _ = cr.save();
+    cr.translate(x, cy - 8.0);
+    cr.scale(16.0 / 24.0, 16.0 / 24.0);
+    let ink = s.color("colors.on_fill");
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let rounded = |cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64| {
+        cr.new_sub_path();
+        cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
+        cr.arc(x + w - r, y + h - r, r, 0.0, PI / 2.0);
+        cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
+        cr.arc(x + r, y + r, r, PI, 1.5 * PI);
+        cr.close_path();
+    };
+    let mark_text = |cr: &Context, t: &str, size: f64, y: f64| {
+        let layout = pangocairo::functions::create_layout(cr);
+        let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), size));
+        f.set_weight(pango::Weight::Bold);
+        layout.set_font_description(Some(&f));
+        layout.set_text(t);
+        let (w, h) = layout.pixel_size();
+        rgb(cr, ink);
+        cr.move_to(12.0 - w as f64 / 2.0, y - h as f64 / 2.0);
+        pangocairo::functions::show_layout(cr, &layout);
+    };
+    if dir && open {
+        rgb(cr, s.color("colors.icon_folder_back"));
+        cr.move_to(2.0, 5.5);
+        cr.line_to(9.0, 4.0);
+        cr.line_to(11.0, 6.5);
+        cr.line_to(20.5, 6.5);
+        cr.line_to(20.5, 10.0);
+        cr.line_to(6.5, 10.0);
+        cr.line_to(3.0, 19.0);
+        cr.line_to(2.0, 19.0);
+        cr.close_path();
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.icon_folder"));
+        cr.move_to(6.5, 10.0);
+        cr.line_to(23.0, 10.0);
+        cr.line_to(19.5, 20.0);
+        cr.line_to(3.0, 20.0);
+        cr.close_path();
+        let _ = cr.fill();
+    } else if dir {
+        rgb(cr, s.color("colors.icon_folder"));
+        cr.move_to(2.0, 5.5);
+        cr.line_to(9.0, 4.0);
+        cr.line_to(11.0, 6.5);
+        cr.line_to(22.0, 6.5);
+        cr.line_to(22.0, 20.0);
+        cr.line_to(2.0, 20.0);
+        cr.close_path();
+        let _ = cr.fill();
+    } else {
+        match ext.as_str() {
+            "py" => {
+                rgb(cr, s.color("colors.icon_py"));
+                rounded(cr, 2.0, 2.0, 20.0, 20.0, 4.0);
+                let _ = cr.fill();
+                mark_text(cr, "py", 11.0, 12.0);
+            }
+            "ipynb" => {
+                rgb(cr, s.color("colors.icon_ipynb"));
+                rounded(cr, 4.0, 2.0, 16.0, 20.0, 2.0);
+                let _ = cr.fill();
+                rgb(cr, ink);
+                cr.set_line_width(1.6);
+                cr.move_to(8.5, 2.0);
+                cr.line_to(8.5, 22.0);
+                let _ = cr.stroke();
+                for y in [8.5, 15.5] {
+                    cr.arc(14.5, y, 1.7, 0.0, 2.0 * PI);
+                    let _ = cr.fill();
+                }
+            }
+            "csv" | "tsv" => {
+                rgb(cr, s.color("colors.icon_csv"));
+                rounded(cr, 2.0, 3.0, 20.0, 18.0, 2.0);
+                let _ = cr.fill();
+                rgb(cr, ink);
+                cr.set_line_width(1.6);
+                for (a, b, c, d) in [(2.0, 9.0, 22.0, 9.0), (2.0, 15.0, 22.0, 15.0), (9.0, 3.0, 9.0, 21.0)] {
+                    cr.move_to(a, b);
+                    cr.line_to(c, d);
+                }
+                let _ = cr.stroke();
+            }
+            "md" | "markdown" => {
+                rgb(cr, s.color("colors.icon_md"));
+                rounded(cr, 1.0, 5.0, 22.0, 14.0, 2.0);
+                let _ = cr.fill();
+                mark_text(cr, "M↓", 9.0, 12.0);
+            }
+            "lua" => {
+                rgb(cr, s.color("colors.icon_lua"));
+                cr.arc(11.0, 13.0, 8.0, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+                cr.arc(20.5, 3.5, 2.2, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+                rgb(cr, ink);
+                cr.arc(14.0, 10.0, 2.4, 0.0, 2.0 * PI);
+                let _ = cr.fill();
+            }
+            _ => {
+                rgb(cr, s.color("colors.icon_file"));
+                cr.move_to(5.0, 2.0);
+                cr.line_to(14.0, 2.0);
+                cr.line_to(19.0, 7.0);
+                cr.line_to(19.0, 22.0);
+                cr.line_to(5.0, 22.0);
+                cr.close_path();
+                let _ = cr.fill();
+            }
+        }
+    }
+    let _ = cr.restore();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vvim-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for d in ["data", "exports", ".git", ".cache"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        for f in ["README.md", "b.py", "data/set.csv", ".env"] {
+            std::fs::write(dir.join(f), "").unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn folders_first_git_hidden_and_guides() {
+        let dir = scratch();
+        let mut t = Tree { show_hidden: true, ..Tree::default() };
+        t.set_root(&dir);
+        let names: Vec<String> = t.rows.iter().map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, [".cache", "data", "exports", ".env", "b.py", "README.md"]);
+        t.toggle(1);
+        assert_eq!(t.rows[2].path, dir.join("data/set.csv"));
+        assert_eq!(Tree::guides(&t.rows[2]), "│ └ ");
+        assert_eq!(Tree::guides(t.rows.last().unwrap()), "└ ");
+        t.collapse();
+        assert_eq!(t.selected, 1, "h on a file goes to its folder");
+        t.collapse();
+        assert_eq!(t.rows.len(), 6, "h on an open folder closes it");
+        t.show_hidden = false;
+        t.rebuild();
+        assert_eq!(t.rows.len(), 4);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn git_marks_parse() {
+        let out = b" M src/a.rs\0A  new.py\0?? notes/\0R  b.rs\0old.rs\0";
+        let m = parse_git_status(Path::new("/r"), out);
+        assert_eq!(m[Path::new("/r/src/a.rs")], 'M');
+        assert_eq!(m[Path::new("/r/new.py")], 'A');
+        assert_eq!(m[Path::new("/r/notes")], '?');
+        assert_eq!(m[Path::new("/r/b.rs")], 'M');
+        assert!(!m.contains_key(Path::new("/r/old.rs")));
+    }
+
+    #[test]
+    fn scrolling_keeps_the_selection_in_sight() {
+        let mut t = Tree { rows: (0..30).map(|i| Row { path: PathBuf::from(i.to_string()), dir: false, open: false, lasts: vec![false] }).collect(), ..Tree::default() };
+        t.selected = 25;
+        t.scroll_to_selected(10);
+        assert_eq!(t.top, 16);
+        t.move_by(-100);
+        t.scroll_to_selected(10);
+        assert_eq!((t.selected, t.top), (0, 0));
+    }
+}

@@ -1,0 +1,387 @@
+-- VVIM's side inside Neovim. The window runs this (nvim_exec_lua) before Neovim reads
+-- init.lua, with its RPC channel, the paths of vvim.lua and state.lua and the sources of
+-- the distro, its theme and the notebook, so any config can require("vvim") and VVIM's
+-- own init.lua can require("vvim.distro").
+local channel, config_path, state_path, distro_source, theme_source, notebook_source, bridge_source = ...
+package.preload["vvim.distro"] = function()
+  return assert(loadstring(distro_source, "=vvim/distro.lua"))()
+end
+package.preload["vvim.theme"] = function()
+  return assert(loadstring(theme_source, "=vvim/theme.lua"))()
+end
+package.preload["vvim.notebook"] = function()
+  return assert(loadstring(notebook_source, "=vvim/notebook.lua"))()
+end
+local M = { config = {}, binds = {}, errors = {} }
+local read_once = false
+
+local function notify(...)
+  vim.rpcnotify(channel, "vvim", ...)
+end
+
+local function changed()
+  if read_once then
+    notify("config", M._read())
+  end
+end
+
+--- vvim.setup({ layout = "niri", tiles = { gap = 2 }, ... }): merged into earlier calls.
+function M.setup(opts)
+  M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+  changed()
+end
+
+--- vvim.bind("alt", "p", "files"): "none" as the action removes a default bind.
+function M.bind(mods, key, action)
+  table.insert(M.binds, { mods = mods, key = key, action = action })
+  changed()
+end
+
+local function read_state()
+  if not vim.uv.fs_stat(state_path) then
+    return {}
+  end
+  local ok, result = pcall(dofile, state_path)
+  if ok and type(result) == "table" then
+    return result
+  elseif not ok then
+    table.insert(M.errors, result)
+  end
+  return {}
+end
+
+--- A setting as vvim.lua, then state.lua, set it (`nil`: the default). Nested and
+--- dotted forms both count: `tiles = { gap = 2 }` and `["tiles.gap"] = 2`.
+function M.get(key)
+  local function find(t)
+    if t[key] ~= nil then
+      return t[key]
+    end
+    local node = t
+    for part in key:gmatch("[^.]+") do
+      if type(node) ~= "table" then
+        return nil
+      end
+      node = node[part]
+    end
+    return node
+  end
+  local v = find(M.config)
+  if v == nil then
+    v = find(read_state())
+  end
+  return v
+end
+
+function M._read()
+  read_once = true
+  local state = read_state()
+  local errors = M.errors
+  M.errors = {}
+  return { config = M.config, binds = M.binds, state = state, errors = errors }
+end
+
+--- Tells the window something changed (`refresh` re-reads the file tree).
+function M.notify(...)
+  notify(...)
+end
+
+-- File operations for the tree's menu. Names come through vim.ui.input, so prompt
+-- plugins style them; open buffers follow a renamed or moved file.
+local function follow(old, new)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.api.nvim_buf_get_name(buf)
+    if name == old or vim.startswith(name, old .. "/") then
+      vim.api.nvim_buf_set_name(buf, new .. name:sub(#old + 1))
+      if not vim.bo[buf].modified and vim.api.nvim_buf_is_loaded(buf) then
+        vim.api.nvim_buf_call(buf, function()
+          vim.cmd("silent! edit!")
+        end)
+      end
+    end
+  end
+end
+
+local function move(old, new)
+  if new == old then
+    return
+  end
+  if vim.uv.fs_stat(new) then
+    vim.notify("vvim: " .. new .. " already exists", vim.log.levels.ERROR)
+    return
+  end
+  vim.fn.mkdir(vim.fn.fnamemodify(new, ":h"), "p")
+  local ok, err = vim.uv.fs_rename(old, new)
+  if not ok then
+    vim.notify("vvim: " .. err, vim.log.levels.ERROR)
+    return
+  end
+  follow(old, new)
+  notify("refresh")
+end
+
+M.fs = {}
+
+function M.fs.rename(path)
+  vim.ui.input({ prompt = "rename to: ", default = vim.fn.fnamemodify(path, ":t") }, function(name)
+    if name and name ~= "" and not name:find("/") then
+      move(path, vim.fn.fnamemodify(path, ":h") .. "/" .. name)
+    end
+  end)
+end
+
+function M.fs.move(path)
+  vim.ui.input({ prompt = "move to: ", default = path, completion = "file" }, function(to)
+    if to and to ~= "" then
+      move(path, vim.fn.fnamemodify(vim.fn.expand(to), ":p"):gsub("/$", ""))
+    end
+  end)
+end
+
+--- To the trash (gio), else, after asking again, for good.
+function M.fs.delete(path)
+  local name = vim.fn.fnamemodify(path, ":t")
+  if vim.fn.confirm("Move " .. name .. " to the trash?", "&Trash\n&Cancel", 2) ~= 1 then
+    return
+  end
+  local ok = vim.fn.executable("gio") == 1 and vim.system({ "gio", "trash", path }):wait().code == 0
+  if not ok then
+    if vim.fn.confirm("No trash here. Delete " .. name .. " for good?", "&Delete\n&Cancel", 2) ~= 1 then
+      return
+    end
+    vim.fn.delete(path, "rf")
+  end
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local b = vim.api.nvim_buf_get_name(buf)
+    if (b == path or vim.startswith(b, path .. "/")) and not vim.bo[buf].modified then
+      pcall(vim.api.nvim_buf_delete, buf, { force = false })
+    end
+  end
+  notify("refresh")
+end
+
+package.loaded.vvim = M
+
+if vim.uv.fs_stat(config_path) then
+  local ok, err = pcall(dofile, config_path)
+  if not ok then
+    table.insert(M.errors, err)
+  end
+end
+
+-- <C-w>h/j/k/l move between VVIM's tiles, which may not match Neovim's window order.
+for key, dir in pairs({ h = "left", j = "down", k = "up", l = "right" }) do
+  vim.keymap.set("n", "<C-w>" .. key, function()
+    notify("focus", dir)
+  end, { desc = "VVIM: focus tile " .. dir })
+end
+
+local group = vim.api.nvim_create_augroup("vvim", {})
+
+-- A new workspace has no folder until one is picked (Alt+D); picking one is a :tcd.
+vim.api.nvim_create_autocmd("DirChanged", {
+  group = group,
+  callback = function()
+    vim.t.vvim_nofolder = nil
+  end,
+})
+
+-- A new workspace left without a folder (Esc on the folder popup, then away) closes,
+-- unless it holds something: a file, a terminal or unsaved text.
+vim.api.nvim_create_autocmd("TabLeave", {
+  group = group,
+  callback = function()
+    local tab = vim.api.nvim_get_current_tabpage()
+    if not vim.t[tab].vvim_nofolder then
+      return
+    end
+    vim.schedule(function()
+      if not vim.api.nvim_tabpage_is_valid(tab) or tab == vim.api.nvim_get_current_tabpage() or not vim.t[tab].vvim_nofolder then
+        return
+      end
+      for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        local float = vim.api.nvim_win_get_config(win).relative ~= ""
+        if not float and (vim.api.nvim_buf_get_name(buf) ~= "" or vim.bo[buf].modified or vim.bo[buf].buftype ~= "") then
+          return
+        end
+      end
+      vim.cmd.tabclose(vim.api.nvim_tabpage_get_number(tab))
+    end)
+  end,
+})
+
+-- VVIM draws its own tree and welcome: no netrw, and `vvim <folder>` makes that folder the
+-- workspace's with an empty tile.
+vim.g.loaded_netrw = 1
+vim.g.loaded_netrwPlugin = 1
+vim.api.nvim_create_autocmd("VimEnter", {
+  group = group,
+  once = true,
+  callback = function()
+    local arg = vim.fn.argv(0)
+    if vim.fn.argc() ~= 1 or vim.fn.isdirectory(arg) ~= 1 then
+      return
+    end
+    local dir_buf = vim.api.nvim_get_current_buf()
+    vim.cmd.cd(vim.fn.fnameescape(arg))
+    vim.cmd.enew()
+    vim.api.nvim_buf_delete(dir_buf, { force = true })
+    vim.cmd.argdelete("*")
+  end,
+})
+
+-- A new split: tell the window whether it stacks (col) or sits beside (row).
+vim.api.nvim_create_autocmd("WinNew", {
+  group = group,
+  callback = function()
+    local win = vim.api.nvim_get_current_win()
+    if vim.api.nvim_win_get_config(win).relative ~= "" then
+      return
+    end
+    local function find(node, parent)
+      if node[1] == "leaf" then
+        return node[2] == win and parent or nil
+      end
+      for _, child in ipairs(node[2]) do
+        local found = find(child, node[1])
+        if found then
+          return found
+        end
+      end
+    end
+    notify("split", win, find(vim.fn.winlayout(), "row") or "row", vim.api.nvim_get_current_tabpage())
+  end,
+})
+
+-- Which of grid 1's bottom rows are the command line and Neovim's statusline. Plugins
+-- set these late (noice: cmdheight=0) and not always through OptionSet, so it is checked
+-- on common events and sent only when it changed.
+local rows = {}
+local function report_rows()
+  local now = { cmdheight = vim.o.cmdheight, laststatus = vim.o.laststatus }
+  if now.cmdheight ~= rows.cmdheight or now.laststatus ~= rows.laststatus then
+    rows = now
+    notify("rows", now)
+  end
+end
+vim.api.nvim_create_autocmd({ "VimEnter", "User", "OptionSet", "BufEnter", "WinEnter", "ModeChanged" }, {
+  group = group,
+  callback = function()
+    vim.schedule(report_rows)
+  end,
+})
+
+-- Neovim reports black for a Normal without background (transparent themes); VVIM
+-- draws its own background colour then.
+local function report_normal()
+  notify("transparent", vim.api.nvim_get_hl(0, { name = "Normal", link = false }).bg == nil)
+end
+vim.api.nvim_create_autocmd({ "VimEnter", "ColorScheme" }, { group = group, callback = report_normal })
+
+-- What VVIM draws about Neovim: workspaces (tabpages), and per tile its file, git,
+-- diagnostics and language servers. One report, sent at most once per event loop turn.
+local pending = false
+local function report_state()
+  pending = false
+  local tabs = {}
+  for i, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    local name = vim.t[tab].vvim_name
+    if type(name) ~= "string" or name == "" then
+      name = vim.t[tab].vvim_nofolder and "new" or vim.fn.fnamemodify(vim.fn.getcwd(-1, i), ":t")
+    end
+    tabs[i] = { tab = tab, name = name }
+  end
+  local wins = {}
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.api.nvim_win_get_config(win).relative == "" then
+      local buf = vim.api.nvim_win_get_buf(win)
+      local bo = vim.bo[buf]
+      local name = vim.api.nvim_buf_get_name(buf)
+      local first = vim.api.nvim_buf_get_lines(buf, 0, 1, false)[1]
+      local e = {
+        win = win,
+        name = name,
+        modified = bo.modified,
+        filetype = bo.filetype,
+        buftype = bo.buftype,
+        empty = name == "" and not bo.modified and bo.buftype == "" and vim.api.nvim_buf_line_count(buf) == 1 and first == "",
+      }
+      local git = vim.b[buf].gitsigns_status_dict
+      if type(git) == "table" then
+        e.branch, e.added, e.changed, e.removed = git.head, git.added, git.changed, git.removed
+      end
+      local counts = vim.diagnostic.count(buf)
+      e.errors = counts[vim.diagnostic.severity.ERROR] or 0
+      e.warnings = counts[vim.diagnostic.severity.WARN] or 0
+      local lsp = {}
+      for _, client in ipairs(vim.lsp.get_clients({ bufnr = buf })) do
+        table.insert(lsp, client.name)
+      end
+      e.lsp = table.concat(lsp, " ")
+      e.nb = vim.b[buf].vvim_nb
+      table.insert(wins, e)
+    end
+  end
+  notify("state", { tab = vim.api.nvim_get_current_tabpage(), tabs = tabs, win = vim.api.nvim_get_current_win(), wins = wins, cwd = vim.fn.getcwd(), nofolder = vim.t.vvim_nofolder == true })
+end
+--- Sends the state report soon (the notebook calls it when its kernel or cell changes).
+function M.report_state()
+  if not pending then
+    pending = true
+    vim.schedule(report_state)
+  end
+end
+
+-- Notebooks: the module loads with the first .ipynb.
+vim.api.nvim_create_autocmd("BufReadCmd", {
+  group = group,
+  pattern = "*.ipynb",
+  callback = function(ev)
+    require("vvim.notebook").read(ev.buf, vim.api.nvim_buf_get_name(ev.buf), bridge_source)
+  end,
+})
+
+vim.api.nvim_create_autocmd({
+  "VimEnter", "BufEnter", "WinEnter", "WinNew", "WinClosed", "BufModifiedSet", "BufWritePost", "BufFilePost", "FileType",
+  "TermOpen", "TabEnter", "TabNew", "TabClosed", "DirChanged", "DiagnosticChanged", "LspAttach", "LspDetach", "TextChanged", "InsertLeave",
+}, {
+  group = group,
+  callback = function()
+    if not pending then
+      pending = true
+      vim.schedule(report_state)
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("User", {
+  group = group,
+  pattern = "GitSignsUpdate",
+  callback = function()
+    if not pending then
+      pending = true
+      vim.schedule(report_state)
+    end
+  end,
+})
+
+-- Esc closes popups (lazy.nvim's window, plugin floats) unless the plugin maps Esc itself.
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = group,
+  callback = function(ev)
+    vim.schedule(function()
+      local win = vim.fn.bufwinid(ev.buf)
+      if win == -1 or not vim.api.nvim_buf_is_valid(ev.buf) or vim.api.nvim_win_get_config(win).relative == "" then
+        return
+      end
+      if vim.fn.maparg("<Esc>", "n", false, true).buffer == 1 then
+        return
+      end
+      vim.keymap.set("n", "<Esc>", function()
+        if vim.api.nvim_win_is_valid(win) then
+          vim.api.nvim_win_close(win, false)
+        end
+      end, { buffer = ev.buf, desc = "VVIM: close popup" })
+    end)
+  end,
+})

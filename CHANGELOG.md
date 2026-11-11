@@ -1,0 +1,99 @@
+# Changelog
+
+## VVIM 0.7.0-alpha.11 (2026-11-11): notebooks, plugins on/off, layout names
+
+- **New: Jupyter notebooks (.ipynb).** Cells are edited in Neovim; outputs (text, tables, errors, plots in the theme's colours) show under each cell. Shift+Enter runs and moves on, Ctrl+Enter runs in place, Ctrl+C stops the kernel. Esc enters CELL mode: j/k move between cells, a/b add above/below, dd deletes, m/y markdown/code, Enter edits. The statusline shows the kernel, idle/busy and cell n/m. Needs `jupyter_client` + `ipykernel` in the project's `.venv`, `$VIRTUAL_ENV` or `python3`. Settings: editor → notebooks, notebook Python, plots, plot height, themed plots, output lines; bars → notebook kernel.
+- **New: Settings → plugins.** Every plugin lazy.nvim knows, labelled vvim (VVIM's default set) or lazy.nvim (your own specs), with an on/off toggle (restart to apply). In `vvim.lua`: `plugins = { off = "noice.nvim" }`.
+- **New: relative line numbers** (Settings → editor).
+- **Changed: layouts are named after what they copy:** grid, hyprland (was dwindle), niri (was columns), vertical (was stack). Old names still work.
+- **Changed:** no `~` marks below the last line of a file.
+
+## VVIM 0.7.0-alpha.10 (2026-11-11): drag to resize and move tiles
+
+- **New: drag a gap between tiles to resize them**, in every layout (the pointer turns into a resize arrow over a gap). The grid layout can now be resized at all, by mouse or Alt+Shift+arrows.
+- **New: Alt+drag a tile** and drop it where it should go.
+- **New: a new workspace left without a folder closes itself** when you switch away, unless it holds a file, a terminal or unsaved text.
+- **Changed: settings with a fixed set of values** (layout, statusline, theme…) show as `◀ value ▶`: click an arrow to step back or forward, or use ←/→.
+- **Fixed:** in the columns layout, a column scrolled out of view could draw outside the tiles' area.
+
+## VVIM 0.7.0-alpha.9 (2026-11-11): first-start setup, quotes, new workspaces, new files
+
+- **New: first-start setup.** The first time VVIM writes its config, a setup page opens with the main picks (theme, Omarchy, layout, fonts and sizes, tree, bars, quotes, command-line popup, blink, opaque window). Everything stays in Alt+, later.
+- **New: quotes on the welcome** (Nietzsche, Seneca, Marcus Aurelius, Curie, Knuth…), a new one every 10 seconds. Settings: Welcome → quotes, quote time.
+- **New: a new workspace has no folder** (it shows as "new", with no tree) and asks for one with the change-folder popup; Esc leaves it folderless.
+- **New: new files from the file finder** (Alt+P / Alt+F / Alt+E): when nothing matches, Enter creates the typed path (folders too); Ctrl+N creates it at any time.
+- **New: command-line popup** (Settings → bars, off by default): the `:` and `/` line in a centred popup, as in LazyVim (noice.nvim, downloaded when turned on; restart to apply).
+- **New:** the theme row in settings steps through the installed themes with ←/→.
+- **Fixed:** the cursor drifted away from the text along a line (cell width vs the font's drawn advance on fractional/HiDPI scales); text now fits its cells exactly.
+- **Fixed:** the mouse wheel over a popup (settings, keys, file finder…) scrolled the tile under it; it now moves through the popup.
+- **Fixed:** plugin popups made of two windows (noice's titled border) could hide their own text.
+
+## VVIM 0.7.0-alpha.8 (2026-11-11): settings page, copy/paste, plugins key, welcome on folders
+
+- **New: settings page (Alt+, or the gear)**: sections on the left (appearance, layout, tree, bars, motion, theme editor), rows on the right with toggles, 20-cell sliders (click or ←/→), choices (Enter or ←/→ cycle) and text/colour fields (Enter, type, Enter; Esc cancels). Typing searches every setting; Tab switches sections. Changes apply at once and are kept in `state.lua`; settings set in `vvim.lua` show locked.
+- **New: Alt+C copies** the selection (visual mode or a mouse drag) to the system clipboard; **Alt+V pastes** in files, terminals and prompts.
+- **New: Alt+Shift+P opens the plugin manager** (lazy.nvim).
+- **Changed keys:** next layout is now Alt+Shift+V, the config workspace Alt+Shift+C.
+- **Fixed:** `vvim <folder>` showed Neovim's folder listing (netrw) instead of the welcome page; the folder now becomes the workspace's folder with an empty tile. netrw is off (VVIM has its own tree).
+- **Fixed:** plugin windows (lazy.nvim, hovers) were partly hidden under the file tree; they now sit on top, and a plugin's full-screen backdrop dims instead of blacking out.
+
+## VVIM 0.7.0-alpha.7 (2026-11-11): change folder, themes tray with Omarchy's themes
+
+- **New: change folder (Alt+O or Alt+D)** for the current workspace only: search folders under the parent folder, recent folders first (with "2h ago"), the folder's contents on the right. Enter changes here, Tab goes inside, Backspace (empty search) goes up, Ctrl+T opens it in a new workspace. Open tiles stay open; the tree and file search move.
+- **Changed: themes (Alt+T) is now a tray**, as in TileIDE: the window dims and a row of colour strips sits at the bottom. ←/→ (or h/l) preview live, Enter keeps, Esc or a click outside goes back, a click on a strip previews it (a second click keeps it).
+- **New: every installed Omarchy theme** is in the tray as `omarchy/<name>`, coloured through design 004's roles, so VVIM keeps its BBS look in that theme's colours. Your desktop theme doesn't change. Set it in `vvim.lua` with `theme = "omarchy/kanagawa"`.
+
+## VVIM 0.7.0-alpha.6 (2026-11-11): tiling keys, right-click menus, themes list
+
+- **New: TileIDE's tiling keys** alongside Vim's: Alt+W closes the tile (file or terminal), Alt+Shift+W the workspace, Alt+E opens a file in a new tile, Alt+F finds a file, Alt+S splits below, Alt+V switches layout (grid → columns → dwindle → stack), Alt+Z wraps lines, Alt+T themes, Alt+, settings, Alt+C a workspace on VVIM's config, Alt+I hover, Alt+Esc quits. Alt+arrows focus tiles, so Ctrl+W h/j/k/l is optional.
+- **New: code keys**: F12 definition, Shift+F12 references, F2 rename, Ctrl+. code actions, Ctrl+Shift+I format.
+- **New: right-click menus.** In the file tree (or `m` on a row): open, open in a split or a new workspace, new file / folder, rename, move, duplicate, copy path / relative path, terminal here, make it the workspace's folder, show in file manager, delete to the trash. Open files follow a rename or move. On code: Neovim's menu plus find references, rename symbol, code actions and format.
+- **New: themes list (Alt+T)**: moving through it previews each theme; Enter keeps it, Esc goes back.
+- **Changed:** Alt+Q no longer closes a tile; Alt+W does (as in TileIDE).
+
+## VVIM 0.7.0-alpha.5 (2026-11-11): popups — keys, find file, run
+
+- **New: the popup shell** (design 004 §12): centred over the dimmed tiles, a hard shadow, a header with a coloured tag, boxes titled on their border, a footer of keys. Esc closes any popup.
+- **New: find file (Alt+P)**: type to filter the workspace's files (fuzzy; a piece of the file name wins, matched letters in Olive), with an info box (path, size, last change, git state) and a preview. Enter opens, Ctrl+V splits right, Ctrl+S below, Ctrl+T opens in a new workspace. The statusline shows PICKER and the message line the match count.
+- **New: run (Alt+R)** saves and runs the focused file (Python, Node, shell, Lua, Ruby, Go, Java, C, C++, Rust) and shows its output: stdout, stderr in red, exit code and time, the command and its folder. Ctrl+C stops, Alt+R runs again, y copies the output; after closing, the message line keeps `ran file · exit 0 · ms`.
+- **New: keys (Alt+K)**: every VVIM key from your current binds, grouped (workspaces, tiles, files, run, view, file tree, popups, Vim), repeated keys on one row, with a search.
+- **Changed: Alt+K is the keys list** (design 004 §13), so Alt+H/J/K/L no longer move focus; Alt+arrows and Ctrl+W h/j/k/l do (`vvim.bind("alt", "h", "focus_left")` brings them back). The welcome's hint names Alt+P, Alt+B and Alt+K.
+
+## VVIM 0.7.0-alpha.4 (2026-11-11): file tree, themes, opaque window
+
+- **New: the file tree** (design 004 §9–10): Alt+B or the top bar's **tree** button. Guides, filled icons per file type, git marks (`M`, `A`, `?`), header buttons for new file, new folder, refresh and collapse all. Keys: j/k, Enter/l open (into the focused tile; a terminal tile gets a split), v open in a split, h close / go to the folder, a / A new file / folder, r refresh, W collapse all, Esc back to the tiles. Click a row to open it; the wheel scrolls. Shown or hidden is remembered.
+- **New: colour themes** from design 004's palette files: `bbs` (design 004, default), `base16-ocean`, `kanagawa-dragon`, and Everforest hard/medium/soft in dark and light. Your own: `~/.config/vvim/themes/<name>.txt`. A theme colours VVIM and Neovim together; any `colors.*` you set yourself wins.
+- **Changed: the window is opaque by default** (`window.opaque`): on Hyprland, Omarchy's window transparency and blur no longer apply to VVIM, so the design's background shows as drawn. Set `window.opaque = false` to keep them.
+- New settings: `tree.*`, `topbar.tree_toggle`, `theme`, `window.opaque`, colours for the tree, icons and welcome stripes.
+
+## VVIM 0.7.0-alpha.3 (2026-11-11): design 004 shell, first package
+
+- **New: workspaces** are Neovim tabpages, each with its own tile layout: Alt+1…0 go to (or make) one, the top bar's `+` adds one, clicking a name switches. Switching back keeps every tile where it was.
+- **New: the top bar** (design 004): VVIM wordmark, workspaces (the current one in a slanted Moss block), `+`, the clock, and the theme + settings block. The gear opens `vvim.lua` in a tile until the settings page exists.
+- **New: Omarchy theme as a toggle.** Design 004 stays the default; the palette button (or `["theme.omarchy"] = true`) follows Omarchy's current theme and every switch you make in Omarchy, live. A theme not yet installed is fetched on the spot. The choice is kept in `~/.local/state/vvim/state.lua`.
+- **New: the statusline's segments**: git branch, project folder, errors and warnings, `+added ~changed -removed`, language servers, file type; each can be turned off (`statusline.*`).
+- **New: name tags** in each tile's corner (file name, or the shell for a terminal); the focused one in Moss with `[+]`.
+- **New: the welcome** (VVIM art, "versatile vim", a hint line) in an empty tile; its hint and colours are settings.
+- **New: mouse**: click to place the cursor and focus a tile, drag to select, the wheel scrolls; clicks on the top bar work.
+- **New: blinking block cursor** (off with reduced motion or `cursor.blink = false`).
+- **New: Esc closes popups** (lazy.nvim's window, plugin floats) unless the plugin uses Esc itself. Vim keys stay Vim's; VVIM's own keys stay on Alt.
+- **New: Arch package** `vvim` (`packaging/arch-vvim`), with a desktop entry and icon.
+
+## VVIM 0.7.0-alpha.2 (2026-11-11): VVIM's own Neovim setup
+
+- **New: VVIM has its own Neovim config, like NvChad**, in `~/.config/vvim/` (Neovim runs with `NVIM_APPNAME=vvim`, plugins in `~/.local/share/vvim/`). Your terminal `nvim` and Omarchy's LazyVim are untouched. On first start VVIM writes `init.lua` (`require("vvim.distro").setup()`) and a `vvim.lua` listing every setting, commented out. Add plugins as lazy.nvim specs in `~/.config/vvim/lua/plugins/`. To run VVIM on another config: `NVIM_APPNAME=nvim vvim`.
+- **New: a small default setup**: lazy.nvim, treesitter (parsers install on a language's first file), LSP servers through Mason, blink.cmp completion (Enter accepts), gitsigns, which-key. Ctrl+S saves; in insert mode Ctrl+Z undoes.
+- **New: the "bbs" colour scheme** (design 004's palette) by default; `theme = "omarchy"` uses Omarchy's current Neovim theme and its background.
+- **Fixed: transparent colour schemes showed a black background**; VVIM now draws `colors.bg` (or Omarchy's background) behind them.
+- **Fixed:** Neovim's own ruler and mode text no longer show on the message line when VVIM's statusline is on.
+
+## VVIM 0.7.0-alpha.1 (2026-11-11): Neovim in a tiling window
+
+TileIDE becomes **VVIM (versatile vim)**: a new `vvim` binary that runs your real Neovim inside and lays its windows out as tiles. TileIDE 0.6.12 is the last TileIDE release.
+
+- **New: `vvim [files]`** starts Neovim (0.10 or newer) with your own config: lazy.nvim, LazyVim and every plugin load unchanged. Arguments go to Neovim (`vvim --clean`).
+- **New: tiles.** Every Neovim window is a tile. Layouts: `grid` (default: 1 full, 2–3 side by side, 2 × 2, 3 × 2…), `columns` (niri-style scrolling), `dwindle` (Hyprland-style), `stack` (vertical). `:split` stacks, `:vsplit` adds beside.
+- **New keys:** Alt+Return terminal tile, Alt+Q close tile (asks about unsaved files on the last one), Alt+arrows / Alt+hjkl focus, Alt+Shift+arrows resize, Ctrl+Alt+Shift+arrows move, Alt+= / Alt+- code size. `<C-w>h/j/k/l` follow the tiles too.
+- **New: design 004 statusline** (mode block, file, `[+]`, file type, `line:col  All`) and a message line under it. `statusline.source = "nvim"` shows your own (lualine…) instead.
+- **New: everything is a setting.** `~/.config/vvim/vvim.lua` (or any Neovim config) calls `require("vvim").setup({ … })` and `.bind(mods, key, action)`; `vvim --settings` lists every key with its default. Bad keys and values are named on the message line. Changes apply live.
+- **Safe exit:** closing the window is `:confirm qa`, so unsaved files are never lost.

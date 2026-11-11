@@ -1,0 +1,292 @@
+-- VVIM's Neovim setup (like NvChad's): `require("vvim.distro").setup()` from
+-- ~/.config/vvim/init.lua. Lightweight on purpose; add plugins as lazy.nvim specs in
+-- ~/.config/vvim/lua/plugins/*.lua.
+local M = {}
+
+local function options()
+  vim.g.mapleader = " "
+  vim.g.maplocalleader = "\\"
+  local o = vim.opt
+  o.number = true
+  o.cursorline = true
+  o.signcolumn = "yes"
+  o.termguicolors = true
+  o.mouse = "a"
+  o.clipboard = "unnamedplus"
+  o.ignorecase = true
+  o.smartcase = true
+  o.splitright = true
+  o.splitbelow = true
+  o.expandtab = true
+  o.shiftwidth = 4
+  o.tabstop = 4
+  o.undofile = true
+  o.updatetime = 250
+  o.scrolloff = 4
+  o.wrap = false
+end
+
+-- IDE keys only where Vim has no use for them: F-keys, Ctrl+S, Ctrl+. and insert mode.
+local function keys()
+  local map = vim.keymap.set
+  map({ "n", "i" }, "<C-s>", "<Cmd>write<CR>", { desc = "Save" })
+  map("i", "<C-z>", "<C-o>u", { desc = "Undo" })
+  map("n", "<F12>", vim.lsp.buf.definition, { desc = "Go to definition" })
+  map("n", "<S-F12>", vim.lsp.buf.references, { desc = "References" })
+  map("n", "<F2>", vim.lsp.buf.rename, { desc = "Rename symbol" })
+  map({ "n", "v" }, "<C-.>", vim.lsp.buf.code_action, { desc = "Code actions" })
+  map({ "n", "v" }, "<C-S-i>", function()
+    vim.lsp.buf.format({ async = true })
+  end, { desc = "Format" })
+  -- The right-click menu on code (Neovim's PopUp menu), with IDE items added.
+  vim.cmd([[
+    anoremenu PopUp.-vvim- <Nop>
+    anoremenu PopUp.Find\ references <Cmd>lua vim.lsp.buf.references()<CR>
+    anoremenu PopUp.Rename\ symbol <Cmd>lua vim.lsp.buf.rename()<CR>
+    anoremenu PopUp.Code\ actions <Cmd>lua vim.lsp.buf.code_action()<CR>
+    anoremenu PopUp.Format\ file <Cmd>lua vim.lsp.buf.format()<CR>
+  ]])
+end
+
+local function bootstrap()
+  local path = vim.fn.stdpath("data") .. "/lazy/lazy.nvim"
+  if not vim.uv.fs_stat(path) then
+    vim.api.nvim_echo({ { "vvim: getting lazy.nvim (first start)…" } }, false, {})
+    local out = vim.fn.system({ "git", "clone", "--filter=blob:none", "--branch=stable", "https://github.com/folke/lazy.nvim.git", path })
+    if vim.v.shell_error ~= 0 then
+      vim.api.nvim_echo({ { "vvim: could not get lazy.nvim: " .. out, "ErrorMsg" } }, true, {})
+      return false
+    end
+  end
+  vim.opt.rtp:prepend(path)
+  return true
+end
+
+local plugins = {
+  {
+    "nvim-treesitter/nvim-treesitter",
+    branch = "main",
+    build = ":TSUpdate",
+    lazy = false,
+    config = function()
+      -- Parsers install on the first file of their language.
+      vim.api.nvim_create_autocmd("FileType", {
+        callback = function(ev)
+          local lang = vim.treesitter.language.get_lang(ev.match)
+          if not lang or pcall(vim.treesitter.start, ev.buf, lang) then
+            return
+          end
+          local ok, ts = pcall(require, "nvim-treesitter")
+          if ok and vim.tbl_contains(ts.get_available(), lang) then
+            ts.install({ lang }):await(function()
+              if vim.api.nvim_buf_is_valid(ev.buf) then
+                pcall(vim.treesitter.start, ev.buf, lang)
+              end
+            end)
+          end
+        end,
+      })
+    end,
+  },
+  { "mason-org/mason.nvim", cmd = "Mason", opts = {} },
+  {
+    "mason-org/mason-lspconfig.nvim",
+    event = { "BufReadPre", "BufNewFile" },
+    dependencies = { "mason-org/mason.nvim", "neovim/nvim-lspconfig" },
+    opts = {},
+  },
+  {
+    "saghen/blink.cmp",
+    version = "1.*",
+    event = "InsertEnter",
+    opts = { keymap = { preset = "enter" }, completion = { documentation = { auto_show = true } } },
+  },
+  { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
+  { "folke/which-key.nvim", event = "VeryLazy", opts = { preset = "helix" } },
+}
+
+-- Omarchy's current theme is a lazy.nvim spec list (LazyVim style): the colour scheme
+-- plugin(s), and LazyVim's opts naming the scheme.
+local function omarchy()
+  local file = vim.fn.expand("~/.local/state/omarchy/current/theme/neovim.lua")
+  if not vim.uv.fs_stat(file) then
+    return {}, nil
+  end
+  local ok, spec = pcall(dofile, file)
+  if not ok or type(spec) ~= "table" then
+    return {}, nil
+  end
+  local specs, scheme = {}, nil
+  for _, s in ipairs(spec) do
+    if s[1] == "LazyVim/LazyVim" then
+      scheme = type(s.opts) == "table" and s.opts.colorscheme or scheme
+    elseif type(s) == "table" then
+      s.lazy = false
+      table.insert(specs, s)
+    end
+  end
+  return specs, scheme
+end
+
+local function plugin_name(s)
+  return s.name or (type(s[1]) == "string" and s[1]:match("[^/]+$")) or nil
+end
+
+--- Applies Omarchy's current theme now (VVIM calls this when Omarchy switches theme or
+--- the palette button turns following on). Like Omarchy's own hot reload: the theme
+--- plugin's modules are reloaded so its setup() takes the new colours.
+function M.apply_omarchy()
+  local specs, scheme = omarchy()
+  local ok, Config = pcall(require, "lazy.core.config")
+  vim.cmd("highlight clear")
+  vim.o.background = "dark"
+  local missing = {}
+  for _, s in ipairs(specs) do
+    local name = plugin_name(s)
+    local plugin = ok and name and Config.plugins[name]
+    -- Not among this session's plugins (following was off at start): use it from disk,
+    -- fetching it first if needed; theme plugins are small.
+    local dir = plugin and plugin.dir or (name and vim.fn.stdpath("data") .. "/lazy/" .. name)
+    if dir and not (plugin and plugin._.installed) and not vim.uv.fs_stat(dir) and type(s[1]) == "string" then
+      local cmd = { "git", "clone", "--depth=1", "https://github.com/" .. s[1] .. ".git", dir }
+      if s.branch then
+        table.insert(cmd, 3, "--branch=" .. s.branch)
+      end
+      vim.fn.system(cmd)
+    end
+    if plugin and plugin._.installed or (dir and vim.uv.fs_stat(dir)) then
+      require("lazy.core.util").walkmods(dir .. "/lua", function(mod)
+        package.loaded[mod] = nil
+      end)
+      if plugin then
+        require("lazy").load({ plugins = { name } })
+      else
+        vim.opt.rtp:append(dir)
+      end
+      if type(s.opts) == "table" then
+        local main = s.main or (name:gsub("[.-]nvim$", ""))
+        local has, mod = pcall(require, main)
+        if has and type(mod) == "table" and mod.setup then
+          pcall(mod.setup, s.opts)
+        end
+      end
+    elseif name then
+      table.insert(missing, name)
+    end
+  end
+  if not (scheme and pcall(vim.cmd.colorscheme, scheme)) then
+    require("vvim.theme").load()
+    if #missing > 0 then
+      vim.notify("vvim: restart VVIM once to install Omarchy's theme " .. table.concat(missing, ", "))
+    end
+  end
+end
+
+function M.follow_omarchy(on)
+  if on then
+    M.apply_omarchy()
+  else
+    require("vvim.theme").load()
+  end
+end
+
+-- Settings → plugins lists every plugin, labelled vvim (VVIM's default set and what it
+-- depends on) or lazy.nvim (the user's specs). Omarchy's theme plugins aren't listed.
+local function report_plugins(ours, off, themes)
+  local list, seen = {}, {}
+  for _, p in ipairs(require("lazy").plugins()) do
+    if p.name ~= "lazy.nvim" and not themes[p.name] then
+      seen[p.name] = true
+      table.insert(list, { name = p.name, ours = ours[p.name] == true })
+    end
+  end
+  for name in pairs(off) do
+    if not seen[name] then
+      table.insert(list, { name = name, ours = ours[name] == true })
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.ours ~= b.ours then
+      return a.ours
+    end
+    return a.name < b.name
+  end)
+  require("vvim").notify("plugins", list)
+end
+
+function M.setup()
+  options()
+  keys()
+  if not bootstrap() then
+    require("vvim.theme").load()
+    return
+  end
+  local spec = vim.deepcopy(plugins)
+  local scheme
+  local off = {}
+  for name in tostring(require("vvim").get("plugins.off") or ""):gmatch("[^,%s]+") do
+    off[name] = true
+  end
+  -- The : and / line as a popup (LazyVim's noice.nvim), only when the setting asks.
+  if require("vvim").get("cmdline.popup") == true then
+    table.insert(spec, {
+      "folke/noice.nvim",
+      event = "VeryLazy",
+      dependencies = { "MunifTanjim/nui.nvim" },
+      opts = {
+        cmdline = { view = "cmdline_popup" },
+        messages = { enabled = false },
+        notify = { enabled = false },
+        lsp = { progress = { enabled = false }, hover = { enabled = false }, signature = { enabled = false }, message = { enabled = false } },
+      },
+    })
+  end
+  local ours = {}
+  for _, s in ipairs(spec) do
+    ours[plugin_name(s)] = true
+    for _, dep in ipairs(s.dependencies or {}) do
+      ours[dep:match("[^/]+$")] = true
+    end
+  end
+  local themes_from = #spec
+  if require("vvim").get("theme.omarchy") == true then
+    local extra
+    extra, scheme = omarchy()
+    vim.list_extend(spec, extra)
+    -- Every Omarchy theme's plugin (lazy-loaded), so a later switch has it installed.
+    local all = vim.fn.expand("~/.config/nvim/lua/plugins/all-themes.lua")
+    local has, themes = pcall(dofile, all)
+    if vim.uv.fs_stat(all) and has and type(themes) == "table" then
+      for _, s in ipairs(themes) do
+        if type(s) == "table" then
+          s.lazy = true
+          table.insert(spec, s)
+        end
+      end
+    end
+  end
+  local themes = {}
+  for i = themes_from + 1, #spec do
+    themes[plugin_name(spec[i]) or ""] = true
+  end
+  if vim.uv.fs_stat(vim.fn.stdpath("config") .. "/lua/plugins") then
+    table.insert(spec, { import = "plugins" })
+  end
+  require("lazy").setup({
+    spec = spec,
+    install = { colorscheme = { "habamax" } },
+    checker = { enabled = false },
+    change_detection = { notify = false },
+    rocks = { enabled = false },
+    -- Plugins turned off in settings stay installed but aren't loaded.
+    defaults = { cond = function(p)
+      return not off[p.name]
+    end },
+  })
+  report_plugins(ours, off, themes)
+  if not (scheme and pcall(vim.cmd.colorscheme, scheme)) then
+    require("vvim.theme").load()
+  end
+end
+
+return M

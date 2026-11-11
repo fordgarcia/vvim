@@ -1,0 +1,23 @@
+Background - #2B303B
+Black - #2B303B
+Red - #BF616A
+Green - #A3BE8C
+Yellow - #EBCB8B
+Blue - #8FA1B3
+Magenta - #B48EAD
+Cyan - #96B5B4
+White - #C0C5CE
+Bright_Black - #65737E
+Bright_Red - #BF616A
+Bright_Green - #A3BE8C
+Bright_Yellow - #EBCB8B
+Bright_Blue - #8FA1B3
+Bright_Magenta - #B48EAD
+Bright_Cyan - #96B5B4
+Bright_White - #EFF1F5
+Orange (base09) - #D08770
+Brown (base0F) - #AB7967
+base01 - #343D46
+base02 - #4F5B66
+base04 - #A7ADBA
+base06 - #DFE1E8

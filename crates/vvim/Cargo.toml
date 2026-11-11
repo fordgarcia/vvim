@@ -1,0 +1,16 @@
+[package]
+name = "vvim"
+version = "0.7.0-alpha.11"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VVIM, versatile vim: Neovim in a tiling, riceable window"
+publish = false
+
+[dependencies]
+vvim-core = { path = "../vvim-core" }
+gtk4 = { version = "0.11.5", features = ["v4_12"] }
+pangocairo = "0.22.9"
+rmpv = "1.3.1"
+# Same version gtk4 uses; adds PNG output for VVIM_SCRIPT snapshots.
+cairo-rs = { version = "0.22.9", features = ["png"] }

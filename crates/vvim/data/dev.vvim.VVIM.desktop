@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=VVIM
+GenericName=Text Editor
+Comment=Versatile vim: Neovim in a tiling window
+Exec=vvim %F
+Icon=dev.vvim.VVIM
+Terminal=false
+Categories=Development;TextEditor;
+MimeType=text/plain;text/x-python;text/x-csrc;text/x-c++src;text/x-rust;text/markdown;application/x-shellscript;
+StartupWMClass=dev.vvim.VVIM
+Keywords=vim;neovim;editor;tiling;

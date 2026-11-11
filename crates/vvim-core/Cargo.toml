@@ -1,0 +1,10 @@
+[package]
+name = "vvim-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "VVIM's display-independent model: tile layouts and run plans"
+publish = false
+
+[dependencies]

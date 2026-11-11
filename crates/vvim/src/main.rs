@@ -1,0 +1,2211 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! VVIM: Neovim (`nvim --embed`) in a tiling window. Neovim edits; VVIM lays its windows
+//! out as tiles (`vvim_core::layout`), draws them (design 004) and owns the Alt keys.
+//! Arguments go to Neovim unchanged (`vvim file.py`, `vvim --clean`).
+
+mod chrome;
+mod keys;
+mod popup;
+mod render;
+mod rpc;
+mod screen;
+mod settings;
+mod themes;
+mod tree;
+
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib, pango};
+use render::Painter;
+use rmpv::Value;
+use rpc::{Incoming, Rpc};
+use screen::{Change, Screen};
+use settings::{Settings, Val};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use vvim_core::layout::{Layout, LayoutKind};
+use vvim_core::tiles::{Axis, Direction, Rect, TileId};
+
+const RUNTIME: &str = include_str!("../runtime/vvim.lua");
+const DISTRO: &str = include_str!("../runtime/distro.lua");
+const THEME: &str = include_str!("../runtime/theme.lua");
+const NOTEBOOK: &str = include_str!("../runtime/notebook.lua");
+const BRIDGE: &str = include_str!("../runtime/bridge.py");
+/// The init.lua written on first start, like NvChad's starter.
+const INIT_TEMPLATE: &str = "-- VVIM's Neovim config (NVIM_APPNAME=vvim): yours to edit. VVIM's settings are in\n-- vvim.lua next to this file; add plugins as lazy.nvim specs in lua/plugins/*.lua.\nrequire(\"vvim.distro\").setup()\n";
+
+/// What the Lua side reports about one tile's window.
+#[derive(Default, Clone)]
+struct WinInfo {
+    name: String,
+    modified: bool,
+    filetype: String,
+    buftype: String,
+    /// An unnamed, untouched buffer: the tile shows the welcome.
+    empty: bool,
+    branch: Option<String>,
+    git: Option<(u64, u64, u64)>,
+    errors: u64,
+    warnings: u64,
+    lsp: String,
+    /// A notebook's kernel, its state, cell n of m, and whether CELL mode is on.
+    nb: Option<Notebook>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Notebook {
+    kernel: String,
+    state: String,
+    cell: u64,
+    cells: u64,
+    cell_mode: bool,
+}
+
+/// A plot in a notebook window, as `notebook.lua` reports it: its first row in the
+/// window (may be negative while scrolling off the top) and the rows kept for it.
+struct Plot {
+    row: f64,
+    rows: f64,
+    path: String,
+}
+
+/// Before the first report: nothing known about the window.
+static NO_WIN: WinInfo = WinInfo { name: String::new(), modified: false, filetype: String::new(), buftype: String::new(), empty: false, branch: None, git: None, errors: 0, warnings: 0, lsp: String::new(), nb: None };
+
+/// One workspace = one Neovim tabpage, with its own tile layout.
+struct Workspace {
+    /// Tabpage handle number; 0 until the first report names the start-up tabpage.
+    tab: i64,
+    layout: Layout,
+    tiles: HashMap<TileId, u64>,
+}
+
+struct App {
+    rpc: Rpc,
+    screen: Screen,
+    settings: Settings,
+    painter: Painter,
+    workspaces: Vec<Workspace>,
+    current: usize,
+    /// Window grid → its workspace's tabpage and tile.
+    grid_tile: HashMap<u64, (i64, TileId)>,
+    /// Window number → how its split was made and its tabpage (the Lua side says, before
+    /// its `win_pos`).
+    splits: HashMap<i64, (Axis, i64)>,
+    /// Workspace names by tabpage, in Neovim's order.
+    tab_names: Vec<(i64, String)>,
+    /// Window number → what its buffer is.
+    wins: HashMap<i64, WinInfo>,
+    cwd: String,
+    /// The welcome's quote last drawn, so the blink timer redraws when it changes.
+    quote: Option<(&'static str, &'static str)>,
+    /// The current workspace was made new and has no folder yet.
+    nofolder: bool,
+    /// A first start: the setup popup opens once the config is read.
+    setup: bool,
+    /// Size last asked of each window grid, so relayouts only send changes.
+    asked: HashMap<u64, (usize, usize)>,
+    window: gtk4::ApplicationWindow,
+    area: gtk4::DrawingArea,
+    size: (f64, f64),
+    attached: bool,
+    /// Neovim's `cmdheight` and `laststatus`: which bottom rows of grid 1 are what.
+    rows: (u64, u64),
+    /// lazy.nvim's plugins as settings rows (reported once by `distro.lua`).
+    plugins: Vec<&'static settings::Def>,
+    /// Notebook plots per window (`win` → text column offset, plots), and loaded PNGs.
+    plots: HashMap<i64, (f64, Vec<Plot>)>,
+    pngs: HashMap<String, Option<gtk4::cairo::ImageSurface>>,
+    /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
+    cell_sent: (f64, f64),
+    /// A VVIM message (config errors, failed commands) shown on the message line.
+    notice: Option<String>,
+    /// Clickable parts of the chrome, from the last draw.
+    hits: Vec<(Rect, chrome::Hit)>,
+    cursor_on: bool,
+    last_input: Instant,
+    pointer: (f64, f64),
+    /// The mouse button held on a grid, for drags and the release.
+    held: Option<(&'static str, u64)>,
+    tile_drag: Option<TileDrag>,
+    /// Pointer shape last set (a resize arrow over a gap), so motion only changes it once.
+    pointer_shape: Option<&'static str>,
+    state_file: PathBuf,
+    vvim_lua: PathBuf,
+    _omarchy_watch: Option<gio::FileMonitor>,
+    /// `window.opaque` as last told to the compositor.
+    opaque_told: Option<bool>,
+    tree: tree::Tree,
+    /// `None` until settings arrive (then `tree.open`); toggled by Alt+B.
+    tree_open: Option<bool>,
+    /// Keys go to the tree, not Neovim.
+    tree_focus: bool,
+    /// When the tree last re-read the disk and git.
+    tree_scanned: Instant,
+    popup: Option<popup::Popup>,
+    popup_hits: Vec<(Rect, PopupHit)>,
+    /// The running program, for Ctrl+C; one run at a time.
+    run_child: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    run_id: u64,
+    /// The last run, kept while its popup is closed.
+    last_run: Option<popup::Run>,
+}
+
+/// A mouse drag on the tiles themselves (design 004 §8).
+#[derive(Clone, Copy)]
+enum TileDrag {
+    /// The gap after `tile`: its right edge (`vertical`) or its bottom edge.
+    Border { tile: TileId, vertical: bool },
+    /// Alt+drag: the tile goes where it is dropped.
+    Move { tile: TileId },
+}
+
+/// A click target inside a popup.
+#[derive(Clone, Copy)]
+enum PopupHit {
+    FileRow(usize),
+    Setting(popup::SettingsHit),
+    Run(popup::RunButton),
+    Item(usize),
+}
+
+/// What a run's threads report.
+enum RunEvent {
+    Line(String, bool),
+    Exit(i32),
+    Failed(String),
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+}
+
+fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with_borrow_mut(|a| a.as_mut().map(f))
+}
+
+fn layout_kind(name: &str) -> LayoutKind {
+    match name {
+        "niri" => LayoutKind::Columns,
+        "hyprland" => LayoutKind::Dwindle,
+        "vertical" => LayoutKind::Stack,
+        _ => LayoutKind::Grid,
+    }
+}
+
+fn direction(name: &str) -> Option<Direction> {
+    match name {
+        "left" => Some(Direction::Left),
+        "right" => Some(Direction::Right),
+        "up" => Some(Direction::Up),
+        "down" => Some(Direction::Down),
+        _ => None,
+    }
+}
+
+fn error_text(e: &Value) -> String {
+    e.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string)
+}
+
+fn field<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
+    map.as_map()?.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v)
+}
+
+fn xdg(var: &str, fallback: &str) -> PathBuf {
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(fallback))
+}
+
+fn font(s: &Settings) -> pango::FontDescription {
+    pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("code.size")))
+}
+
+impl App {
+    fn gap(&self) -> f64 {
+        self.settings.num("tiles.gap")
+    }
+
+    fn message_h(&self) -> f64 {
+        if self.settings.flag("message_line") { self.painter.cell.1 } else { 0.0 }
+    }
+
+    fn status_h(&self) -> f64 {
+        match self.settings.text("statusline.source") {
+            "vvim" => self.settings.num("statusline.height"),
+            "nvim" => self.painter.cell.1,
+            _ => 0.0,
+        }
+    }
+
+    fn top_h(&self) -> f64 {
+        if self.settings.flag("topbar.show") { self.settings.num("topbar.height") } else { 0.0 }
+    }
+
+    /// The tree shows when open, unless this workspace has no folder yet.
+    fn tree_shown(&self) -> bool {
+        self.tree_open.unwrap_or(false) && !self.nofolder
+    }
+
+    /// Left of the tiles: the tree panel and its 1px line.
+    fn tree_area(&self) -> Option<Rect> {
+        let (_, h) = self.size;
+        let top = self.top_h();
+        self.tree_shown().then(|| Rect { x: 0.0, y: top, w: self.settings.num("tree.width").min(self.size.0 / 2.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) })
+    }
+
+    fn tiles_area(&self) -> Rect {
+        let (w, h) = self.size;
+        let top = self.top_h();
+        let left = self.tree_area().map_or(0.0, |r| r.w + 1.0);
+        Rect { x: left, y: top, w: (w - left).max(0.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) }
+    }
+
+    fn ws(&self) -> &Workspace {
+        &self.workspaces[self.current]
+    }
+
+    /// The workspace for tabpage `tab`, made when new.
+    fn workspace(&mut self, tab: i64) -> usize {
+        if let Some(i) = self.workspaces.iter().position(|w| w.tab == tab) {
+            return i;
+        }
+        self.workspaces.push(Workspace { tab, layout: Layout::new(layout_kind(self.settings.text("layout")), 0.5), tiles: HashMap::new() });
+        self.workspaces.len() - 1
+    }
+
+    fn switch_to(&mut self, i: usize) {
+        if i != self.current && i < self.workspaces.len() {
+            self.current = i;
+            self.relayout();
+        }
+    }
+
+    /// Grid 1 (Neovim's outer grid) spans the window, bottom-aligned: its last row is the
+    /// message line, the one above Neovim's own statusline.
+    fn outer(&self) -> (usize, usize) {
+        let (cw, ch) = self.painter.cell;
+        (((self.size.0 / cw) as usize).max(10), ((self.size.1 / ch) as usize).max(3))
+    }
+
+    /// Bottom-aligned by the rows Neovim really gave grid 1, so its last row is the
+    /// message line whatever size was last asked.
+    fn outer_top(&self) -> f64 {
+        let rows = self.screen.grids.get(&1).map_or(self.outer().1, |g| g.h);
+        self.size.1 - rows as f64 * self.painter.cell.1
+    }
+
+    /// The current workspace's tiles: grid and rect.
+    fn rects(&self) -> Vec<(u64, Rect)> {
+        let ws = self.ws();
+        ws.layout.layout(self.tiles_area(), self.gap(), ws.layout.scroll()).into_iter().filter_map(|(id, r)| Some((*ws.tiles.get(&id)?, r))).collect()
+    }
+
+    fn focused_grid(&self) -> Option<u64> {
+        let ws = self.ws();
+        ws.layout.focused().and_then(|t| ws.tiles.get(&t)).copied()
+    }
+
+    fn win_info(&self, grid: u64) -> Option<&WinInfo> {
+        self.wins.get(&screen::handle_number(self.screen.wins.get(&grid)?)?)
+    }
+
+    /// Lays tiles out and asks each window grid to take its tile's size in cells.
+    fn relayout(&mut self) {
+        let (area, gap) = (self.tiles_area(), self.gap());
+        let current = self.current;
+        self.workspaces[current].layout.fit(area, gap);
+        let (cw, ch) = self.painter.cell;
+        if self.cell_sent != (cw, ch) {
+            self.cell_sent = (cw, ch);
+            self.rpc.call("nvim_set_var", vec!["vvim_cell".into(), Value::Array(vec![cw.into(), ch.into()])]);
+        }
+        let pad = self.settings.num("tiles.padding_top");
+        for (grid, r) in self.rects() {
+            let want = (((r.w / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
+            if self.asked.get(&grid) != Some(&want) {
+                self.asked.insert(grid, want);
+                self.rpc.call("nvim_ui_try_resize_grid", vec![grid.into(), (want.0 as u64).into(), (want.1 as u64).into()]);
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    fn resize_outer(&mut self) {
+        if self.attached {
+            let (cols, rows) = self.outer();
+            self.rpc.call("nvim_ui_try_resize", vec![(cols as u64).into(), (rows as u64).into()]);
+        }
+    }
+
+    fn attach(&mut self) {
+        if self.attached {
+            return;
+        }
+        self.attached = true;
+        let (cols, rows) = self.outer();
+        let opts = Value::Map(vec![("rgb".into(), true.into()), ("ext_linegrid".into(), true.into()), ("ext_multigrid".into(), true.into())]);
+        self.rpc.call("nvim_ui_attach", vec![(cols as u64).into(), (rows as u64).into(), opts]);
+    }
+
+    /// What the Lua side read: settings, binds and Lua errors.
+    fn apply_read(&mut self, read: &Value) {
+        let (settings, mut errors) = Settings::load(read);
+        for e in field(read, "errors").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
+            errors.push(e.as_str().map_or_else(|| e.to_string(), str::to_string));
+        }
+        self.notice = (!errors.is_empty()).then(|| errors.join(" · "));
+        self.apply_settings(settings);
+    }
+
+    fn apply_settings(&mut self, mut new: Settings) {
+        let themes_dir = self.vvim_lua.with_file_name("themes");
+        let roles = themes::load(new.text("theme"), &themes_dir).unwrap_or_else(|e| {
+            self.notice = Some(e);
+            themes::load("bbs", &themes_dir).expect("bbs is built in")
+        });
+        new.apply_theme(&themes::chrome_colours(&roles));
+        let lua_roles = Value::Map(roles.iter().map(|(k, v)| ((*k).into(), format!("#{v:06x}").into())).collect());
+        self.rpc.call("nvim_exec_lua", vec!["require('vvim.theme').use(...)".into(), Value::Array(vec![lua_roles])]);
+        if self.tree_open.is_none() {
+            self.tree_open = Some(new.flag("tree.open"));
+        }
+        if self.tree.show_hidden != new.flag("tree.show_hidden") {
+            self.tree.show_hidden = new.flag("tree.show_hidden");
+            self.tree.rebuild();
+        }
+        let opaque = new.flag("window.opaque");
+        if self.opaque_told != Some(opaque) {
+            self.opaque_told = Some(opaque);
+            hyprland_opaque(opaque);
+        }
+        let font_keys = ["code.font", "code.size", "code.line_height"];
+        let font_changed = font_keys.iter().any(|k| format!("{:?}", new.text_or_num(k)) != format!("{:?}", self.settings.text_or_num(k)));
+        let kind = layout_kind(new.text("layout"));
+        let statusline = new.text("statusline.source").to_string();
+        let message_line = new.flag("message_line");
+        self.settings = new;
+        let omarchy = self.settings.flag("theme.omarchy").then(omarchy_colours).flatten();
+        let (fg, bg) = omarchy.unwrap_or((self.settings.color("colors.fg"), self.settings.color("colors.bg")));
+        self.screen.set_fallback(fg, bg);
+        if font_changed {
+            self.painter = Painter::new(&self.area.pango_context(), font(&self.settings), self.settings.num("code.line_height"), self.area.scale_factor());
+            self.asked.clear();
+            for g in self.screen.grids.values_mut() {
+                g.dirty.fill(true);
+            }
+        }
+        let (area, gap) = (self.tiles_area(), self.gap());
+        for ws in &mut self.workspaces {
+            ws.layout.set_kind(kind, area, gap);
+        }
+        // VVIM's statusline already shows the mode and position, its top bar the tabpages.
+        let own = if statusline == "nvim" { "laststatus=3 showmode ruler" } else { "laststatus=0 noshowmode noruler" };
+        let tabline = if self.settings.flag("topbar.show") { 0 } else { 1 };
+        self.rpc.command(&format!("set {own} cmdheight={} showtabline={tabline} shortmess+=I", u8::from(message_line)));
+        // No `~` below the last line; relative numbers in every tile that shows numbers.
+        self.lua(
+            "local rel = ... vim.opt.fillchars:append({ eob = ' ' }) vim.go.relativenumber = rel \
+             for _, w in ipairs(vim.api.nvim_list_wins()) do \
+               if vim.api.nvim_win_get_config(w).relative == '' and vim.wo[w].number then vim.wo[w].relativenumber = rel end end",
+            vec![self.settings.flag("editor.relative_numbers").into()],
+        );
+        if font_changed {
+            self.resize_outer();
+        }
+        self.relayout();
+    }
+
+    fn redraw(&mut self, events: &[Value]) {
+        let mut relayout = false;
+        for change in self.screen.apply(events) {
+            let (area, gap) = (self.tiles_area(), self.gap());
+            match change {
+                Change::Window(grid, _, number) => {
+                    let current_tab = self.ws().tab;
+                    let (axis, tab) = self.splits.remove(&number).map_or((None, current_tab), |(a, t)| (Some(a), t));
+                    let i = self.workspace(tab);
+                    let ws = &mut self.workspaces[i];
+                    ws.layout.pending_axis = axis;
+                    let id = ws.layout.add(area, gap);
+                    ws.tiles.insert(id, grid);
+                    self.grid_tile.insert(grid, (tab, id));
+                    relayout = true;
+                }
+                Change::Gone(grid) => {
+                    if let Some((tab, id)) = self.grid_tile.remove(&grid)
+                        && let Some(ws) = self.workspaces.iter_mut().find(|w| w.tab == tab)
+                    {
+                        ws.tiles.remove(&id);
+                        ws.layout.close(id, area, gap);
+                        self.asked.remove(&grid);
+                        relayout = true;
+                    }
+                }
+                Change::Hidden(_) => {}
+                Change::Shown(grid) | Change::Cursor(grid) => {
+                    if let Some(&(tab, id)) = self.grid_tile.get(&grid)
+                        && let Some(i) = self.workspaces.iter().position(|w| w.tab == tab)
+                    {
+                        if self.workspaces[i].layout.focused() != Some(id) {
+                            self.workspaces[i].layout.focus(id, area, gap);
+                        }
+                        self.current = i;
+                        relayout = true;
+                    }
+                }
+                Change::Flush => {
+                    self.painter.update(&mut self.screen);
+                    self.area.queue_draw();
+                }
+            }
+        }
+        if relayout {
+            self.relayout();
+        }
+    }
+
+    /// The Lua side's `state` report: tabpages and the current one's windows.
+    fn state(&mut self, s: &Value) {
+        let num = |v: Option<&Value>| v.and_then(screen::handle_number).unwrap_or(0);
+        let tab = num(field(s, "tab"));
+        self.tab_names = field(s, "tabs").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().map(|t| (num(field(t, "tab")), field(t, "name").and_then(Value::as_str).unwrap_or("").to_string())).collect();
+        // The start-up tabpage's workspace was made before its handle was known.
+        if !self.workspaces.iter().any(|w| w.tab == tab)
+            && let Some(ws) = self.workspaces.iter_mut().find(|w| w.tab == 0)
+        {
+            ws.tab = tab;
+            for (t, _) in self.grid_tile.values_mut() {
+                if *t == 0 {
+                    *t = tab;
+                }
+            }
+        }
+        let live: Vec<i64> = self.tab_names.iter().map(|t| t.0).collect();
+        if !live.is_empty() {
+            let current_tab = self.workspaces.get(self.current).map(|w| w.tab);
+            self.workspaces.retain(|w| live.contains(&w.tab));
+            self.grid_tile.retain(|_, (t, _)| live.contains(t));
+            if self.workspaces.is_empty() {
+                self.workspace(tab);
+            }
+            self.current = self.workspaces.iter().position(|w| Some(w.tab) == current_tab).unwrap_or(0);
+        }
+        let i = self.workspace(tab);
+        self.switch_to(i);
+        let text = |v: &Value, k: &str| field(v, k).and_then(Value::as_str).unwrap_or("").to_string();
+        let n = |v: &Value, k: &str| field(v, k).and_then(Value::as_u64).unwrap_or(0);
+        self.wins.clear();
+        for w in field(s, "wins").and_then(Value::as_array).map_or(&[][..], Vec::as_slice) {
+            let flag = |k: &str| field(w, k).and_then(Value::as_bool).unwrap_or(false);
+            let branch = field(w, "branch").and_then(Value::as_str).map(str::to_string);
+            let git = branch.as_ref().map(|_| (n(w, "added"), n(w, "changed"), n(w, "removed")));
+            self.wins.insert(
+                num(field(w, "win")),
+                WinInfo { name: text(w, "name"), modified: flag("modified"), filetype: text(w, "filetype"), buftype: text(w, "buftype"), empty: flag("empty"), branch, git, errors: n(w, "errors"), warnings: n(w, "warnings"), lsp: text(w, "lsp"), nb: field(w, "nb").filter(|v| v.is_map()).map(|v| Notebook { kernel: text(v, "kernel"), state: text(v, "state"), cell: n(v, "cell"), cells: n(v, "cells"), cell_mode: field(v, "cell_mode").and_then(Value::as_bool).unwrap_or(false) }) },
+            );
+        }
+        self.nofolder = field(s, "nofolder").and_then(Value::as_bool).unwrap_or(false);
+        let cwd = text(s, "cwd");
+        if cwd != self.cwd && !cwd.is_empty() {
+            let file = self.state_file.with_file_name("recent");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let text = popup::add_recent(&std::fs::read_to_string(&file).unwrap_or_default(), Path::new(&cwd), now);
+            if let Err(e) = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, text)) {
+                eprintln!("vvim: cannot save {}: {e}", file.display());
+            }
+        }
+        self.cwd = cwd;
+        if !self.cwd.is_empty() {
+            let root = PathBuf::from(&self.cwd);
+            if self.tree.root != root {
+                self.tree.set_root(&root);
+                self.refresh_tree(true);
+            } else if self.tree_shown() && self.tree_scanned.elapsed() > Duration::from_secs(1) {
+                // Files come and go as you save and run things.
+                self.refresh_tree(false);
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    fn vvim(&mut self, kind: &str, data: &[Value]) {
+        match kind {
+            "config" => {
+                if let Some(read) = data.first() {
+                    self.apply_read(read);
+                }
+            }
+            "focus" => {
+                if let Some(d) = data.first().and_then(Value::as_str).and_then(direction) {
+                    self.focus(d);
+                }
+            }
+            "split" => {
+                if let (Some(win), Some(how)) = (data.first().and_then(screen::handle_number), data.get(1).and_then(Value::as_str)) {
+                    let tab = data.get(2).and_then(screen::handle_number).unwrap_or_else(|| self.ws().tab);
+                    self.splits.insert(win, (if how == "col" { Axis::Column } else { Axis::Row }, tab));
+                }
+            }
+            "refresh" => self.refresh_tree(true),
+            "state" => {
+                if let Some(s) = data.first() {
+                    self.state(s);
+                }
+            }
+            "transparent" => {
+                self.screen.set_transparent(data.first().and_then(Value::as_bool).unwrap_or(false));
+                self.painter.update(&mut self.screen);
+                self.area.queue_draw();
+            }
+            "plugins" => {
+                let list = data.first().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+                self.plugins = list.iter().filter_map(|p| Some(settings::plugin_def(field(p, "name")?.as_str()?, field(p, "ours").and_then(Value::as_bool) == Some(true)))).collect();
+            }
+            "images" => {
+                let win = data.first().and_then(screen::handle_number).unwrap_or(0);
+                let textoff = data.get(1).and_then(Value::as_f64).or_else(|| data.get(1).and_then(Value::as_i64).map(|n| n as f64)).unwrap_or(0.0);
+                let num = |v: &Value, k: &str| field(v, k).and_then(|n| n.as_i64().map(|i| i as f64).or_else(|| n.as_f64())).unwrap_or(0.0);
+                let list: Vec<Plot> = data.get(2).and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().map(|p| Plot { row: num(p, "row"), rows: num(p, "rows"), path: field(p, "path").and_then(Value::as_str).unwrap_or("").to_string() }).collect();
+                if list.is_empty() {
+                    self.plots.remove(&win);
+                } else {
+                    self.plots.insert(win, (textoff, list));
+                }
+                self.area.queue_draw();
+            }
+            "rows" => {
+                if let Some(r) = data.first() {
+                    let n = |k: &str| field(r, k).and_then(Value::as_u64).unwrap_or(0);
+                    self.rows = (n("cmdheight"), n("laststatus"));
+                    self.area.queue_draw();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lua(&mut self, code: &str, args: Vec<Value>) {
+        self.rpc.call("nvim_exec_lua", vec![code.into(), Value::Array(args)]);
+    }
+
+    fn focus(&mut self, d: Direction) {
+        let (area, gap) = (self.tiles_area(), self.gap());
+        let current = self.current;
+        self.workspaces[current].layout.focus_direction(d, area, gap);
+        if let Some(handle) = self.focused_grid().and_then(|g| self.screen.wins.get(&g)).cloned() {
+            self.rpc.call("nvim_set_current_win", vec![handle]);
+        }
+        self.relayout();
+    }
+
+    fn action(&mut self, action: &str) {
+        let (area, gap) = (self.tiles_area(), self.gap());
+        let dir = |prefix: &str| action.strip_prefix(prefix).and_then(direction);
+        match action {
+            "terminal" => {
+                for cmd in ["vsplit", "terminal", "startinsert"] {
+                    self.rpc.command(cmd);
+                }
+            }
+            "split" | "vsplit" => self.rpc.command(action),
+            "close" => self.rpc.call(
+                "nvim_exec_lua",
+                vec![
+                    "local tiles = vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == '' end, vim.api.nvim_tabpage_list_wins(0))
+                     if #tiles > 1 then vim.cmd.close() else vim.cmd('confirm quit') end"
+                        .into(),
+                    Value::Array(vec![]),
+                ],
+            ),
+            "code_bigger" | "code_smaller" => {
+                let mut s = self.settings.clone();
+                let step = if action == "code_bigger" { 1.0 } else { -1.0 };
+                if s.set_num("code.size", s.num("code.size") + step) {
+                    self.apply_settings(s);
+                } else if s.locked.contains("code.size") {
+                    self.notice = Some("code.size is set in vvim.lua, locked here".into());
+                    self.area.queue_draw();
+                }
+            }
+            "new_workspace" => {
+                self.lua("vim.cmd('$tabnew') vim.t.vvim_nofolder = true", vec![]);
+                self.ask_folder(self.tab_names.len() + 1);
+            }
+            "toggle_omarchy" => {
+                let on = !self.settings.flag("theme.omarchy");
+                let mut s = self.settings.clone();
+                match s.set_state("theme.omarchy", Val::Bool(on)) {
+                    Some(text) => {
+                        if let Err(e) = self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+                            self.notice = Some(format!("vvim: cannot save {}: {e}", self.state_file.display()));
+                        }
+                        self.rpc.call("nvim_exec_lua", vec![format!("local ok, d = pcall(require, 'vvim.distro') if ok then d.follow_omarchy({on}) end").into(), Value::Array(vec![])]);
+                        self.apply_settings(s);
+                    }
+                    None => self.notice = Some("theme.omarchy is set in vvim.lua, locked here".into()),
+                }
+                self.area.queue_draw();
+            }
+            "files" => {
+                let root = if self.cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(&self.cwd) };
+                let git = if self.tree.root == root { self.tree.git.clone() } else { tree::git_status(&root) };
+                self.popup = Some(popup::Popup::Files(popup::Files::new(&root, git)));
+                self.area.queue_draw();
+            }
+            "folder" => {
+                let now = if self.cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(&self.cwd) };
+                let recent = popup::read_recent(&std::fs::read_to_string(self.state_file.with_file_name("recent")).unwrap_or_default());
+                let (number, name) = self.workspace_label();
+                let now = (!self.nofolder).then_some(now);
+                self.popup = Some(popup::Popup::Folder(popup::Folder::new(now.as_deref(), format!("{number} {name}"), recent)));
+                self.area.queue_draw();
+            }
+            "open_file" => {
+                self.action("files");
+                if let Some(popup::Popup::Files(f)) = &mut self.popup {
+                    f.enter = popup::OpenHow::SplitRight;
+                }
+            }
+            "close_workspace" => self.lua("if #vim.api.nvim_list_tabpages() > 1 then vim.cmd('tabclose') else vim.cmd('confirm qa') end", vec![]),
+            "wrap" => self.rpc.command("setlocal wrap!"),
+            "copy" => {
+                let lua = "local m = vim.fn.mode() if m ~= 'v' and m ~= 'V' and m ~= '\\22' then return vim.NIL end \
+                    local text = table.concat(vim.fn.getregion(vim.fn.getpos('v'), vim.fn.getpos('.'), { type = m }), '\\n') \
+                    vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'n', false) return text";
+                self.rpc.request("nvim_exec_lua", vec![lua.into(), Value::Array(vec![])], Some(Box::new(|r| {
+                    with(|a| {
+                        a.notice = Some(match r.ok().as_ref().and_then(Value::as_str) {
+                            Some(text) => {
+                                WidgetExt::display(&a.window).clipboard().set_text(text);
+                                format!("copied {} lines", text.lines().count().max(1))
+                            }
+                            None => "copy: select text first (v, V or a mouse drag)".into(),
+                        });
+                        a.area.queue_draw();
+                    });
+                })));
+            }
+            // nvim_paste does the right thing in every mode: insert, normal, terminal, command line.
+            "paste" => WidgetExt::display(&self.window).clipboard().read_text_async(None::<&gio::Cancellable>, |r| match r {
+                Ok(Some(text)) => {
+                    with(|a| a.rpc.call("nvim_paste", vec![text.as_str().into(), true.into(), (-1).into()]));
+                }
+                _ => {
+                    with(|a| {
+                        a.notice = Some("paste: the clipboard has no text".into());
+                        a.area.queue_draw();
+                    });
+                }
+            }),
+            "plugins" => self.lua("if vim.fn.exists(':Lazy') == 2 then vim.cmd('Lazy') else vim.notify('VVIM: no plugin manager (lazy.nvim) is loaded', vim.log.levels.WARN) end", vec![]),
+            "hover" => self.lua("vim.lsp.buf.hover()", vec![]),
+            "quit" => self.rpc.command("confirm qa"),
+            "config_workspace" => {
+                let dir = self.vvim_lua.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                self.lua("local d = ... vim.cmd('$tabnew') vim.cmd.tcd(vim.fn.fnameescape(d)) vim.cmd.edit(vim.fn.fnameescape(d .. '/vvim.lua'))", vec![dir.into()]);
+            }
+            "next_layout" => {
+                let now = self.settings.text("layout");
+                let i = settings::LAYOUTS.iter().position(|l| *l == now).unwrap_or(0);
+                let next = settings::LAYOUTS[(i + 1) % settings::LAYOUTS.len()];
+                self.save_state("layout", Val::Text(next.into()));
+                self.notice = Some(format!("layout: {next}"));
+                self.apply_settings(self.settings.clone());
+            }
+            "themes" => {
+                let dir = self.vvim_lua.with_file_name("themes");
+                let all = themes::all(&dir).into_iter().filter_map(|n| themes::load(&n, &dir).ok().map(|r| (n, themes::strip(&r)))).collect();
+                self.popup = Some(popup::Popup::Themes(popup::Themes::new(all, self.settings.text("theme"))));
+                self.area.queue_draw();
+            }
+            "keys" => {
+                self.popup = Some(popup::Popup::Keys(popup::Keys::new(&self.settings)));
+                self.area.queue_draw();
+            }
+            "run" => match self.popup.take() {
+                // Alt+R on a finished run runs it again; while it runs, it shows it.
+                Some(popup::Popup::Run(r)) if r.exit.is_none() => self.popup = Some(popup::Popup::Run(r)),
+                Some(popup::Popup::Run(_)) => self.start_run(),
+                other => {
+                    self.popup = other;
+                    match self.last_run.take() {
+                        Some(r) if r.exit.is_none() => self.popup = Some(popup::Popup::Run(r)),
+                        _ => self.start_run(),
+                    }
+                }
+            },
+            "toggle_tree" => {
+                // Alt+B: hidden → shown and focused; shown, tiles focused → focus it; focused → hide.
+                match (self.tree_shown(), self.tree_focus) {
+                    (false, _) => {
+                        self.tree_open = Some(true);
+                        self.tree_focus = true;
+                        self.refresh_tree(true);
+                    }
+                    (true, false) => self.tree_focus = true,
+                    (true, true) => {
+                        self.tree_open = Some(false);
+                        self.tree_focus = false;
+                    }
+                }
+                self.save_state("tree.open", Val::Bool(self.tree_shown()));
+                self.relayout();
+            }
+            "settings" => {
+                let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
+                self.popup = Some(popup::Popup::Settings(popup::SettingsPage::new(themes, self.plugins.clone())));
+                self.area.queue_draw();
+            }
+            _ => {
+                let current = self.current;
+                if let Some(n) = action.strip_prefix("workspace_").and_then(|n| n.parse::<u64>().ok()) {
+                    if n as usize > self.tab_names.len() {
+                        self.action("new_workspace");
+                        return;
+                    }
+                    self.rpc.call("nvim_exec_lua", vec!["vim.api.nvim_set_current_tabpage(vim.api.nvim_list_tabpages()[...])".into(), Value::Array(vec![n.into()])]);
+                } else if let Some(d) = dir("focus_") {
+                    self.focus(d);
+                } else if let Some(d) = dir("resize_") {
+                    self.workspaces[current].layout.resize_focused(d, area, gap);
+                    self.relayout();
+                } else if let Some(d) = dir("move_") {
+                    self.workspaces[current].layout.move_focused(d, area, gap);
+                    self.relayout();
+                }
+            }
+        }
+    }
+
+    fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        if self.popup.is_some() {
+            return self.popup_key(key, state);
+        }
+        let mods = keys::mods(state);
+        if !mods.is_empty()
+            && let Some(action) = self.settings.action(&mods, &keys::name(key)).map(str::to_string)
+        {
+            self.action(&action);
+            return true;
+        }
+        if self.tree_focus {
+            return self.tree_key(key, state);
+        }
+        let Some(input) = keys::nvim(key, state) else { return false };
+        self.cursor_on = true;
+        self.last_input = Instant::now();
+        if self.notice.take().is_some() {
+            self.area.queue_draw();
+        }
+        self.rpc.call("nvim_input", vec![input.into()]);
+        true
+    }
+
+    /// Where a grid's top-left goes, in window px (`None`: not shown).
+    fn origin(&self, grid: u64, rects: &HashMap<u64, Rect>) -> Option<(f64, f64)> {
+        let (cw, ch) = self.painter.cell;
+        if grid == 1 {
+            return Some((0.0, self.outer_top()));
+        }
+        if let Some((msg, row)) = self.screen.msg
+            && msg == grid
+        {
+            return Some((0.0, self.outer_top() + row as f64 * ch));
+        }
+        if let Some(r) = rects.get(&grid) {
+            return Some((r.x, r.y + self.settings.num("tiles.padding_top")));
+        }
+        let f = self.screen.floats.get(&grid)?;
+        let (ax, ay) = self.origin(f.anchor_grid, rects)?;
+        let g = self.screen.grids.get(&grid)?;
+        let (mut x, mut y) = (ax + f.col * cw, ay + f.row * ch);
+        if f.anchor.ends_with('E') {
+            x -= g.w as f64 * cw;
+        }
+        if f.anchor.starts_with('S') {
+            y -= g.h as f64 * ch;
+        }
+        Some((x, y))
+    }
+
+    fn blit(&self, cr: &gtk4::cairo::Context, grid: u64, x: f64, y: f64) {
+        if let Some(surface) = self.painter.surface(grid)
+            && cr.set_source_surface(surface, x, y).is_ok()
+        {
+            let _ = cr.paint();
+        }
+    }
+
+    fn status(&self) -> chrome::Status<'_> {
+        let grid = self.focused_grid();
+        let info = grid.and_then(|g| self.win_info(g));
+        let b = info.unwrap_or(&NO_WIN);
+        let file = if b.buftype == "terminal" {
+            "terminal".into()
+        } else if b.name.is_empty() {
+            "[no file]".into()
+        } else {
+            Path::new(&b.name).strip_prefix(&self.cwd).map_or_else(|_| b.name.clone(), |p| p.display().to_string())
+        };
+        let position = match &b.nb {
+            Some(nb) => Some(("cell".to_string(), format!("{}/{}", nb.cell, nb.cells))),
+            None => grid.and_then(|g| self.screen.viewports.get(&g)).map(|v| (format!("{}:{}", v.line + 1, v.col + 1), chrome::scroll_word(v.top, v.bottom, v.lines))),
+        };
+        let project = Path::new(&self.cwd).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let mode = match self.popup {
+            Some(popup::Popup::Files(_) | popup::Popup::Keys(_) | popup::Popup::Folder(_)) => "picker",
+            Some(popup::Popup::Settings(_)) => "settings",
+            _ if self.screen.mode == "normal" && b.nb.as_ref().is_some_and(|nb| nb.cell_mode) => "cell",
+            _ => self.screen.mode.as_str(),
+        };
+        chrome::Status {
+            mode,
+            branch: b.branch.as_deref(),
+            project,
+            file,
+            modified: b.modified,
+            errors: b.errors,
+            warnings: b.warnings,
+            git: b.git,
+            lsp: &b.lsp,
+            filetype: &b.filetype,
+            kernel: b.nb.as_ref().map(|nb| (nb.kernel.as_str(), nb.state.as_str())),
+            position,
+        }
+    }
+
+    /// A tile's name tag: the file name, or the shell for a terminal.
+    fn tag(info: &WinInfo) -> String {
+        if info.buftype == "terminal" {
+            // term://~/dir//1234:/bin/zsh
+            return info.name.rsplit(['/', ':']).next().unwrap_or("terminal").to_string();
+        }
+        Path::new(&info.name).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    }
+
+    fn draw(&mut self, cr: &gtk4::cairo::Context) {
+        let (w, h) = self.size;
+        let s = &self.settings;
+        let ch = self.painter.cell.1;
+        render::rgb(cr, s.color("colors.gap"));
+        let _ = cr.paint();
+        let rects: HashMap<u64, Rect> = self.rects().into_iter().collect();
+        let focused = self.focused_grid();
+        let mut welcome = Vec::new();
+        let tiles_area = self.tiles_area();
+        for (&grid, r) in &rects {
+            let _ = cr.save();
+            // A scrolled-away column (columns layout) stays inside the tiles' area.
+            cr.rectangle(tiles_area.x, tiles_area.y, tiles_area.w, tiles_area.h);
+            cr.clip();
+            cr.rectangle(r.x, r.y, r.w, r.h);
+            cr.clip();
+            render::rgb(cr, self.screen.bg);
+            let _ = cr.paint();
+            let info = self.win_info(grid).cloned().unwrap_or_default();
+            if info.empty && s.flag("welcome.show") {
+                chrome::welcome(cr, s, *r, self.cursor_on);
+                welcome.push(grid);
+            } else if let Some((x, y)) = self.origin(grid, &rects) {
+                self.blit(cr, grid, x, y);
+                if let Some((textoff, plots)) = self.screen.wins.get(&grid).and_then(screen::handle_number).and_then(|w| self.plots.get(&w)) {
+                    let (cw, ch) = self.painter.cell;
+                    for p in plots {
+                        let png = self.pngs.entry(p.path.clone()).or_insert_with(|| std::fs::File::open(&p.path).ok().and_then(|mut f| gtk4::cairo::ImageSurface::create_from_png(&mut f).ok()));
+                        if let Some(png) = png {
+                            let (iw, ih) = (png.width() as f64, png.height() as f64);
+                            let left = x + textoff * cw;
+                            let scale = (p.rows * ch / ih).min((r.x + r.w - left - cw) / iw).min(1.0);
+                            let _ = cr.save();
+                            cr.translate(left, y + p.row * ch);
+                            cr.scale(scale, scale);
+                            if cr.set_source_surface(png, 0.0, 0.0).is_ok() {
+                                let _ = cr.paint();
+                            }
+                            let _ = cr.restore();
+                        }
+                    }
+                }
+            }
+            if s.flag("tiles.name_tags") && rects.len() > 1 {
+                chrome::name_tag(cr, s, *r, &Self::tag(&info), info.modified, focused == Some(grid));
+            }
+            let _ = cr.restore();
+        }
+        let focus_line = s.num("tiles.focus_line");
+        if focus_line > 0.0
+            && let Some(r) = focused.and_then(|g| rects.get(&g))
+        {
+            render::rgb(cr, s.color("colors.focus"));
+            cr.rectangle(r.x, r.y, r.w, focus_line);
+            let _ = cr.fill();
+        }
+
+        // Bottom: Neovim's statusline row (source = nvim), VVIM's statusline, the message
+        // line. Grid 1 ends with `cmdheight` command-line rows, above them Neovim's global
+        // statusline when laststatus = 3; it is drawn only when it is the chosen one.
+        let commandline = self.screen.mode.starts_with("cmdline");
+        let (cmdheight, laststatus) = self.rows;
+        let outer_row = |from_bottom: u64, at_y: f64| {
+            let _ = cr.save();
+            cr.rectangle(0.0, at_y, w, ch);
+            cr.clip();
+            self.blit(cr, 1, 0.0, self.outer_top() + at_y - (h - from_bottom as f64 * ch));
+            let _ = cr.restore();
+        };
+        let line_y = h - self.message_h();
+        match s.text("statusline.source") {
+            "nvim" if laststatus == 3 => outer_row(cmdheight + 1, line_y - ch),
+            "vvim" => chrome::statusline(cr, s, &self.status(), line_y - self.status_h(), w),
+            _ => {}
+        }
+        if s.flag("message_line") || commandline {
+            render::rgb(cr, self.screen.bg);
+            cr.rectangle(0.0, h - ch, w, ch);
+            let _ = cr.fill();
+            // With cmdheight = 0 Neovim raises it while you type a command (reported on
+            // ModeChanged); noice and the like draw their own float instead.
+            if cmdheight > 0 {
+                outer_row(1, h - ch);
+            }
+        }
+        if let Some((grid, _)) = self.screen.msg
+            && let Some((x, y)) = self.origin(grid, &rects)
+        {
+            self.blit(cr, grid, x, y);
+        }
+        let summary = match &self.popup {
+            Some(popup::Popup::Files(f)) => Some(f.summary()),
+            _ => None,
+        };
+        if let Some(notice) = summary.as_ref().or(self.notice.as_ref()).filter(|_| !commandline) {
+            render::rgb(cr, self.screen.bg);
+            cr.rectangle(0.0, h - ch, w, ch);
+            let _ = cr.fill();
+            let layout = pangocairo::functions::create_layout(cr);
+            layout.set_font_description(Some(&self.painter.font));
+            layout.set_text(&notice.split_whitespace().collect::<Vec<_>>().join(" "));
+            layout.set_width(((w - 16.0) * pango::SCALE as f64) as i32);
+            layout.set_ellipsize(pango::EllipsizeMode::End);
+            render::rgb(cr, s.color("colors.modified"));
+            cr.move_to(8.0, h - ch + (ch - layout.pixel_size().1 as f64) / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
+        }
+
+        let mut hits = Vec::new();
+        if s.flag("topbar.show") {
+            let names: Vec<String> = self.workspaces.iter().map(|ws| self.tab_names.iter().find(|t| t.0 == ws.tab).map_or_else(String::new, |t| t.1.clone())).collect();
+            let order: Vec<String> = self.tab_names.iter().map(|t| t.1.clone()).collect();
+            let current = self.tab_names.iter().position(|t| t.0 == self.ws().tab).unwrap_or(self.current);
+            let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
+            let names = if order.is_empty() { &names } else { &order };
+            hits = chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown() }, w);
+        }
+        if let Some(r) = self.tree_area() {
+            let rows = tree::draw(cr, s, &self.tree, r, self.tree_focus);
+            hits.extend(rows.into_iter().map(|(r, h)| (r, chrome::Hit::Tree(h))));
+        }
+        // Floats (lazy.nvim, hover, completion) sit over VVIM's chrome, the tree included.
+        // One as big as the screen is a plugin's backdrop (meant blended): a half dim.
+        let mut floats: Vec<(&u64, i64)> = self.screen.floats.iter().map(|(g, f)| (g, f.z)).collect();
+        floats.sort_by_key(|f| (f.1, *f.0));
+        for (&grid, _) in floats {
+            let backdrop = self.screen.grids.get(&1).zip(self.screen.grids.get(&grid)).is_some_and(|(o, g)| g.w >= o.w && g.h + 1 >= o.h);
+            if let Some((x, y)) = self.origin(grid, &rects)
+                && let Some(surface) = self.painter.surface(grid)
+                && cr.set_source_surface(surface, x, y).is_ok()
+            {
+                let _ = cr.paint_with_alpha(if backdrop { 0.5 } else { 1.0 });
+            }
+        }
+
+        let (grid, ..) = self.screen.cursor;
+        let blinked_off = (s.flag("cursor.blink") && !self.cursor_on) || self.tree_focus || self.popup.is_some();
+        if !welcome.contains(&grid)
+            && !blinked_off
+            && let Some((x, y)) = self.origin(grid, &rects)
+        {
+            let _ = cr.save();
+            if let Some(r) = rects.get(&grid) {
+                cr.rectangle(r.x, r.y, r.w, r.h);
+                cr.clip();
+            }
+            self.painter.cursor(cr, &self.screen, x, y);
+            let _ = cr.restore();
+        }
+        self.hits = hits;
+        self.draw_popup(cr);
+    }
+
+    fn snapshot(&mut self, path: &str) -> Result<(), String> {
+        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, self.size.0 as i32, self.size.1 as i32).map_err(|e| e.to_string())?;
+        self.draw(&gtk4::cairo::Context::new(&surface).map_err(|e| e.to_string())?);
+        let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+        surface.write_to_png(&mut file).map_err(|e| e.to_string())
+    }
+}
+
+impl Settings {
+    /// A setting's value whatever its kind, for change checks.
+    fn text_or_num(&self, key: &str) -> String {
+        match settings::DEFS.iter().find(|d| d.key == key).map(|d| d.kind) {
+            Some(settings::Kind::Number { .. }) => self.num(key).to_string(),
+            Some(settings::Kind::Bool) => self.flag(key).to_string(),
+            _ => self.text(key).to_string(),
+        }
+    }
+}
+
+fn deliver(message: Incoming) {
+    match message {
+        Incoming::Notification(name, params) if name == "redraw" => {
+            with(|a| a.redraw(&params));
+        }
+        Incoming::Notification(name, params) if name == "vvim" => {
+            if let Some(kind) = params.first().and_then(Value::as_str) {
+                with(|a| a.vvim(kind, &params[1..]));
+            }
+        }
+        Incoming::Notification(..) => {}
+        Incoming::Response(id, result) => match with(|a| a.rpc.pending.remove(&id)).flatten() {
+            Some(reply) => reply(result),
+            None => {
+                if let Err(e) = result {
+                    with(|a| {
+                        a.notice = Some(error_text(&e));
+                        a.area.queue_draw();
+                    });
+                }
+            }
+        },
+        Incoming::Exit => {
+            if let Some(app) = with(|a| a.window.application()).flatten() {
+                app.quit();
+            }
+        }
+    }
+}
+
+/// `VVIM_SCRIPT="wait:500;:e x.py;keys:ihi<Esc>;action:terminal;click:200,15;snapshot:/tmp/a.png;quit"`:
+/// drives a session without a keyboard, one step after another (tests and screenshots).
+fn run_script(mut steps: std::collections::VecDeque<String>) {
+    let Some(step) = steps.pop_front() else { return };
+    let (kind, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
+    let mut delay = 150;
+    match kind {
+        "wait" => delay = arg.parse().unwrap_or(500),
+        "" => {
+            with(|a| a.rpc.command(arg));
+        }
+        "keys" => {
+            with(|a| a.rpc.call("nvim_input", vec![arg.into()]));
+        }
+        // One key through VVIM's own handling (binds, tree), e.g. `key:Return`, `key:alt+b`.
+        "key" => {
+            let (mods, name) = arg.rsplit_once('+').unwrap_or(("", arg));
+            let mut state = gdk::ModifierType::empty();
+            for (m, mask) in [("alt", gdk::ModifierType::ALT_MASK), ("ctrl", gdk::ModifierType::CONTROL_MASK), ("shift", gdk::ModifierType::SHIFT_MASK)] {
+                if mods.split('+').any(|p| p == m) {
+                    state |= mask;
+                }
+            }
+            if let Some(key) = gdk::Key::from_name(name) {
+                with(|a| a.key(key, state));
+            }
+        }
+        "action" => {
+            with(|a| a.action(arg));
+        }
+        "snapshot" => {
+            let result = with(|a| a.snapshot(arg));
+            eprintln!("vvim: snapshot {arg}: {result:?}");
+        }
+        // A tile drag: `drag:x1,y1,x2,y2` (a gap: resize), `altdrag:…` (move a tile).
+        "drag" | "altdrag" => {
+            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let state = if kind == "altdrag" { gdk::ModifierType::ALT_MASK } else { gdk::ModifierType::empty() };
+            if let [x1, y1, x2, y2] = v[..] {
+                with(|a| {
+                    a.press("left", x1, y1, state);
+                    match a.tile_drag.take() {
+                        Some(TileDrag::Border { tile, vertical }) => a.drag_border(tile, vertical, x2, y2),
+                        Some(TileDrag::Move { tile }) => a.drop_tile(tile, x2, y2),
+                        None => eprintln!("vvim: drag at {x1},{y1} hit no gap or tile"),
+                    }
+                    a.held = None;
+                });
+            }
+        }
+        "click" | "rclick" => {
+            let xy: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let button = if kind == "rclick" { "right" } else { "left" };
+            if let [x, y] = xy[..] {
+                with(|a| {
+                    a.press(button, x, y, gdk::ModifierType::empty());
+                    if let Some((b, _)) = a.held.take()
+                        && let Some(at) = a.cell_at(x, y)
+                    {
+                        a.mouse(b, "release", gdk::ModifierType::empty(), at);
+                    }
+                });
+            }
+        }
+        "quit" => {
+            with(|a| a.rpc.command("qa!"));
+        }
+        _ => eprintln!("vvim: unknown script step {step}"),
+    }
+    glib::timeout_add_local_once(Duration::from_millis(delay), move || run_script(steps));
+}
+
+impl App {
+    fn draw_popup(&mut self, cr: &gtk4::cairo::Context) {
+        let (w, h) = self.size;
+        let top = self.top_h();
+        let bottom = h - self.status_h() - self.message_h();
+        let dim = Rect { x: 0.0, y: top, w, h: bottom - top };
+        let frame = popup::frame_rect(w, top, bottom);
+        let s = self.settings.clone();
+        self.popup_hits = match &mut self.popup {
+            Some(popup::Popup::Keys(k)) => {
+                k.draw(cr, &s, dim, frame);
+                Vec::new()
+            }
+            Some(popup::Popup::Files(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
+            Some(popup::Popup::Folder(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
+            Some(popup::Popup::Settings(p)) => p.draw(cr, &s, dim, frame).into_iter().map(|(r, h)| (r, PopupHit::Setting(h))).collect(),
+            Some(popup::Popup::Run(r)) => r.draw(cr, &s, dim, frame).into_iter().map(|(r, b)| (r, PopupHit::Run(b))).collect(),
+            Some(popup::Popup::Themes(t)) => t.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
+            Some(popup::Popup::Menu(m)) => m.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
+            None => Vec::new(),
+        };
+    }
+
+    fn popup_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        // Esc while typing a setting's value cancels the typing, not the page.
+        let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.editing.is_some());
+        if key == gdk::Key::Escape && !typing {
+            self.close_popup();
+            return true;
+        }
+        // Alt binds that open popups still work (Alt+R runs again); others wait.
+        let mods = keys::mods(state);
+        if !mods.is_empty()
+            && let Some(action) = self.settings.action(&mods, &keys::name(key)).map(str::to_string)
+        {
+            if ["files", "keys", "run"].contains(&action.as_str()) {
+                self.action(&action);
+            }
+            return true;
+        }
+        let outcome = match &mut self.popup {
+            Some(popup::Popup::Keys(k)) => k.key(key, state),
+            Some(popup::Popup::Files(f)) => f.key(key, state),
+            Some(popup::Popup::Folder(f)) => f.key(key, state),
+            Some(popup::Popup::Settings(p)) => p.key(&self.settings, key, state),
+            Some(popup::Popup::Run(r)) => r.key(key, state),
+            Some(popup::Popup::Menu(m)) => m.key(key, state),
+            Some(popup::Popup::Themes(t)) => t.key(key, state),
+            None => popup::Outcome::Keep,
+        };
+        self.outcome(outcome);
+        true
+    }
+
+    /// The folder popup for a workspace just made (number `n`, no folder yet).
+    fn ask_folder(&mut self, n: usize) {
+        let recent = popup::read_recent(&std::fs::read_to_string(self.state_file.with_file_name("recent")).unwrap_or_default());
+        self.popup = Some(popup::Popup::Folder(popup::Folder::new(None, format!("{n} new"), recent)));
+        self.area.queue_draw();
+    }
+
+    /// The current workspace's number (Neovim's tab order) and name.
+    fn workspace_label(&self) -> (usize, String) {
+        let tab = self.workspaces.get(self.current).map(|w| w.tab);
+        let i = self.tab_names.iter().position(|(t, _)| Some(*t) == tab).unwrap_or(0);
+        (i + 1, self.tab_names.get(i).map(|(_, n)| n.clone()).unwrap_or_default())
+    }
+
+    fn close_popup(&mut self) {
+        if let Some(popup::Popup::Themes(t)) = &self.popup {
+            let original = t.original.clone();
+            if self.settings.text("theme") != original {
+                let mut s = self.settings.clone();
+                s.set_session("theme", &original);
+                self.apply_settings(s);
+            }
+        }
+        if let Some(popup::Popup::Run(r)) = self.popup.take() {
+            if let Some(code) = r.exit {
+                self.notice = Some(format!("ran {} · exit {code} · {}", r.file, popup::millis(r.took.unwrap_or_default())));
+            }
+            self.last_run = Some(r);
+        }
+        self.area.queue_draw();
+    }
+
+    fn outcome(&mut self, o: popup::Outcome) {
+        match o {
+            popup::Outcome::Keep => {}
+            popup::Outcome::Close => self.close_popup(),
+            popup::Outcome::Open(path, how) => {
+                let cmd = match how {
+                    popup::OpenHow::Here => "if vim.bo.buftype == 'terminal' then vim.cmd.vsplit(p) else vim.cmd.edit(p) end",
+                    popup::OpenHow::SplitRight => "vim.cmd.vsplit(p)",
+                    popup::OpenHow::SplitBelow => "vim.cmd.split(p)",
+                    popup::OpenHow::NewWorkspace => "vim.cmd('$tabnew ' .. p)",
+                };
+                // A new file's folders are made now, so its first :w works.
+                let lua = format!("local raw = ... if not vim.uv.fs_stat(raw) then vim.fn.mkdir(vim.fn.fnamemodify(raw, ':h'), 'p') end local p = vim.fn.fnameescape(raw) {cmd}");
+                self.rpc.call("nvim_exec_lua", vec![lua.into(), Value::Array(vec![path.display().to_string().into()])]);
+                self.popup = None;
+                self.tree_focus = false;
+            }
+            popup::Outcome::Folder(path, new) => {
+                let p = path.display().to_string();
+                if new {
+                    self.lua("vim.cmd('$tabnew') vim.cmd.tcd(vim.fn.fnameescape(...))", vec![p.into()]);
+                } else {
+                    self.lua("vim.cmd.tcd(vim.fn.fnameescape(...))", vec![p.into()]);
+                    self.notice = Some(format!(":cd only changes workspace {}", self.workspace_label().0));
+                }
+                self.popup = None;
+                self.tree_focus = false;
+            }
+            popup::Outcome::Set(key, value) => {
+                if key == "theme.omarchy" {
+                    // The palette button's path also tells the distro to follow Omarchy.
+                    if value != Val::Bool(self.settings.flag(key)) {
+                        self.action("toggle_omarchy");
+                    }
+                } else if self.save_state(key, value) {
+                    self.notice = Some(if key == "plugins.off" { "saved to state.lua · restart VVIM to apply" } else { "saved to state.lua" }.into());
+                    self.apply_settings(self.settings.clone());
+                } else {
+                    self.notice = Some(format!("{key}: not a valid value"));
+                }
+            }
+            popup::Outcome::RunAgain => self.start_run(),
+            popup::Outcome::Stop => {
+                if let Ok(mut child) = self.run_child.lock()
+                    && let Some(c) = child.as_mut()
+                {
+                    let _ = c.kill();
+                }
+            }
+            popup::Outcome::Pick(id) => {
+                let path = match self.popup.take() {
+                    Some(popup::Popup::Menu(m)) => m.path,
+                    other => {
+                        self.popup = other;
+                        None
+                    }
+                };
+                self.menu_pick(id, path);
+            }
+            popup::Outcome::Preview(name) => {
+                let name = name.or_else(|| if let Some(popup::Popup::Themes(t)) = &self.popup { Some(t.original.clone()) } else { None });
+                let mut s = self.settings.clone();
+                if let Some(n) = name
+                    && s.set_session("theme", &n)
+                {
+                    self.apply_settings(s);
+                }
+            }
+            popup::Outcome::Theme(name) => {
+                if let Some(popup::Popup::Themes(t)) = &mut self.popup {
+                    t.original = name.clone();
+                }
+                self.save_state("theme", Val::Text(name));
+                self.apply_settings(self.settings.clone());
+                self.popup = None;
+            }
+            popup::Outcome::Copy(text) => {
+                WidgetExt::display(&self.window).clipboard().set_text(&text);
+                self.notice = Some(format!("copied {} lines", text.lines().count()));
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    /// Alt+R: saves the focused file, plans its run (`vvim_core::run`: Python, Node,
+    /// shell, C, C++, Rust, Go, Java…) and shows the output popup while it runs.
+    fn start_run(&mut self) {
+        let info = self.focused_grid().and_then(|g| self.win_info(g)).cloned().unwrap_or_default();
+        if info.name.is_empty() || !info.buftype.is_empty() {
+            self.notice = Some("run: the focused tile has no file to run".into());
+            self.area.queue_draw();
+            return;
+        }
+        if let Ok(mut child) = self.run_child.lock()
+            && let Some(mut c) = child.take()
+        {
+            let _ = c.kill();
+        }
+        self.rpc.command("if &modified && &buftype == '' | silent write | endif");
+        let file = PathBuf::from(&info.name);
+        let cwd = if self.cwd.is_empty() { None } else { Some(PathBuf::from(&self.cwd)) };
+        let out_dir = self.state_file.with_file_name("run");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let plan = match vvim_core::run::plan(Some(&file), cwd.as_deref(), &Default::default(), &out_dir, vvim_core::run::on_path) {
+            Ok(plan) => plan,
+            Err(e) => {
+                self.notice = Some(format!("run: {e}"));
+                self.area.queue_draw();
+                return;
+            }
+        };
+        self.run_id += 1;
+        let id = self.run_id;
+        let command = plan.steps.iter().map(|s| s.join(" ")).collect::<Vec<_>>().join(" && ");
+        self.popup = Some(popup::Popup::Run(popup::Run {
+            id,
+            file: plan.label.clone(),
+            command,
+            cwd: plan.cwd.clone(),
+            lines: Vec::new(),
+            exit: None,
+            started: Instant::now(),
+            took: None,
+            top: 0,
+            follow: true,
+        }));
+        let child_slot = self.run_child.clone();
+        std::thread::spawn(move || run_plan(id, plan, child_slot));
+        self.area.queue_draw();
+    }
+
+    fn run_event(&mut self, id: u64, event: RunEvent) {
+        let shown = matches!(&self.popup, Some(popup::Popup::Run(r)) if r.id == id);
+        let run = match (&mut self.popup, &mut self.last_run) {
+            (Some(popup::Popup::Run(r)), _) if r.id == id => r,
+            (_, Some(r)) if r.id == id => r,
+            _ => return,
+        };
+        match event {
+            RunEvent::Line(line, err) => run.lines.push((line, err)),
+            RunEvent::Failed(e) => {
+                run.lines.push((e, true));
+                run.exit = Some(-1);
+                run.took = Some(run.started.elapsed());
+            }
+            RunEvent::Exit(code) => {
+                run.exit = Some(code);
+                run.took = Some(run.started.elapsed());
+                let done = format!("ran {} · exit {code} · {}", run.file, popup::millis(run.took.unwrap_or_default()));
+                if !shown {
+                    self.notice = Some(done);
+                }
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    /// The tree's right-click menu for `path` (`None`: the empty area under the rows).
+    fn open_tree_menu(&mut self, path: Option<PathBuf>, at: (f64, f64)) {
+        let item = |l: &str, id: &'static str| (l.to_string(), id, false);
+        let sep = || (String::new(), "-", false);
+        let items = match path.as_ref().map(|p| p.is_dir()) {
+            Some(false) => vec![
+                item("open", "open"),
+                item("open in a split", "split"),
+                item("open in a new workspace", "workspace"),
+                sep(),
+                item("rename…", "rename"),
+                item("move…", "move"),
+                item("duplicate", "duplicate"),
+                sep(),
+                item("copy path", "copy_path"),
+                item("copy relative path", "copy_relative"),
+                item("terminal here", "terminal"),
+                item("show in file manager", "reveal"),
+                sep(),
+                ("delete (to trash)".into(), "delete", true),
+            ],
+            Some(true) => vec![
+                item("open / close", "open"),
+                item("new file…", "new_file"),
+                item("new folder…", "new_folder"),
+                sep(),
+                item("rename…", "rename"),
+                item("move…", "move"),
+                sep(),
+                item("copy path", "copy_path"),
+                item("copy relative path", "copy_relative"),
+                item("terminal here", "terminal"),
+                item("make it this workspace's folder", "cd"),
+                item("show in file manager", "reveal"),
+                sep(),
+                ("delete (to trash)".into(), "delete", true),
+            ],
+            None => vec![item("new file…", "new_file"), item("new folder…", "new_folder"), item("terminal here", "terminal"), item("show in file manager", "reveal"), sep(), item("refresh", "refresh"), item("collapse all", "collapse")],
+        };
+        self.tree_focus = true;
+        self.popup = Some(popup::Popup::Menu(popup::Menu { items, at, selected: 0, path }));
+        self.area.queue_draw();
+    }
+
+    fn menu_pick(&mut self, id: &str, path: Option<PathBuf>) {
+        let target = path.clone().unwrap_or_else(|| self.tree.root.clone());
+        let dir = if target.is_dir() { target.clone() } else { target.parent().map_or_else(|| self.tree.root.clone(), Path::to_path_buf) };
+        let shown = target.display().to_string();
+        match id {
+            "open" => self.tree_open_selected(false),
+            "split" => self.tree_open_selected(true),
+            "workspace" => self.outcome(popup::Outcome::Open(target, popup::OpenHow::NewWorkspace)),
+            "new_file" => self.tree_button(tree::Button::NewFile),
+            "new_folder" => self.tree_button(tree::Button::NewFolder),
+            "refresh" => self.refresh_tree(true),
+            "collapse" => self.tree.collapse_all(),
+            "rename" | "move" | "delete" => {
+                self.lua(&format!("require('vvim').fs.{id}(...)"), vec![shown.into()]);
+                self.tree_focus = false;
+            }
+            "duplicate" => {
+                if let Err(e) = std::fs::copy(&target, duplicate_path(&target)) {
+                    self.notice = Some(format!("duplicate: {e}"));
+                }
+                self.refresh_tree(true);
+            }
+            "copy_path" | "copy_relative" => {
+                let text = if id == "copy_path" { shown } else { target.strip_prefix(&self.tree.root).unwrap_or(&target).display().to_string() };
+                WidgetExt::display(&self.window).clipboard().set_text(&text);
+                self.notice = Some(format!("copied {text}"));
+            }
+            "terminal" => {
+                self.lua("local d = ... vim.cmd.vsplit() vim.cmd.lcd(vim.fn.fnameescape(d)) vim.cmd.terminal() vim.cmd.startinsert()", vec![dir.display().to_string().into()]);
+                self.tree_focus = false;
+            }
+            "cd" => self.lua("vim.cmd.tcd(vim.fn.fnameescape(...))", vec![shown.into()]),
+            "reveal" => {
+                let uri = gio::File::for_path(&dir).uri();
+                if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
+                    self.notice = Some(format!("show in file manager: {e}"));
+                }
+            }
+            _ => {}
+        }
+        self.area.queue_draw();
+    }
+
+    /// Writes one choice to state.lua (unless vvim.lua locks it).
+    /// Sets and saves a setting; false when it is locked or not a valid value.
+    fn save_state(&mut self, key: &str, value: Val) -> bool {
+        let Some(text) = self.settings.set_state(key, value) else { return false };
+        if let Err(e) = self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+            self.notice = Some(format!("vvim: cannot save {}: {e}", self.state_file.display()));
+        }
+        true
+    }
+
+    /// Re-reads the folder now and git status on a thread (`force`: even when shown
+    /// less than a second ago).
+    fn refresh_tree(&mut self, force: bool) {
+        if !self.tree_shown() || (!force && self.tree_scanned.elapsed() < Duration::from_secs(1)) {
+            return;
+        }
+        self.tree_scanned = Instant::now();
+        self.tree.rebuild();
+        if self.settings.flag("tree.git_marks") {
+            let root = self.tree.root.clone();
+            std::thread::spawn(move || {
+                let marks = tree::git_status(&root);
+                glib::idle_add_once(move || {
+                    with(|a| {
+                        if a.tree.root == root {
+                            a.tree.git = marks;
+                            a.area.queue_draw();
+                        }
+                    });
+                });
+            });
+        }
+        self.area.queue_draw();
+    }
+
+    fn tree_visible_rows(&self) -> usize {
+        self.tree_area().map_or(0, |r| tree::visible_rows(&self.settings, r))
+    }
+
+    /// Enter / click: a folder opens or closes; a file opens in the focused tile (a split
+    /// when `split`, or when that tile is a terminal) and the tiles get the keys again.
+    fn tree_open_selected(&mut self, split: bool) {
+        let Some(row) = self.tree.selected_row().cloned() else { return };
+        if row.dir {
+            self.tree.toggle(self.tree.selected);
+        } else {
+            let open = "local p, split = ... p = vim.fn.fnameescape(p) if split or vim.bo.buftype == 'terminal' then vim.cmd.vsplit(p) else vim.cmd.edit(p) end";
+            self.rpc.call("nvim_exec_lua", vec![open.into(), Value::Array(vec![row.path.display().to_string().into(), split.into()])]);
+            self.tree_focus = false;
+        }
+        self.area.queue_draw();
+    }
+
+    /// New file / folder ask for a name through Neovim's `vim.ui.input`, so prompt plugins
+    /// style it.
+    fn tree_button(&mut self, b: tree::Button) {
+        let dir = match self.tree.selected_row() {
+            Some(r) if r.dir => r.path.clone(),
+            Some(r) => r.path.parent().map_or_else(|| self.tree.root.clone(), Path::to_path_buf),
+            None => self.tree.root.clone(),
+        };
+        let ask = |a: &mut App, what: &str, then: &str| {
+            let lua = format!(
+                "local dir = ... vim.ui.input({{ prompt = '{what}: ', default = dir .. '/', completion = 'file' }}, function(p) if p and p ~= '' and p ~= dir .. '/' then {then} end end)"
+            );
+            a.rpc.call("nvim_exec_lua", vec![lua.into(), Value::Array(vec![dir.display().to_string().into()])]);
+            a.tree_focus = false;
+        };
+        match b {
+            tree::Button::NewFile => ask(self, "new file", "vim.fn.mkdir(vim.fn.fnamemodify(p, ':h'), 'p') vim.cmd.edit(vim.fn.fnameescape(p)) vim.cmd.write()"),
+            tree::Button::NewFolder => ask(self, "new folder", "vim.fn.mkdir(p, 'p') vim.cmd.doautocmd('DirChanged')"),
+            tree::Button::Refresh => self.refresh_tree(true),
+            tree::Button::CollapseAll => self.tree.collapse_all(),
+        }
+        self.area.queue_draw();
+    }
+
+    fn tree_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let visible = self.tree_visible_rows();
+        match key {
+            gdk::Key::j | gdk::Key::Down => self.tree.move_by(1),
+            gdk::Key::k | gdk::Key::Up => self.tree.move_by(-1),
+            gdk::Key::d if ctrl => self.tree.move_by((visible / 2).max(1) as isize),
+            gdk::Key::u if ctrl => self.tree.move_by(-((visible / 2).max(1) as isize)),
+            gdk::Key::g => self.tree.selected = 0,
+            gdk::Key::G => self.tree.move_by(isize::MAX / 2),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::l | gdk::Key::o | gdk::Key::Right => self.tree_open_selected(false),
+            gdk::Key::v => self.tree_open_selected(true),
+            gdk::Key::h | gdk::Key::Left => self.tree.collapse(),
+            gdk::Key::a => self.tree_button(tree::Button::NewFile),
+            gdk::Key::A => self.tree_button(tree::Button::NewFolder),
+            gdk::Key::r | gdk::Key::R => self.tree_button(tree::Button::Refresh),
+            gdk::Key::W => self.tree.collapse_all(),
+            gdk::Key::m => {
+                let path = self.tree.selected_row().map(|r| r.path.clone());
+                let at = self.tree_area().map_or((0.0, 0.0), |r| (r.x + 60.0, r.y + self.settings.num("tree.header_height") + (self.tree.selected.saturating_sub(self.tree.top) + 1) as f64 * self.settings.num("tree.row_height")));
+                self.open_tree_menu(path, at);
+            }
+            gdk::Key::Escape | gdk::Key::q => self.tree_focus = false,
+            _ => return true,
+        }
+        self.tree.scroll_to_selected(visible);
+        self.area.queue_draw();
+        true
+    }
+
+    /// A mouse press: popups first, then the tree's right-click menu, the chrome, tiles.
+    fn press(&mut self, button: &'static str, x: f64, y: f64, state: gdk::ModifierType) {
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        if self.popup.is_some() {
+            // Last match first: a row's control is listed after the row.
+            let found = self.popup_hits.iter().rev().find(|(r, _)| inside(r)).copied();
+            let hit = found.map(|(_, h)| h);
+            let outcome = match (hit, &mut self.popup) {
+                (Some(PopupHit::Setting(h)), Some(popup::Popup::Settings(p))) => {
+                    let r = found.map_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, |(r, _)| r);
+                    p.click(&self.settings, h, (x - r.x, r.w))
+                }
+                (Some(PopupHit::FileRow(i)), Some(popup::Popup::Files(f))) => f.click_row(i),
+                (Some(PopupHit::FileRow(i)), Some(popup::Popup::Folder(f))) => f.click_row(i),
+                (Some(PopupHit::Run(b)), Some(popup::Popup::Run(r))) => r.button(b),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Menu(m))) => popup::Outcome::Pick(m.items[i].1),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Themes(t))) => t.click(i),
+                (None, Some(popup::Popup::Menu(_) | popup::Popup::Themes(_))) => popup::Outcome::Close,
+                _ => popup::Outcome::Keep,
+            };
+            self.outcome(outcome);
+        } else if button == "right" && self.tree_area().is_some_and(|r| inside(&r)) {
+            let path = match chrome::hit_at(&self.hits, x, y) {
+                Some(chrome::Hit::Tree(tree::Hit::Row(i))) => {
+                    self.tree.selected = i;
+                    self.tree.rows.get(i).map(|row| row.path.clone())
+                }
+                _ => None,
+            };
+            self.open_tree_menu(path, (x, y));
+        } else if let Some(hit) = chrome::hit_at(&self.hits, x, y) {
+            self.click(hit);
+        } else if button == "left"
+            && let Some((tile, vertical)) = self.border_at(x, y)
+        {
+            self.tile_drag = Some(TileDrag::Border { tile, vertical });
+        } else if button == "left"
+            && state.contains(gdk::ModifierType::ALT_MASK)
+            && let Some(tile) = self.tile_at(x, y)
+        {
+            self.tile_drag = Some(TileDrag::Move { tile });
+        } else if let Some(at) = self.cell_at(x, y) {
+            self.tree_focus = false;
+            self.held = Some((button, at.0));
+            self.mouse(button, "press", state, at);
+        }
+    }
+
+    /// The grid cell under window point `(x, y)`: floats first (top-most), then tiles.
+    fn cell_at(&self, x: f64, y: f64) -> Option<(u64, i64, i64)> {
+        let rects: HashMap<u64, Rect> = self.rects().into_iter().collect();
+        let (cw, ch) = self.painter.cell;
+        let mut floats: Vec<(&u64, i64)> = self.screen.floats.iter().map(|(g, f)| (g, f.z)).collect();
+        floats.sort_by_key(|f| (-f.1, std::cmp::Reverse(*f.0)));
+        let inside = |grid: u64| {
+            let (ox, oy) = self.origin(grid, &rects)?;
+            let g = self.screen.grids.get(&grid)?;
+            let (col, row) = (((x - ox) / cw).floor() as i64, ((y - oy) / ch).floor() as i64);
+            ((0..g.w as i64).contains(&col) && (0..g.h as i64).contains(&row)).then_some((grid, row, col))
+        };
+        for (&grid, _) in floats {
+            if let Some(hit) = inside(grid) {
+                return Some(hit);
+            }
+        }
+        let grid = rects.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(g, _)| *g)?;
+        let (ox, oy) = self.origin(grid, &rects)?;
+        let g = self.screen.grids.get(&grid)?;
+        let col = (((x - ox) / cw).floor() as i64).clamp(0, g.w as i64 - 1);
+        let row = (((y - oy) / ch).floor() as i64).clamp(0, g.h as i64 - 1);
+        Some((grid, row, col))
+    }
+
+    /// The current workspace's tiles by id.
+    fn tile_rects(&self) -> Vec<(TileId, Rect)> {
+        let l = &self.ws().layout;
+        l.layout(self.tiles_area(), self.gap(), l.scroll())
+    }
+
+    fn tile_at(&self, x: f64, y: f64) -> Option<TileId> {
+        self.tile_rects().into_iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(id, _)| id)
+    }
+
+    /// The tile whose right (`true`) or bottom edge is a gap to another tile, within a few
+    /// px of `(x, y)`: what a drag there resizes.
+    fn border_at(&self, x: f64, y: f64) -> Option<(TileId, bool)> {
+        let tiles = self.tile_rects();
+        let gap = self.gap();
+        let near = 4.0 + gap / 2.0;
+        tiles.iter().find_map(|(id, r)| {
+            let (right, bottom) = (r.x + r.w, r.y + r.h);
+            let others = || tiles.iter().filter(move |(o, _)| o != id).map(|(_, o)| o);
+            if (x - right).abs() <= near && y >= r.y && y < bottom && others().any(|o| (o.x - right).abs() <= gap + 1.0 && y >= o.y && y < o.y + o.h) {
+                return Some((*id, true));
+            }
+            if (y - bottom).abs() <= near && x >= r.x && x < right && others().any(|o| (o.y - bottom).abs() <= gap + 1.0 && x >= o.x && x < o.x + o.w) {
+                return Some((*id, false));
+            }
+            None
+        })
+    }
+
+    /// Moves the dragged gap toward the pointer: the layouts resize in steps, so each
+    /// step is kept only while it brings the edge closer.
+    fn drag_border(&mut self, tile: TileId, vertical: bool, x: f64, y: f64) {
+        let (area, gap) = (self.tiles_area(), self.gap());
+        let target = if vertical { x } else { y };
+        let edge = |l: &Layout| l.layout(area, gap, l.scroll()).into_iter().find(|(id, _)| *id == tile).map(|(_, r)| if vertical { r.x + r.w } else { r.y + r.h });
+        let current = self.current;
+        let layout = &mut self.workspaces[current].layout;
+        let before = layout.focused();
+        layout.focus(tile, area, gap);
+        for _ in 0..400 {
+            let Some(now) = edge(layout) else { break };
+            let d = match (vertical, target > now) {
+                (true, true) => Direction::Right,
+                (true, false) => Direction::Left,
+                (false, true) => Direction::Down,
+                (false, false) => Direction::Up,
+            };
+            let mut next = layout.clone();
+            next.nudge_focused(d, area, gap);
+            match edge(&next) {
+                Some(e) if (target - e).abs() < (target - now).abs() => *layout = next,
+                _ => break,
+            }
+        }
+        if let Some(id) = before {
+            layout.focus(id, area, gap);
+        }
+        self.relayout();
+    }
+
+    /// Alt+drag's drop: the tile moves step by step until it sits under the pointer.
+    fn drop_tile(&mut self, tile: TileId, x: f64, y: f64) {
+        let (area, gap) = (self.tiles_area(), self.gap());
+        let rect = |l: &Layout| l.layout(area, gap, l.scroll()).into_iter().find(|(id, _)| *id == tile).map(|(_, r)| r);
+        let current = self.current;
+        let layout = &mut self.workspaces[current].layout;
+        layout.focus(tile, area, gap);
+        for _ in 0..12 {
+            let Some(r) = rect(layout) else { break };
+            if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+                break;
+            }
+            let (dx, dy) = (x - (r.x + r.w / 2.0), y - (r.y + r.h / 2.0));
+            let d = match (dx.abs() > dy.abs(), dx > 0.0, dy > 0.0) {
+                (true, true, _) => Direction::Right,
+                (true, false, _) => Direction::Left,
+                (false, _, true) => Direction::Down,
+                (false, _, false) => Direction::Up,
+            };
+            let mut next = layout.clone();
+            next.move_focused(d, area, gap);
+            if rect(&next) == Some(r) {
+                break;
+            }
+            *layout = next;
+        }
+        if let Some(handle) = self.focused_grid().and_then(|g| self.screen.wins.get(&g)).cloned() {
+            self.rpc.call("nvim_set_current_win", vec![handle]);
+        }
+        self.relayout();
+    }
+
+    fn mouse(&mut self, button: &str, action: &str, state: gdk::ModifierType, at: (u64, i64, i64)) {
+        let mut mods = String::new();
+        for (mask, m) in [(gdk::ModifierType::CONTROL_MASK, "C"), (gdk::ModifierType::SHIFT_MASK, "S"), (gdk::ModifierType::ALT_MASK, "A")] {
+            if state.contains(mask) {
+                mods.push_str(m);
+            }
+        }
+        let (grid, row, col) = at;
+        self.rpc.call("nvim_input_mouse", vec![button.into(), action.into(), mods.into(), grid.into(), row.into(), col.into()]);
+    }
+
+    fn click(&mut self, hit: chrome::Hit) {
+        match hit {
+            chrome::Hit::Workspace(i) => self.action(&format!("workspace_{}", i + 1)),
+            chrome::Hit::NewWorkspace => self.action("new_workspace"),
+            chrome::Hit::Palette => self.action("toggle_omarchy"),
+            chrome::Hit::Settings => self.action("settings"),
+            chrome::Hit::TreeToggle => {
+                self.tree_open = Some(!self.tree_shown());
+                self.tree_focus = self.tree_shown();
+                self.save_state("tree.open", Val::Bool(self.tree_shown()));
+                self.refresh_tree(true);
+                self.relayout();
+            }
+            chrome::Hit::Tree(tree::Hit::Row(i)) => {
+                self.tree_focus = true;
+                self.tree.selected = i;
+                self.tree_open_selected(false);
+            }
+            chrome::Hit::Tree(tree::Hit::Button(b)) => self.tree_button(b),
+        }
+    }
+}
+
+fn send_run(id: u64, event: RunEvent) {
+    // RunEvent is plain data (String, i32): safe to hand to the main loop.
+    let event = std::sync::Mutex::new(Some(event));
+    glib::idle_add_once(move || {
+        if let Some(e) = event.lock().ok().and_then(|mut e| e.take()) {
+            with(|a| a.run_event(id, e));
+        }
+    });
+}
+
+/// Runs a plan's steps in order (a failing step stops the rest), streaming lines.
+fn run_plan(id: u64, plan: vvim_core::run::Plan, slot: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>) {
+    use std::io::BufRead;
+    let mut code = 0;
+    for step in &plan.steps {
+        let Some((program, args)) = step.split_first() else { continue };
+        let spawned = std::process::Command::new(program).args(args).current_dir(&plan.cwd).envs(plan.env.iter().cloned()).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => return send_run(id, RunEvent::Failed(format!("{program}: {e}"))),
+        };
+        let (out, err) = (child.stdout.take(), child.stderr.take());
+        if let Ok(mut s) = slot.lock() {
+            *s = Some(child);
+        }
+        let errors = std::thread::spawn(move || {
+            for line in std::io::BufReader::new(err.expect("piped")).lines().map_while(Result::ok) {
+                send_run(id, RunEvent::Line(vvim_core::run::strip_ansi(&line), true));
+            }
+        });
+        for line in std::io::BufReader::new(out.expect("piped")).lines().map_while(Result::ok) {
+            send_run(id, RunEvent::Line(vvim_core::run::strip_ansi(&line), false));
+        }
+        let _ = errors.join();
+        let status = slot.lock().ok().and_then(|mut s| s.take()).and_then(|mut c| c.wait().ok());
+        code = status.map_or(-1, |s| s.code().unwrap_or(-1));
+        if code != 0 {
+            break;
+        }
+    }
+    send_run(id, RunEvent::Exit(code));
+}
+
+/// Clicks on the chrome run its actions; on tiles they go to Neovim (`mouse=a`), as do
+/// drags and the wheel.
+fn connect_mouse(area: &gtk4::DrawingArea) {
+    let click = gtk4::GestureClick::new();
+    click.set_button(0);
+    click.connect_pressed(|g, _, x, y| {
+        let button = match g.current_button() {
+            3 => "right",
+            2 => "middle",
+            _ => "left",
+        };
+        let state = g.current_event_state();
+        with(|a| a.press(button, x, y, state));
+    });
+    click.connect_released(|g, _, x, y| {
+        let state = g.current_event_state();
+        with(|a| {
+            if let Some(drag) = a.tile_drag.take() {
+                if let TileDrag::Move { tile } = drag {
+                    a.drop_tile(tile, x, y);
+                }
+            } else if let Some((button, _)) = a.held.take()
+                && let Some(at) = a.cell_at(x, y)
+            {
+                a.mouse(button, "release", state, at);
+            }
+        });
+    });
+    area.add_controller(click);
+    let motion = gtk4::EventControllerMotion::new();
+    motion.connect_motion(|m, x, y| {
+        let state = m.current_event_state();
+        with(|a| {
+            a.pointer = (x, y);
+            let shape = match a.tile_drag {
+                Some(TileDrag::Border { tile, vertical }) => {
+                    a.drag_border(tile, vertical, x, y);
+                    Some(if vertical { "col-resize" } else { "row-resize" })
+                }
+                Some(TileDrag::Move { .. }) => Some("grabbing"),
+                None if a.popup.is_none() => a.border_at(x, y).map(|(_, v)| if v { "col-resize" } else { "row-resize" }),
+                None => None,
+            };
+            if shape != a.pointer_shape {
+                a.pointer_shape = shape;
+                a.area.set_cursor_from_name(shape);
+            }
+            if let Some((button, grid)) = a.held
+                && let Some(at) = a.cell_at(x, y).filter(|at| at.0 == grid)
+            {
+                a.mouse(button, "drag", state, at);
+            }
+        });
+    });
+    area.add_controller(motion);
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE);
+    scroll.connect_scroll(|s, _, dy| {
+        let state = s.current_event_state();
+        with(|a| {
+            let (x, y) = a.pointer;
+            if a.popup.is_some() {
+                // A popup takes the wheel as Down/Up, so the tiles under it stay put.
+                let key = if dy > 0.0 { gdk::Key::Down } else { gdk::Key::Up };
+                for _ in 0..(dy.abs().round() as usize).max(1) {
+                    a.popup_key(key, gdk::ModifierType::empty());
+                }
+            } else if let Some(r) = a.tree_area().filter(|r| x < r.x + r.w && y >= r.y) {
+                let rows = tree::visible_rows(&a.settings, r);
+                let max = a.tree.rows.len().saturating_sub(rows);
+                a.tree.top = a.tree.top.saturating_add_signed(dy.round() as isize * 3).min(max);
+                a.area.queue_draw();
+            } else if let Some(at) = a.cell_at(x, y) {
+                for _ in 0..(dy.abs().round() as usize).max(1) {
+                    a.mouse("wheel", if dy > 0.0 { "down" } else { "up" }, state, at);
+                }
+            }
+        });
+        glib::Propagation::Stop
+    });
+    area.add_controller(scroll);
+}
+
+/// Omarchy switches theme by relinking `~/.local/state/omarchy/current/theme`; while
+/// `theme.omarchy` is on, VVIM re-applies it.
+fn watch_omarchy() -> Option<gio::FileMonitor> {
+    let dir = PathBuf::from(std::env::var_os("HOME")?).join(".local/state/omarchy/current");
+    if !dir.is_dir() {
+        return None;
+    }
+    let monitor = gio::File::for_path(&dir).monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, None::<&gio::Cancellable>).ok()?;
+    let pending: std::rc::Rc<std::cell::Cell<bool>> = Default::default();
+    monitor.connect_changed(move |_, _, _, _| {
+        if pending.replace(true) {
+            return;
+        }
+        let pending = pending.clone();
+        // One switch touches several files: apply once they settle.
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            pending.set(false);
+            with(|a| {
+                if a.settings.flag("theme.omarchy") {
+                    a.rpc.call("nvim_exec_lua", vec!["local ok, d = pcall(require, 'vvim.distro') if ok then d.apply_omarchy() end".into(), Value::Array(vec![])]);
+                    a.apply_settings(a.settings.clone());
+                }
+            });
+        });
+    });
+    Some(monitor)
+}
+
+/// `window.opaque`: Omarchy tags every window `default-opacity` (0.985 / 0.96, blurred by
+/// Hyprland); VVIM drops that tag from its own window and asks for an opaque, unblurred
+/// one, as Omarchy does for video apps. Off puts them back. Nothing outside Hyprland.
+fn hyprland_opaque(on: bool) {
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+        return;
+    }
+    let window = format!("pid:{}", std::process::id());
+    let (tag, flag) = if on { ("-default-opacity", "1") } else { ("+default-opacity", "0") };
+    std::thread::spawn(move || {
+        // The window must be mapped before Hyprland can find it.
+        std::thread::sleep(Duration::from_millis(300));
+        let run = |arg: String| std::process::Command::new("hyprctl").arg("dispatch").arg(arg).output().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok").unwrap_or(false);
+        // Hyprland 0.55+ (Lua config), then the older dispatcher form.
+        let lua = run(format!("hl.dsp.window.tag({{ tag = \"{tag}\", window = \"{window}\" }})"));
+        for prop in ["opaque", "no_blur"] {
+            if lua {
+                run(format!("hl.dsp.window.set_prop({{ prop = \"{prop}\", value = \"{flag}\", window = \"{window}\" }})"));
+            } else {
+                let _ = std::process::Command::new("hyprctl").args(["dispatch", "setprop", &window, &prop.replace('_', ""), flag]).output();
+            }
+        }
+        if !lua {
+            let _ = std::process::Command::new("hyprctl").args(["dispatch", "tagwindow", tag, &window]).output();
+        }
+    });
+}
+
+/// `name copy.ext`, then `name copy 2.ext`… beside `path`.
+fn duplicate_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let ext = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    (1..).map(|n| path.with_file_name(if n == 1 { format!("{stem} copy{ext}") } else { format!("{stem} copy {n}{ext}") })).find(|p| !p.exists()).expect("some name is free")
+}
+
+/// Writes the starter init.lua and vvim.lua if they don't exist yet; never overwrites.
+/// Writes the config templates that are missing; true when vvim.lua is new (a first
+/// start: the setup popup shows).
+fn first_start(vvim_lua: &Path) -> bool {
+    let Some(dir) = vvim_lua.parent() else { return false };
+    let new = !vvim_lua.exists();
+    let files = [(dir.join("init.lua"), INIT_TEMPLATE.to_string()), (vvim_lua.to_path_buf(), settings::template())];
+    for (path, text) in files {
+        if path.exists() {
+            continue;
+        }
+        let written = std::fs::create_dir_all(dir).and_then(|_| std::fs::OpenOptions::new().write(true).create_new(true).open(&path)).and_then(|mut f| std::io::Write::write_all(&mut f, text.as_bytes()));
+        if let Err(e) = written {
+            eprintln!("vvim: cannot write {}: {e}", path.display());
+        }
+    }
+    new && vvim_lua.exists()
+}
+
+/// `background` and `foreground` from Omarchy's current `colors.toml`.
+fn omarchy_colours() -> Option<(u32, u32)> {
+    // Omarchy keeps its state in ~/.local/state whatever XDG_STATE_HOME says.
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let text = std::fs::read_to_string(home.join(".local/state/omarchy/current/theme/colors.toml")).ok()?;
+    let get = |key: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once('=')?;
+            (k.trim() == key).then(|| settings::rgb(v.trim().trim_matches('"')))?
+        })
+    };
+    Some((get("foreground")?, get("background")?))
+}
+
+fn read_config(result: Result<Value, Value>) {
+    with(|a| {
+        match result {
+            Ok(read) => a.apply_read(&read),
+            Err(e) => a.notice = Some(format!("vvim: {}", error_text(&e))),
+        }
+        a.attach();
+        if std::mem::take(&mut a.setup) {
+            let themes = themes::all(&a.vvim_lua.with_file_name("themes"));
+            a.popup = Some(popup::Popup::Settings(popup::SettingsPage::setup(themes)));
+        }
+    });
+}
+
+fn build(app: &gtk4::Application, args: &[String]) {
+    let area = gtk4::DrawingArea::new();
+    area.set_focusable(true);
+    let window = gtk4::ApplicationWindow::builder().application(app).title("VVIM").default_width(1440).default_height(900).child(&area).build();
+    // VVIM's own Neovim config unless the user picked another (`NVIM_APPNAME=nvim vvim`).
+    let appname = std::env::var("NVIM_APPNAME").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "vvim".into());
+    let config = xdg("XDG_CONFIG_HOME", ".config").join("vvim/vvim.lua");
+    let fresh = appname == "vvim" && first_start(&config);
+    let rpc = match Rpc::spawn(args, &appname, deliver) {
+        Ok(rpc) => rpc,
+        Err(e) => {
+            eprintln!("vvim: cannot start nvim ({e}). VVIM needs Neovim 0.10 or newer on PATH.");
+            app.quit();
+            return;
+        }
+    };
+    let settings = Settings::default();
+    let painter = Painter::new(&area.pango_context(), font(&settings), settings.num("code.line_height"), area.scale_factor());
+    let first = Workspace { tab: 0, layout: Layout::new(layout_kind(settings.text("layout")), 0.5), tiles: HashMap::new() };
+    let state_file = xdg("XDG_STATE_HOME", ".local/state").join("vvim/state.lua");
+    let state = App {
+        rpc,
+        screen: Screen::new(),
+        settings,
+        painter,
+        workspaces: vec![first],
+        current: 0,
+        grid_tile: HashMap::new(),
+        splits: HashMap::new(),
+        tab_names: Vec::new(),
+        wins: HashMap::new(),
+        cwd: String::new(),
+        quote: None,
+        nofolder: false,
+        setup: fresh,
+        asked: HashMap::new(),
+        window: window.clone(),
+        area: area.clone(),
+        size: (1440.0, 900.0),
+        attached: false,
+        rows: (1, 0),
+        plugins: Vec::new(),
+        plots: HashMap::new(),
+        pngs: HashMap::new(),
+        cell_sent: (0.0, 0.0),
+        notice: None,
+        hits: Vec::new(),
+        cursor_on: true,
+        last_input: Instant::now(),
+        pointer: (0.0, 0.0),
+        held: None,
+        tile_drag: None,
+        pointer_shape: None,
+        state_file: state_file.clone(),
+        vvim_lua: config.clone(),
+        _omarchy_watch: watch_omarchy(),
+        opaque_told: None,
+        tree: tree::Tree::default(),
+        tree_open: None,
+        tree_focus: false,
+        tree_scanned: Instant::now(),
+        popup: None,
+        popup_hits: Vec::new(),
+        run_child: Default::default(),
+        run_id: 0,
+        last_run: None,
+    };
+    APP.set(Some(state));
+
+    with(|a| {
+        // Before ui_attach Neovim hasn't read init.lua yet, so configs can require("vvim").
+        // The runtime needs this channel's id to notify the window; only RPC can ask it.
+        a.rpc.request(
+            "nvim_get_api_info",
+            vec![],
+            Some(Box::new(move |info| {
+                let channel = info.ok().and_then(|i| i.as_array().and_then(|i| i.first()).and_then(Value::as_u64)).unwrap_or(0);
+                with(|a| {
+                    let args = Value::Array(vec![channel.into(), config.display().to_string().into(), state_file.display().to_string().into(), DISTRO.into(), THEME.into(), NOTEBOOK.into(), BRIDGE.into()]);
+                    a.rpc.call("nvim_exec_lua", vec![RUNTIME.into(), args]);
+                    a.rpc.request("nvim_exec_lua", vec!["return require('vvim')._read()".into(), Value::Array(vec![])], Some(Box::new(read_config)));
+                });
+            })),
+        );
+    });
+
+    area.set_draw_func(|_, cr, _, _| {
+        with(|a| a.draw(cr));
+    });
+    area.connect_resize(|_, w, h| {
+        with(|a| {
+            a.size = (w as f64, h as f64);
+            a.resize_outer();
+            a.relayout();
+        });
+    });
+    area.connect_scale_factor_notify(|area| {
+        let scale = area.scale_factor();
+        with(|a| {
+            if a.painter.scale != scale {
+                let s = a.settings.clone();
+                a.painter = Painter::new(&a.area.pango_context(), font(&s), s.num("code.line_height"), scale);
+                for g in a.screen.grids.values_mut() {
+                    g.dirty.fill(true);
+                }
+                a.painter.update(&mut a.screen);
+                a.area.queue_draw();
+            }
+        });
+    });
+    let keys = gtk4::EventControllerKey::new();
+    keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.key(key, state)).unwrap_or(false)));
+    area.add_controller(keys);
+    connect_mouse(&area);
+    // Blink (design 004 §14: about 1 s, none with reduced motion) and the top bar's clock.
+    glib::timeout_add_local(Duration::from_millis(530), || {
+        with(|a| {
+            let animations = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+            if a.settings.flag("cursor.blink") && animations && a.last_input.elapsed() > Duration::from_millis(530) {
+                a.cursor_on = !a.cursor_on;
+                a.area.queue_draw();
+            } else if !a.cursor_on {
+                a.cursor_on = true;
+                a.area.queue_draw();
+            }
+            let quote = chrome::quote(&a.settings);
+            if quote != a.quote {
+                a.quote = quote;
+                a.area.queue_draw();
+            }
+        });
+        glib::ControlFlow::Continue
+    });
+    glib::timeout_add_seconds_local(20, || {
+        with(|a| a.area.queue_draw());
+        glib::ControlFlow::Continue
+    });
+    // Closing the window is `:confirm qa`: Neovim asks about unsaved files, and its exit
+    // closes the window.
+    window.connect_close_request(|_| {
+        let running = with(|a| {
+            let running = a.rpc.running();
+            if running {
+                a.rpc.command("confirm qa");
+            }
+            running
+        });
+        if running == Some(true) { glib::Propagation::Stop } else { glib::Propagation::Proceed }
+    });
+    window.present();
+    area.grab_focus();
+
+    if let Ok(script) = std::env::var("VVIM_SCRIPT") {
+        run_script(script.split(';').map(str::to_string).collect());
+    }
+}
+
+fn main() -> glib::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("vvim {}", env!("CARGO_PKG_VERSION"));
+        return glib::ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--settings") {
+        for d in settings::DEFS {
+            println!("{:22} = {:16} {} — {}", d.key, d.default, d.label, d.help);
+        }
+        println!("\nbinds (vvim.bind(mods, key, action)):");
+        for (mods, key, action) in settings::DEFAULT_BINDS {
+            println!("  {mods:16} {key:8} {action}");
+        }
+        return glib::ExitCode::SUCCESS;
+    }
+    let app = gtk4::Application::builder().application_id("dev.vvim.VVIM").flags(gtk4::gio::ApplicationFlags::NON_UNIQUE).build();
+    app.connect_activate(move |app| build(app, &args));
+    app.connect_shutdown(|_| {
+        APP.set(None);
+    });
+    app.run_with_args(&[] as &[&str])
+}

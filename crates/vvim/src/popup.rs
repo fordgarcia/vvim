@@ -1,0 +1,1874 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Popups on one shell (design 004 §12): a centred frame with a hard shadow, a header
+//! with a coloured tag, boxes titled on their border, and a footer of keys. The keys
+//! list (Alt+K), the file picker (Alt+P) and the run output (Alt+R). Esc closes any.
+
+use crate::render::rgb;
+use crate::settings::Settings;
+use gtk4::cairo::Context;
+use gtk4::{gdk, pango};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use vvim_core::tiles::Rect;
+
+const SLANT: f64 = 10.0;
+
+/// How a picked file opens.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OpenHow {
+    Here,
+    SplitRight,
+    SplitBelow,
+    NewWorkspace,
+}
+
+/// What a key or click in a popup asks the app to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Keep,
+    Close,
+    Open(PathBuf, OpenHow),
+    RunAgain,
+    Stop,
+    Copy(String),
+    /// A menu item's id.
+    Pick(&'static str),
+    /// Themes popup: show this theme now (`None`: back to the one it opened with).
+    Preview(Option<String>),
+    /// Themes popup: keep this theme.
+    Theme(String),
+    /// Change folder: this folder, for this workspace (`false`) or a new one (`true`).
+    Folder(PathBuf, bool),
+    /// Settings page: save this value to state.lua and apply it.
+    Set(&'static str, crate::settings::Val),
+}
+
+pub enum Popup {
+    Keys(Keys),
+    Files(Files),
+    Folder(Folder),
+    Settings(SettingsPage),
+    Run(Run),
+    Menu(Menu),
+    Themes(Themes),
+}
+
+fn font(s: &Settings, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.num("ui.size")));
+    if bold {
+        f.set_weight(pango::Weight::Bold);
+    }
+    f
+}
+
+/// Draws `text` centred in the band `(y, h)` from `x`; returns its width.
+fn text(cr: &Context, layout: &pango::Layout, f: &pango::FontDescription, t: &str, colour: u32, x: f64, (y, h): (f64, f64)) -> f64 {
+    layout.set_attributes(None);
+    layout.set_font_description(Some(f));
+    layout.set_text(t);
+    let (w, th) = layout.pixel_size();
+    rgb(cr, colour);
+    cr.move_to(x, y + (h - th as f64) / 2.0);
+    pangocairo::functions::show_layout(cr, layout);
+    w as f64
+}
+
+fn width(layout: &pango::Layout, f: &pango::FontDescription, t: &str) -> f64 {
+    layout.set_attributes(None);
+    layout.set_font_description(Some(f));
+    layout.set_text(t);
+    layout.pixel_size().0 as f64
+}
+
+/// `~/…/lab/numpy` for a long path under home.
+pub fn short_path(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let shown = match home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
+        Some(rest) => Path::new("~").join(rest),
+        None => path.to_path_buf(),
+    };
+    let parts: Vec<String> = shown.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    if parts.len() <= 4 {
+        return shown.display().to_string();
+    }
+    let head = if parts[0] == "/" { String::new() } else { parts[0].clone() };
+    format!("{head}/…/{}", parts[parts.len() - 2..].join("/"))
+}
+
+/// The popup's frame in the window (design reference: 1220 × 730 in 1440 × 900).
+pub fn frame_rect(w: f64, top: f64, bottom: f64) -> Rect {
+    let x = (w * 0.076).round();
+    let y = top + 32.0;
+    Rect { x, y, w: (w - 2.0 * x).max(200.0), h: (bottom - 40.0 - y).max(160.0) }
+}
+
+/// Header contents: the tag, extra tags (the run's exit code), context text, the key.
+pub struct Header<'a> {
+    pub tag: &'a str,
+    pub tag_colour: u32,
+    pub extra: &'a [(String, u32)],
+    pub context: &'a str,
+    pub key: &'a str,
+}
+
+/// Dims what's behind, draws the frame, header and footer; returns the body's rect.
+/// Footer items are `(key, action)`; the last one sits on the right (`Esc close`).
+fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
+    let bg = s.color("colors.popup_bg");
+    let (rr, gg, bb) = (((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0);
+    cr.set_source_rgba(rr * 0.5, gg * 0.5, bb * 0.5, 1.0 - s.num("popup.dim"));
+    cr.rectangle(dim.x, dim.y, dim.w, dim.h);
+    let _ = cr.fill();
+    rgb(cr, s.color("colors.popup_shadow"));
+    cr.rectangle(r.x + 12.0, r.y + 12.0, r.w, r.h);
+    let _ = cr.fill();
+    rgb(cr, bg);
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (f, bold) = (font(s, false), font(s, true));
+    let hh = 30.0;
+    rgb(cr, s.color("colors.bar"));
+    cr.rectangle(r.x, r.y, r.w, hh);
+    let _ = cr.fill();
+    let mut x = r.x;
+    let mut tags = vec![(head.tag.to_string(), head.tag_colour)];
+    tags.extend(head.extra.iter().cloned());
+    for (i, (t, c)) in tags.iter().enumerate() {
+        let tw = width(&layout, &bold, t) + 24.0 + SLANT;
+        let left = if i == 0 { 0.0 } else { SLANT };
+        rgb(cr, *c);
+        cr.move_to(x + left, r.y);
+        cr.line_to(x + tw + left, r.y);
+        cr.line_to(x + tw + left - SLANT, r.y + hh);
+        cr.line_to(x, r.y + hh);
+        cr.close_path();
+        let _ = cr.fill();
+        // A tag on the bar's own colour (the run's file name) is plain text.
+        let ink = if *c == s.color("colors.bar") { s.color("colors.fg") } else { s.color("colors.on_fill") };
+        text(cr, &layout, &bold, t, ink, x + left + 12.0, (r.y, hh));
+        x += tw + left - SLANT + 4.0;
+    }
+    text(cr, &layout, &f, head.context, s.color("colors.bar_text"), x + 14.0, (r.y, hh));
+    let kw = width(&layout, &f, head.key);
+    text(cr, &layout, &f, head.key, s.color("colors.name_tag"), r.x + r.w - 16.0 - kw, (r.y, hh));
+    let fh = 32.0;
+    let fy = r.y + r.h - fh;
+    rgb(cr, s.color("colors.gap"));
+    cr.rectangle(r.x, fy, r.w, 1.0);
+    let _ = cr.fill();
+    let mut fx = r.x + 24.0;
+    for (i, (k, a)) in footer.iter().enumerate() {
+        let last = i + 1 == footer.len() && footer.len() > 1;
+        let total = width(&layout, &f, k) + 8.0 + width(&layout, &f, a);
+        let at = if last { r.x + r.w - 24.0 - total } else { fx };
+        let kw = text(cr, &layout, &f, k, s.color("colors.fg"), at, (fy, fh));
+        text(cr, &layout, &f, a, s.color("colors.bar_text"), at + kw + 8.0, (fy, fh));
+        fx += total + 28.0;
+    }
+    Rect { x: r.x + 28.0, y: r.y + hh + 24.0, w: r.w - 56.0, h: r.h - hh - fh - 40.0 }
+}
+
+/// A box titled on its top border, with an optional count on its bottom border.
+fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Option<&str>) {
+    let layout = pangocairo::functions::create_layout(cr);
+    let f = font(s, false);
+    rgb(cr, s.color("colors.box"));
+    cr.set_line_width(1.0);
+    cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+    let _ = cr.stroke();
+    let on_border = |t: &str, colour: u32, x: f64, y: f64| {
+        let tw = width(&layout, &f, t) + 16.0;
+        let x = if x < 0.0 { r.x + (r.w - tw) / 2.0 } else { x - tw };
+        rgb(cr, s.color("colors.popup_bg"));
+        cr.rectangle(x, y - 10.0, tw, 20.0);
+        let _ = cr.fill();
+        text(cr, &layout, &f, t, colour, x + 8.0, (y - 11.0, 22.0));
+    };
+    on_border(title, s.color("colors.box_title"), -1.0, r.y);
+    if let Some(c) = count {
+        on_border(c, s.color("colors.name_tag"), r.x + r.w - 16.0, r.y + r.h);
+    }
+}
+
+/// A search box: `>` prompt and the query with a block cursor.
+fn search(cr: &Context, s: &Settings, r: Rect, query: &str, prompt_colour: u32) {
+    boxed(cr, s, r, "search", None);
+    let layout = pangocairo::functions::create_layout(cr);
+    let (f, bold) = (font(s, false), font(s, true));
+    let band = (r.y, r.h);
+    let pw = text(cr, &layout, &bold, ">", prompt_colour, r.x + 20.0, band);
+    let qw = text(cr, &layout, &f, query, s.color("colors.fg"), r.x + 20.0 + pw + 14.0, band);
+    rgb(cr, s.color("colors.fg"));
+    cr.rectangle(r.x + 20.0 + pw + 14.0 + qw + 1.0, r.y + r.h / 2.0 - 9.0, 9.0, 18.0);
+    let _ = cr.fill();
+}
+
+/// Typing into a query: printable keys, Backspace, Ctrl+U (clear), Ctrl+W (word).
+fn edit_query(query: &mut String, key: gdk::Key, state: gdk::ModifierType) -> bool {
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    match key {
+        gdk::Key::BackSpace => {
+            query.pop();
+        }
+        gdk::Key::u if ctrl => query.clear(),
+        gdk::Key::w if ctrl => {
+            let trimmed = query.trim_end().len();
+            let cut = query[..trimmed].rfind([' ', '/', '.']).map_or(0, |i| i + 1);
+            query.truncate(cut);
+        }
+        _ if ctrl || state.contains(gdk::ModifierType::ALT_MASK) => return false,
+        _ => match key.to_unicode().filter(|c| !c.is_control()) {
+            Some(c) => query.push(c),
+            None => return false,
+        },
+    }
+    true
+}
+
+/// Up/Down (and Ctrl+N/P/J/K) in a list of `len` rows.
+fn list_move(selected: &mut usize, len: usize, key: gdk::Key, state: gdk::ModifierType) -> bool {
+    let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    let delta: isize = match key {
+        gdk::Key::Down => 1,
+        gdk::Key::Up => -1,
+        gdk::Key::n | gdk::Key::j if ctrl => 1,
+        gdk::Key::p | gdk::Key::k if ctrl => -1,
+        gdk::Key::Page_Down => 10,
+        gdk::Key::Page_Up => -10,
+        _ => return false,
+    };
+    if len > 0 {
+        *selected = selected.saturating_add_signed(delta).min(len - 1);
+    }
+    true
+}
+
+/// Fuzzy match: `query`'s characters in order in `path`, case-insensitive. Matches inside
+/// the file name score higher, as do runs of adjacent characters. Returns the score and
+/// the matched characters' byte offsets in `path`.
+pub fn fuzzy(query: &str, path: &str) -> Option<(i64, Vec<usize>)> {
+    if query.is_empty() {
+        return Some((0, Vec::new()));
+    }
+    let name_start = path.rfind('/').map_or(0, |i| i + 1);
+    let find = |from: usize| -> Option<Vec<usize>> {
+        let mut out = Vec::new();
+        let mut rest = path[from..].char_indices().map(|(i, c)| (i + from, c));
+        for q in query.chars().flat_map(char::to_lowercase) {
+            let (i, _) = rest.by_ref().find(|(_, c)| c.to_lowercase().eq(std::iter::once(q)))?;
+            out.push(i);
+        }
+        Some(out)
+    };
+    // The query as one piece of the file name (as the design highlights `.py`) beats
+    // scattered letters.
+    let name = &path[name_start..];
+    if name.is_ascii() && query.is_ascii()
+        && let Some(at) = name.to_ascii_lowercase().rfind(&query.to_ascii_lowercase())
+    {
+        let hits: Vec<usize> = (name_start + at..name_start + at + query.len()).collect();
+        let start_bonus = if at == 0 { 30 } else { 0 };
+        return Some((1200 + start_bonus - path.len() as i64, hits));
+    }
+    let (hits, in_name) = match find(name_start) {
+        Some(h) => (h, true),
+        None => (find(0)?, false),
+    };
+    let runs = hits.windows(2).filter(|w| w[1] == w[0] + 1).count() as i64;
+    let start_bonus = if hits.first() == Some(&name_start) { 30 } else { 0 };
+    let score = if in_name { 1000 } else { 0 } + runs * 20 + start_bonus - (path.len() as i64) - (hits.last().unwrap_or(&0) - hits[0]) as i64;
+    Some((score, hits))
+}
+
+/// Pango attributes painting `text`'s characters at `hits` (byte offsets; those before
+/// `from` skipped, the rest shifted by it) in `colour`, bold.
+fn marks(text: &str, hits: &[usize], from: usize, colour: u32) -> pango::AttrList {
+    let attrs = pango::AttrList::new();
+    let (r, g, b) = (((colour >> 16) & 0xff) as u16 * 257, ((colour >> 8) & 0xff) as u16 * 257, (colour & 0xff) as u16 * 257);
+    for &h in hits.iter().filter(|&&h| h >= from) {
+        let (a, z) = ((h - from) as u32, (h - from + text[h..].chars().next().map_or(1, char::len_utf8)) as u32);
+        let mut c = pango::AttrColor::new_foreground(r, g, b);
+        c.set_start_index(a);
+        c.set_end_index(z);
+        attrs.insert(c);
+        let mut weight = pango::AttrInt::new_weight(pango::Weight::Bold);
+        weight.set_start_index(a);
+        weight.set_end_index(z);
+        attrs.insert(weight);
+    }
+    attrs
+}
+
+/// The keys list (Alt+K): binds grouped, filtered by the search.
+pub struct Keys {
+    pub query: String,
+    pub top: usize,
+    rows: Vec<(&'static str, String, String)>,
+}
+
+/// An action's group and words.
+fn describe(action: &str) -> (&'static str, String) {
+    if let Some(n) = action.strip_prefix("workspace_") {
+        return ("workspaces", format!("workspace {n}"));
+    }
+    let (group, words) = match action {
+        "terminal" => ("tiles", "new terminal tile"),
+        "split" => ("tiles", "split below"),
+        "vsplit" => ("tiles", "split right"),
+        "close" => ("tiles", "close tile (file or terminal)"),
+        "wrap" => ("tiles", "wrap lines"),
+        "next_layout" => ("tiles", "next layout (grid, niri, hyprland, vertical)"),
+        "close_workspace" => ("workspaces", "close workspace"),
+        "config_workspace" => ("workspaces", "workspace on VVIM's config"),
+        "open_file" => ("files", "open a file in a new tile"),
+        "themes" => ("view", "themes"),
+        "hover" => ("code", "hover info"),
+        "copy" => ("code", "copy the selection to the clipboard"),
+        "paste" => ("code", "paste from the clipboard (files, terminals, prompts)"),
+        "plugins" => ("view", "plugin manager (lazy.nvim)"),
+        "quit" => ("view", "quit VVIM"),
+        a if a.starts_with("focus_") => ("tiles", "focus tile"),
+        a if a.starts_with("resize_") => ("tiles", "resize tile"),
+        a if a.starts_with("move_") => ("tiles", "move tile"),
+        "new_workspace" => ("workspaces", "new workspace"),
+        "toggle_tree" => ("files", "file tree"),
+        "files" => ("files", "find file"),
+        "folder" => ("files", "change this workspace's folder"),
+        "run" => ("run", "run file / run again"),
+        "keys" => ("view", "this list"),
+        "settings" => ("view", "settings"),
+        "toggle_omarchy" => ("view", "follow Omarchy's theme"),
+        "code_bigger" => ("view", "code size up"),
+        "code_smaller" => ("view", "code size down"),
+        other => ("other", other),
+    };
+    (group, words.to_string())
+}
+
+fn key_label(mods: &str, key: &str) -> String {
+    let key = match key {
+        "left" => "←".to_string(),
+        "right" => "→".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "return" => "Return".into(),
+        "equal" => "=".into(),
+        "minus" => "-".into(),
+        k if k.chars().count() == 1 => k.to_uppercase(),
+        k => k.to_string(),
+    };
+    let mods: Vec<String> = mods.split('+').filter(|m| !m.is_empty()).map(|m| m[..1].to_uppercase() + &m[1..]).collect();
+    if mods.is_empty() { key } else { format!("{}+{key}", mods.join("+")) }
+}
+
+const GROUPS: &[&str] = &["workspaces", "tiles", "files", "run", "code", "view", "other", "file tree", "mouse", "popups", "vim"];
+
+impl Keys {
+    pub fn new(s: &Settings) -> Keys {
+        // (group, words, [(mods, key)]): binds with the same words share a row.
+        type Merged = Vec<(&'static str, String, Vec<(String, String)>)>;
+        let mut merged: Merged = Vec::new();
+        for b in &s.binds {
+            if b.action == "none" {
+                continue;
+            }
+            let (group, mut words) = describe(&b.action);
+            if b.action.starts_with("workspace_") {
+                words = "workspace 1–10".into();
+            }
+            match merged.iter_mut().find(|m| m.0 == group && m.1 == words) {
+                Some(m) => m.2.push((b.mods.clone(), b.key.clone())),
+                None => merged.push((group, words, vec![(b.mods.clone(), b.key.clone())])),
+            }
+        }
+        let mut rows: Vec<(&'static str, String, String)> = merged
+            .into_iter()
+            .map(|(group, words, keys)| {
+                let same_mods = keys.iter().all(|k| k.0 == keys[0].0);
+                let label = if words == "workspace 1–10" && keys.len() > 3 {
+                    format!("{} … {}", key_label(&keys[0].0, &keys[0].1), key_label(&keys[keys.len() - 1].0, &keys[keys.len() - 1].1))
+                } else if same_mods && keys.len() > 1 {
+                    let mods = key_label(&keys[0].0, "");
+                    format!("{}{}", mods.trim_end_matches('+').to_string() + "+", keys.iter().map(|k| key_label("", &k.1)).collect::<Vec<_>>().join(" "))
+                } else {
+                    keys.iter().map(|k| key_label(&k.0, &k.1)).collect::<Vec<_>>().join("  ")
+                };
+                (group, label, words)
+            })
+            .collect();
+        for (group, key, words) in [
+            ("file tree", "j k", "move"),
+            ("file tree", "Enter  l", "open"),
+            ("file tree", "v", "open in a split"),
+            ("file tree", "h", "close folder"),
+            ("file tree", "a  A", "new file / folder"),
+            ("file tree", "r  W", "refresh / collapse all"),
+            ("code", "F12  Shift+F12", "definition / references"),
+            ("code", "F2", "rename symbol"),
+            ("code", "Ctrl+.  Ctrl+Shift+I", "code actions / format"),
+            ("code", "Ctrl+S", "save"),
+            ("mouse", "right click", "menu: files in the tree, code in a tile"),
+            ("popups", "Esc", "close any popup"),
+            ("popups", "↑ ↓  Ctrl+N Ctrl+P", "move in a list"),
+            ("vim", "/  :", "search / command (message line)"),
+            ("vim", "Ctrl+W h j k l", "focus tile"),
+        ] {
+            rows.push((group, key.into(), words.into()));
+        }
+        rows.sort_by_key(|r| GROUPS.iter().position(|g| *g == r.0).unwrap_or(99));
+        Keys { query: String::new(), top: 0, rows }
+    }
+
+    fn shown(&self) -> Vec<&(&'static str, String, String)> {
+        let q = self.query.to_lowercase();
+        self.rows.iter().filter(|r| q.is_empty() || r.1.to_lowercase().contains(&q) || r.2.to_lowercase().contains(&q) || r.0.contains(&q)).collect()
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let mut sel = self.top;
+        if list_move(&mut sel, self.shown().len(), key, state) {
+            self.top = sel;
+        } else if edit_query(&mut self.query, key, state) {
+            self.top = 0;
+        }
+        Outcome::Keep
+    }
+
+    pub fn draw(&self, cr: &Context, s: &Settings, dim: Rect, r: Rect) {
+        let head = Header { tag: "keys", tag_colour: s.color("colors.keys_tag"), extra: &[], context: "VVIM's keys; Vim's own keys are Vim's", key: "Alt+K" };
+        let body = shell(cr, s, dim, r, &head, &[("rebind in vvim.lua:", "vvim.bind(mods, key, action)"), ("Esc", "close")]);
+        search(cr, s, Rect { h: 48.0, ..body }, &self.query, s.color("colors.keys_tag"));
+        let list = Rect { y: body.y + 72.0, h: body.h - 72.0, ..body };
+        let shown = self.shown();
+        boxed(cr, s, list, "keys", Some(&format!("{} keys", shown.len())));
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let row_h = 26.0;
+        let mut y = list.y + 18.0;
+        let mut group = "";
+        let key_w = list.w * 0.38;
+        for row in shown.into_iter().skip(self.top) {
+            if y + row_h > list.y + list.h - 12.0 {
+                break;
+            }
+            if row.0 != group {
+                group = row.0;
+                if y > list.y + 20.0 {
+                    y += 6.0;
+                }
+                text(cr, &layout, &f, group, s.color("colors.name_tag"), list.x + 20.0, (y, row_h));
+                y += row_h;
+            }
+            text(cr, &layout, &bold, &row.1, s.color("colors.fg"), list.x + 36.0, (y, row_h));
+            text(cr, &layout, &f, &row.2, s.color("colors.bar_text"), list.x + 36.0 + key_w, (y, row_h));
+            y += row_h;
+        }
+    }
+}
+
+/// The file picker (Alt+P).
+pub struct Files {
+    pub root: PathBuf,
+    pub query: String,
+    all: Vec<String>,
+    /// Indices into `all` and match offsets, best first.
+    matches: Vec<(usize, Vec<usize>)>,
+    pub selected: usize,
+    top: usize,
+    git: HashMap<PathBuf, char>,
+    /// Selected file's lines (up to a limit), line count and size.
+    preview: Option<(PathBuf, Vec<String>, usize, u64)>,
+    /// What Enter does: open here (Alt+P, Alt+F) or in a new tile (Alt+E).
+    pub enter: OpenHow,
+}
+
+const SKIP: &[&str] = &[".git", "node_modules", "target", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"];
+const MAX_FILES: usize = 30_000;
+
+/// Files under `root`, relative, skipping build and VCS folders.
+fn walk(root: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if SKIP.iter().any(|s| name == *s) {
+                continue;
+            }
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(path),
+                Ok(_) => {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().into_owned());
+                    }
+                }
+                Err(_) => {}
+            }
+            if out.len() >= MAX_FILES {
+                return out;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+impl Files {
+    pub fn new(root: &Path, git: HashMap<PathBuf, char>) -> Files {
+        let mut f = Files { root: root.to_path_buf(), query: String::new(), all: walk(root), matches: Vec::new(), selected: 0, top: 0, git, preview: None, enter: OpenHow::Here };
+        f.filter();
+        f
+    }
+
+    fn filter(&mut self) {
+        let mut m: Vec<(i64, usize, Vec<usize>)> = self.all.iter().enumerate().filter_map(|(i, p)| fuzzy(&self.query, p).map(|(s, h)| (s, i, h))).collect();
+        m.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        self.matches = m.into_iter().map(|(_, i, h)| (i, h)).collect();
+        self.selected = 0;
+        self.top = 0;
+        self.load_preview();
+    }
+
+    pub fn summary(&self) -> String {
+        let folder = self.root.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        format!("{} matches in {folder}", self.matches.len())
+    }
+
+    fn selected_path(&self) -> Option<PathBuf> {
+        self.matches.get(self.selected).map(|(i, _)| self.root.join(&self.all[*i]))
+    }
+
+    fn load_preview(&mut self) {
+        self.preview = self.selected_path().map(|path| {
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let bytes = if size <= 1_000_000 { std::fs::read(&path).unwrap_or_default() } else { Vec::new() };
+            if bytes.contains(&0) {
+                return (path, vec!["(binary file)".into()], 0, size);
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            let count = text.lines().count();
+            (path, text.lines().take(400).map(|l| l.replace('\t', "    ")).collect(), count, size)
+        });
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let open = |how| self.selected_path().map_or(Outcome::Keep, |p| Outcome::Open(p, how));
+        // A new file: the query as a path under the root (Enter does it when nothing matches).
+        let create = !self.query.trim().is_empty() && (ctrl && key == gdk::Key::n || self.matches.is_empty() && matches!(key, gdk::Key::Return | gdk::Key::KP_Enter));
+        if create {
+            return Outcome::Open(self.root.join(self.query.trim()), self.enter);
+        }
+        match key {
+            gdk::Key::Return | gdk::Key::KP_Enter => return open(self.enter),
+            gdk::Key::v if ctrl => return open(OpenHow::SplitRight),
+            gdk::Key::s if ctrl => return open(OpenHow::SplitBelow),
+            gdk::Key::t if ctrl => return open(OpenHow::NewWorkspace),
+            _ => {}
+        }
+        if list_move(&mut self.selected, self.matches.len(), key, state) {
+            self.load_preview();
+        } else if edit_query(&mut self.query, key, state) {
+            self.filter();
+        }
+        Outcome::Keep
+    }
+
+    pub fn click_row(&mut self, i: usize) -> Outcome {
+        if self.selected == i {
+            return self.selected_path().map_or(Outcome::Keep, |p| Outcome::Open(p, self.enter));
+        }
+        self.selected = i;
+        self.load_preview();
+        Outcome::Keep
+    }
+
+    /// Draws the picker; returns the file rows' rects.
+    pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, usize)> {
+        let accent = s.color("colors.picker");
+        let context = format!("in {}", short_path(&self.root));
+        let (key, enter) = if self.enter == OpenHow::Here { ("Alt+P", "open") } else { ("Alt+E", "open in a new tile") };
+        let head = Header { tag: "find file", tag_colour: accent, extra: &[], context: &context, key };
+        let body = shell(cr, s, dim, r, &head, &[("Enter", enter), ("Ctrl+N", "new file"), ("Ctrl+V", "split right"), ("Ctrl+S", "split below"), ("Ctrl+T", "new workspace"), ("Esc", "close")]);
+        let left_w = (body.w * 0.4).clamp(260.0, 440.0);
+        search(cr, s, Rect { w: left_w, h: 48.0, ..body }, &self.query, accent);
+        let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
+        boxed(cr, s, list, "files", Some(&format!("{} / {}", self.matches.len(), self.all.len())));
+        let layout = pangocairo::functions::create_layout(cr);
+        let f = font(s, false);
+        let row_h = 30.0;
+        let rows = ((list.h - 24.0) / row_h).max(1.0) as usize;
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + rows {
+            self.top = self.selected + 1 - rows;
+        }
+        let mut hits = Vec::new();
+        if self.matches.is_empty() && !self.query.trim().is_empty() {
+            let y = list.y + 14.0;
+            let k = text(cr, &layout, &f, "Enter", s.color("colors.fg"), list.x + 22.0, (y, row_h));
+            let w = text(cr, &layout, &f, " creates ", s.color("colors.name_tag"), list.x + 22.0 + k, (y, row_h));
+            text(cr, &layout, &f, self.query.trim(), accent, list.x + 22.0 + k + w, (y, row_h));
+        }
+        for (n, (i, hits_at)) in self.matches.iter().enumerate().skip(self.top).take(rows) {
+            let path = &self.all[*i];
+            let y = list.y + 14.0 + (n - self.top) as f64 * row_h;
+            let rr = Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h };
+            if n == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            let full = self.root.join(path);
+            crate::tree::icon(cr, s, &full, false, false, rr.x + 14.0, y + row_h / 2.0);
+            let name_start = path.rfind('/').map_or(0, |i| i + 1);
+            let name = &path[name_start..];
+            layout.set_font_description(Some(&f));
+            layout.set_text(name);
+            layout.set_attributes(Some(&marks(path, hits_at, name_start, accent)));
+            let th = layout.pixel_size().1 as f64;
+            rgb(cr, s.color("colors.fg"));
+            cr.move_to(rr.x + 40.0, y + (row_h - th) / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
+            let folder = if name_start == 0 { "./".to_string() } else { format!("{}/", &path[..name_start - 1]) };
+            let fw = width(&layout, &f, &folder).min(rr.w * 0.4);
+            let _ = cr.save();
+            cr.rectangle(rr.x + rr.w - 12.0 - fw, y, fw, row_h);
+            cr.clip();
+            text(cr, &layout, &f, &folder, s.color("colors.name_tag"), rr.x + rr.w - 12.0 - fw, (y, row_h));
+            let _ = cr.restore();
+            hits.push((rr, n));
+        }
+
+        let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
+        let info = Rect { h: 134.0, ..right };
+        boxed(cr, s, info, "info", None);
+        let preview = Rect { y: right.y + 160.0, h: right.h - 160.0, ..right };
+        if let Some((path, lines, count, size)) = &self.preview {
+            let rel = path.strip_prefix(&self.root).unwrap_or(path).display().to_string();
+            let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(when).unwrap_or_default();
+            let (state, colour) = match self.git.get(path) {
+                Some('M') => ("modified", s.color("colors.modified")),
+                Some('A') => ("added", s.color("colors.added")),
+                Some('?') => ("untracked", s.color("colors.name_tag")),
+                _ if self.git.is_empty() => ("", 0),
+                _ => ("clean", s.color("colors.added")),
+            };
+            let size_text = format!("{count} lines · {}", bytes(*size));
+            for (i, (k, v)) in [("path", rel.as_str()), ("size", size_text.as_str()), ("changed", changed.as_str())].into_iter().enumerate() {
+                let y = info.y + 18.0 + i as f64 * 32.0;
+                text(cr, &layout, &f, k, s.color("colors.name_tag"), info.x + 24.0, (y, 30.0));
+                let vw = text(cr, &layout, &f, v, s.color("colors.fg"), info.x + 140.0, (y, 30.0));
+                if i == 2 && !state.is_empty() {
+                    text(cr, &layout, &f, &format!(" · {state}"), colour, info.x + 140.0 + vw, (y, 30.0));
+                }
+            }
+            boxed(cr, s, preview, &format!("{}:1", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())), Some(&format!("{count} lines")));
+            let code = pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")));
+            let line_h = 28.0;
+            let _ = cr.save();
+            cr.rectangle(preview.x + 1.0, preview.y + 1.0, preview.w - 2.0, preview.h - 2.0);
+            cr.clip();
+            for (i, line) in lines.iter().enumerate() {
+                let y = preview.y + 16.0 + i as f64 * line_h;
+                if y + line_h > preview.y + preview.h - 12.0 {
+                    break;
+                }
+                let n = (i + 1).to_string();
+                let nw = width(&layout, &code, &n);
+                text(cr, &layout, &code, &n, s.color("colors.name_tag"), preview.x + 56.0 - nw, (y, line_h));
+                text(cr, &layout, &code, line, s.color("colors.fg"), preview.x + 80.0, (y, line_h));
+            }
+            let _ = cr.restore();
+        } else {
+            boxed(cr, s, preview, "preview", None);
+        }
+        hits
+    }
+}
+
+/// Change folder (Alt+O, Alt+D): folders under `base` plus recent ones, for the current
+/// workspace only.
+pub struct Folder {
+    base: PathBuf,
+    /// The workspace's folder; `None` for a new workspace.
+    now: Option<PathBuf>,
+    /// `1 code`: the workspace's number and name.
+    workspace: String,
+    pub query: String,
+    recent: Vec<(PathBuf, u64)>,
+    all: Vec<PathBuf>,
+    /// Shown rows: folder, label, when it was last used (recent rows), match offsets.
+    rows: Vec<(PathBuf, String, Option<u64>, Vec<usize>)>,
+    pub selected: usize,
+    top: usize,
+    /// The selected folder's entries (name, is a folder), folders first.
+    inside: Vec<(String, bool)>,
+}
+
+const MAX_FOLDERS: usize = 5_000;
+const FOLDER_DEPTH: usize = 4;
+
+/// Folders under `root` up to `FOLDER_DEPTH` deep, skipping hidden, build and VCS ones.
+fn folders(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            if name.to_string_lossy().starts_with('.') || SKIP.iter().any(|s| name == *s) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if depth + 1 < FOLDER_DEPTH {
+                stack.push((e.path(), depth + 1));
+            }
+            out.push(e.path());
+            if out.len() >= MAX_FOLDERS {
+                out.sort();
+                return out;
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `recent` file lines: `<unix seconds>\t<path>`, newest first.
+pub fn read_recent(text: &str) -> Vec<(PathBuf, u64)> {
+    text.lines().filter_map(|l| l.split_once('\t')).filter_map(|(t, p)| Some((PathBuf::from(p), t.parse().ok()?))).collect()
+}
+
+/// `recent` with `path` moved to the top at `now`, at most 30 entries.
+pub fn add_recent(text: &str, path: &Path, now: u64) -> String {
+    let mut out = format!("{now}\t{}\n", path.display());
+    for (p, t) in read_recent(text).into_iter().filter(|(p, _)| p != path).take(29) {
+        out += &format!("{t}\t{}\n", p.display());
+    }
+    out
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// `just now`, `5m ago`, `2h ago`, `yesterday`, `4d ago`.
+fn ago(secs: u64) -> String {
+    match secs {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s if s < 86_400 => format!("{}h ago", s / 3600),
+        s if s < 2 * 86_400 => "yesterday".into(),
+        s => format!("{}d ago", s / 86_400),
+    }
+}
+
+impl Folder {
+    /// `now`: the workspace's folder; the search starts in its parent, or at home.
+    pub fn new(now: Option<&Path>, workspace: String, recent: Vec<(PathBuf, u64)>) -> Folder {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+        let base = now.map_or(home, |n| n.parent().unwrap_or(n).to_path_buf());
+        let recent = recent.into_iter().filter(|(p, _)| Some(p.as_path()) != now && p.is_dir()).collect();
+        let mut f = Folder { base: PathBuf::new(), now: now.map(Path::to_path_buf), workspace, query: String::new(), recent, all: Vec::new(), rows: Vec::new(), selected: 0, top: 0, inside: Vec::new() };
+        f.go(base);
+        f
+    }
+
+    fn go(&mut self, base: PathBuf) {
+        self.all = folders(&base);
+        self.base = base;
+        self.query.clear();
+        self.filter();
+    }
+
+    fn label(&self, path: &Path) -> String {
+        match path.strip_prefix(&self.base) {
+            Ok(rel) => rel.display().to_string(),
+            Err(_) => short_path(path),
+        }
+    }
+
+    fn filter(&mut self) {
+        let matched = |f: &Folder, p: &Path| {
+            let label = f.label(p);
+            fuzzy(&f.query, &label).map(|(score, hits)| (score, label, hits))
+        };
+        let mut rows: Vec<_> = self.recent.iter().filter_map(|(p, t)| matched(self, p).map(|(_, l, h)| (p.clone(), l, Some(*t), h))).collect();
+        let mut rest: Vec<_> = self.all.iter().filter(|p| !self.recent.iter().any(|(r, _)| r == *p)).filter_map(|p| matched(self, p).map(|(s, l, h)| (s, p.clone(), l, h))).collect();
+        rest.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        rows.extend(rest.into_iter().map(|(_, p, l, h)| (p, l, None, h)));
+        self.rows = rows;
+        self.selected = 0;
+        self.top = 0;
+        self.load_inside();
+    }
+
+    /// The folder Enter changes to: the selected row, else the search's folder.
+    fn target(&self) -> PathBuf {
+        self.rows.get(self.selected).map_or_else(|| self.base.clone(), |r| r.0.clone())
+    }
+
+    fn load_inside(&mut self) {
+        let mut inside: Vec<(String, bool)> = std::fs::read_dir(self.target())
+            .map(|d| d.flatten().map(|e| (e.file_name().to_string_lossy().into_owned(), e.file_type().is_ok_and(|t| t.is_dir()))).filter(|(n, _)| !n.starts_with('.')).collect())
+            .unwrap_or_default();
+        inside.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+        self.inside = inside;
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        match key {
+            gdk::Key::Return | gdk::Key::KP_Enter => return Outcome::Folder(self.target(), false),
+            gdk::Key::t if ctrl => return Outcome::Folder(self.target(), true),
+            gdk::Key::Tab => {
+                if let Some(r) = self.rows.get(self.selected) {
+                    self.go(r.0.clone());
+                }
+            }
+            gdk::Key::BackSpace if self.query.is_empty() => {
+                if let Some(up) = self.base.parent() {
+                    self.go(up.to_path_buf());
+                }
+            }
+            _ if list_move(&mut self.selected, self.rows.len(), key, state) => self.load_inside(),
+            _ if edit_query(&mut self.query, key, state) => self.filter(),
+            _ => {}
+        }
+        Outcome::Keep
+    }
+
+    pub fn click_row(&mut self, i: usize) -> Outcome {
+        if self.selected == i {
+            return Outcome::Folder(self.target(), false);
+        }
+        self.selected = i;
+        self.load_inside();
+        Outcome::Keep
+    }
+
+    /// Draws the popup; returns the folder rows' rects.
+    pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, usize)> {
+        let accent = s.color("colors.folder_tag");
+        let extra = [(self.workspace.clone(), s.color("colors.run_tag"))];
+        let head = Header { tag: "change folder", tag_colour: accent, extra: &extra, context: "", key: "Alt+O" };
+        let body = shell(cr, s, dim, r, &head, &[("Enter", "change here"), ("Tab", "go inside"), ("Backspace", "go up"), ("Ctrl+T", "open in new workspace"), ("Esc", "close")]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let left_w = (body.w * 0.45).clamp(260.0, 560.0);
+
+        // Search: the folder searched in, dimmed, before the query.
+        let sr = Rect { w: left_w, h: 48.0, ..body };
+        boxed(cr, s, sr, "search", None);
+        let band = (sr.y, sr.h);
+        let mut x = sr.x + 20.0;
+        x += text(cr, &layout, &bold, ">", accent, x, band) + 14.0;
+        // A long folder shrinks to its last name so the query keeps its room.
+        let mut prefix = format!("{}/", short_path(&self.base).trim_end_matches('/'));
+        if width(&layout, &f, &prefix) > sr.w * 0.45 {
+            prefix = format!("…/{}/", self.base.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
+        }
+        x += text(cr, &layout, &f, &prefix, s.color("colors.name_tag"), x, band);
+        x += text(cr, &layout, &f, &self.query, s.color("colors.fg"), x, band);
+        rgb(cr, s.color("colors.fg"));
+        cr.rectangle(x + 1.0, sr.y + sr.h / 2.0 - 9.0, 9.0, 18.0);
+        let _ = cr.fill();
+
+        let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
+        boxed(cr, s, list, "folders", Some(&format!("{} / {}", self.rows.len(), self.recent.len() + self.all.len())));
+        let row_h = 30.0;
+        let n_recent = self.rows.iter().take_while(|r| r.2.is_some()).count();
+        // Group headings take a row each: `recent` before the first row, `all` after the last recent one.
+        let heading = |n: usize| (n == 0 && n_recent > 0).then_some("recent").or((n == n_recent && n < self.rows.len()).then_some("all"));
+        let slots = ((list.h - 24.0) / row_h).max(2.0) as usize;
+        let rows_before = |top: usize, upto: usize| (top..=upto).map(|n| 1 + heading(n).is_some() as usize).sum::<usize>();
+        if self.selected < self.top {
+            self.top = self.selected;
+        }
+        while self.top < self.selected && rows_before(self.top, self.selected) > slots {
+            self.top += 1;
+        }
+        let now = unix_now();
+        let mut hits = Vec::new();
+        let mut slot = 0;
+        let _ = cr.save();
+        cr.rectangle(list.x, list.y + 1.0, list.w, list.h - 12.0);
+        cr.clip();
+        for (n, (path, label, when, at)) in self.rows.iter().enumerate().skip(self.top) {
+            if slot >= slots {
+                break;
+            }
+            if let Some(h) = heading(n) {
+                text(cr, &layout, &f, h, s.color("colors.name_tag"), list.x + 24.0, (list.y + 14.0 + slot as f64 * row_h, row_h));
+                slot += 1;
+            }
+            let y = list.y + 14.0 + slot as f64 * row_h;
+            slot += 1;
+            let rr = Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h };
+            if n == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            crate::tree::icon(cr, s, path, true, false, rr.x + 14.0, y + row_h / 2.0);
+            layout.set_font_description(Some(&f));
+            layout.set_text(label);
+            layout.set_attributes(Some(&marks(label, at, 0, accent)));
+            let th = layout.pixel_size().1 as f64;
+            rgb(cr, s.color("colors.fg"));
+            cr.move_to(rr.x + 40.0, y + (row_h - th) / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
+            layout.set_attributes(None);
+            if let Some(t) = when {
+                let a = ago(now.saturating_sub(*t));
+                text(cr, &layout, &f, &a, s.color("colors.name_tag"), rr.x + rr.w - 12.0 - width(&layout, &f, &a), (y, row_h));
+            }
+            hits.push((rr, n));
+        }
+        let _ = cr.restore();
+
+        let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
+        let info = Rect { h: 134.0, ..right };
+        let name = self.workspace.split_once(' ').map_or(self.workspace.as_str(), |(_, n)| n);
+        let number = self.workspace.split_once(' ').map_or("", |(n, _)| n);
+        boxed(cr, s, info, &format!("workspace {number} · {name}"), None);
+        let target = self.target();
+        let now = self.now.as_deref().map_or_else(|| "no folder yet".to_string(), short_path);
+        for (i, (k, v, colour)) in [("now", now, s.color("colors.name_tag")), ("new", short_path(&target), accent)].into_iter().enumerate() {
+            let y = info.y + 18.0 + i as f64 * 32.0;
+            text(cr, &layout, &f, k, colour, info.x + 24.0, (y, 30.0));
+            text(cr, &layout, &f, &v, s.color("colors.fg"), info.x + 94.0, (y, 30.0));
+        }
+        text(cr, &layout, &f, "open tiles stay open · tree and file search move", s.color("colors.name_tag"), info.x + 24.0, (info.y + 82.0, 30.0));
+
+        let inside = Rect { y: right.y + 160.0, h: right.h - 160.0, ..right };
+        let dirs = self.inside.iter().filter(|e| e.1).count();
+        let count = format!("{dirs} folders · {} files", self.inside.len() - dirs);
+        boxed(cr, s, inside, &format!("inside {}", self.label(&target)), Some(&count));
+        let line_h = 30.0;
+        for (i, (entry, dir)) in self.inside.iter().enumerate() {
+            let y = inside.y + 16.0 + i as f64 * line_h;
+            if y + line_h > inside.y + inside.h - 12.0 {
+                break;
+            }
+            crate::tree::icon(cr, s, &target.join(entry), *dir, false, inside.x + 24.0, y + line_h / 2.0);
+            text(cr, &layout, &f, entry, s.color("colors.fg"), inside.x + 56.0, (y, line_h));
+        }
+        hits
+    }
+}
+
+/// The settings page (Alt+, and the gear): sections on the left, the section's rows on the
+/// right, each with a text-drawn control. Typing searches every setting.
+pub struct SettingsPage {
+    pub section: usize,
+    pub query: String,
+    pub selected: usize,
+    top: usize,
+    /// A text or colour row being typed into.
+    pub editing: Option<String>,
+    /// First-start setup: just these rows, no sections.
+    pub only: Option<&'static [&'static str]>,
+    /// Theme names ←/→ step through on the theme row.
+    pub themes: Vec<String>,
+    /// One row per lazy.nvim plugin, in the plugins section (`settings::plugin_def`).
+    pub plugins: Vec<&'static crate::settings::Def>,
+}
+
+/// The first-start setup's rows: the look, in a few picks.
+pub const SETUP: &[&str] = &[
+    "theme", "theme.omarchy", "layout", "code.font", "code.size", "ui.size", "tree.open", "topbar.show", "statusline.source", "welcome.quotes", "cmdline.popup", "cursor.blink", "window.opaque",
+];
+
+/// Width of the `◀` end of a `◀ value ▶` control.
+const ARROW_W: f64 = 36.0;
+
+/// Steps for a number setting: fine for small ranges (line height, dim), else whole px.
+fn step(min: f64, max: f64) -> f64 {
+    if max - min <= 3.0 { 0.05 } else { 1.0 }
+}
+
+/// `v` on the step grid, without float noise (1.7500000000000002 → 1.75).
+fn snap(v: f64, step: f64) -> f64 {
+    ((v / step).round() * step * 100.0).round() / 100.0
+}
+
+fn shown_num(n: f64, step: f64) -> String {
+    if step < 1.0 { format!("{n:.2}") } else { format!("{n:.0}") }
+}
+
+impl SettingsPage {
+    pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, only: None, themes, plugins }
+    }
+
+    pub fn setup(themes: Vec<String>) -> SettingsPage {
+        SettingsPage { only: Some(SETUP), ..SettingsPage::new(themes, Vec::new()) }
+    }
+
+    /// The rows shown: the section's settings, or every match of the search.
+    pub fn rows(&self) -> Vec<&'static crate::settings::Def> {
+        use crate::settings::{section, DEFS, SECTIONS};
+        let q = self.query.to_lowercase();
+        let found = |d: &&crate::settings::Def| [d.key, d.label, d.help].iter().any(|t| t.to_lowercase().contains(&q));
+        if let Some(keys) = self.only {
+            return keys.iter().filter_map(|k| DEFS.iter().find(|d| d.key == *k)).filter(|d| found(d)).collect();
+        }
+        DEFS.iter().chain(self.plugins.iter().copied()).filter(|d| if q.is_empty() { section(d.key) == SECTIONS[self.section] } else { found(d) }).collect()
+    }
+
+    /// A plugin row's value is in `plugins.off`, so that row locks with it.
+    fn locked(s: &Settings, d: &crate::settings::Def) -> bool {
+        s.locked.contains(d.key) || d.key.starts_with("plugin:") && s.locked.contains("plugins.off")
+    }
+
+    fn on(s: &Settings, d: &crate::settings::Def) -> bool {
+        d.key.strip_prefix("plugin:").map_or_else(|| s.flag(d.key), |name| s.plugin_on(name))
+    }
+
+    fn change(&self, s: &Settings, d: &crate::settings::Def, delta: f64) -> Outcome {
+        use crate::settings::{Kind, Val};
+        if Self::locked(s, d) {
+            return Outcome::Keep;
+        }
+        if let Some(name) = d.key.strip_prefix("plugin:") {
+            return Outcome::Set("plugins.off", s.toggle_plugin(name));
+        }
+        if d.key == "theme" && !self.themes.is_empty() {
+            let i = self.themes.iter().position(|t| t == s.text("theme")).unwrap_or(0) as isize;
+            let next = (i + if delta < 0.0 { -1 } else { 1 }).rem_euclid(self.themes.len() as isize) as usize;
+            return Outcome::Set(d.key, Val::Text(self.themes[next].clone()));
+        }
+        match d.kind {
+            Kind::Bool => Outcome::Set(d.key, Val::Bool(!s.flag(d.key))),
+            Kind::Number { min, max } => {
+                let st = step(min, max);
+                let v = snap(s.num(d.key) + delta * st, st);
+                Outcome::Set(d.key, Val::Num(v.clamp(min, max)))
+            }
+            Kind::Choice(options) => {
+                let i = options.iter().position(|o| *o == s.text(d.key)).unwrap_or(0) as isize;
+                let next = (i + if delta < 0.0 { -1 } else { 1 }).rem_euclid(options.len() as isize);
+                Outcome::Set(d.key, Val::Text(options[next as usize].into()))
+            }
+            Kind::Text | Kind::Color => Outcome::Keep,
+        }
+    }
+
+    /// Rows with a fixed set of values: drawn `◀ value ▶`, stepped by arrows.
+    fn steps(&self, d: &crate::settings::Def) -> bool {
+        matches!(d.kind, crate::settings::Kind::Choice(_)) || d.key == "theme" && !self.themes.is_empty()
+    }
+
+    fn current(s: &Settings, d: &crate::settings::Def) -> String {
+        match d.kind {
+            crate::settings::Kind::Color => format!("#{:06x}", s.color(d.key)),
+            _ => s.text(d.key).to_string(),
+        }
+    }
+
+    pub fn key(&mut self, s: &Settings, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        use crate::settings::{Kind, Val, SECTIONS};
+        let rows = self.rows();
+        if let Some(text) = &mut self.editing {
+            match key {
+                gdk::Key::Escape => self.editing = None,
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    let value = Val::Text(text.trim().to_string());
+                    self.editing = None;
+                    return rows.get(self.selected).map_or(Outcome::Keep, |d| Outcome::Set(d.key, value));
+                }
+                _ => {
+                    edit_query(text, key, state);
+                }
+            }
+            return Outcome::Keep;
+        }
+        let row = rows.get(self.selected).copied();
+        match key {
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if self.only.is_none() => {
+                let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+                self.section = (self.section as isize + if back { -1 } else { 1 }).rem_euclid(SECTIONS.len() as isize) as usize;
+                self.query.clear();
+                self.selected = 0;
+                self.top = 0;
+            }
+            gdk::Key::Left | gdk::Key::Right => return row.map_or(Outcome::Keep, |d| self.change(s, d, if key == gdk::Key::Left { -1.0 } else { 1.0 })),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if self.query.is_empty() || key != gdk::Key::space => match row {
+                Some(d) if Self::locked(s, d) => {}
+                Some(d) if matches!(d.kind, Kind::Text | Kind::Color) && !(d.key == "theme" && !self.themes.is_empty()) => self.editing = Some(Self::current(s, d)),
+                Some(d) => return self.change(s, d, 1.0),
+                None => {}
+            },
+            _ if list_move(&mut self.selected, rows.len(), key, state) => {}
+            _ if edit_query(&mut self.query, key, state) => {
+                self.selected = 0;
+                self.top = 0;
+            }
+            _ => {}
+        }
+        Outcome::Keep
+    }
+
+    /// A click: on a section, a row, or a row's control (`(x, width)`: where in it, for
+    /// sliders and the `◀ ▶` arrows).
+    pub fn click(&mut self, s: &Settings, hit: SettingsHit, (at, w): (f64, f64)) -> Outcome {
+        use crate::settings::{Kind, Val};
+        self.editing = None;
+        match hit {
+            SettingsHit::Section(i) => {
+                self.section = i;
+                self.query.clear();
+                self.selected = 0;
+                self.top = 0;
+                Outcome::Keep
+            }
+            SettingsHit::Row(i) => {
+                self.selected = i;
+                Outcome::Keep
+            }
+            SettingsHit::Control(i) => {
+                self.selected = i;
+                let Some(d) = self.rows().get(i).copied() else { return Outcome::Keep };
+                match d.kind {
+                    _ if Self::locked(s, d) => Outcome::Keep,
+                    Kind::Number { min, max } => {
+                        let st = step(min, max);
+                        let v = snap(min + (at / w).clamp(0.0, 1.0) * (max - min), st);
+                        Outcome::Set(d.key, Val::Num(v.clamp(min, max)))
+                    }
+                    // `◀ value ▶`: the left arrow goes back, the rest forward.
+                    _ if self.steps(d) => self.change(s, d, if at < ARROW_W { -1.0 } else { 1.0 }),
+                    Kind::Text | Kind::Color => {
+                        self.editing = Some(Self::current(s, d));
+                        Outcome::Keep
+                    }
+                    _ => self.change(s, d, 1.0),
+                }
+            }
+        }
+    }
+
+    pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, SettingsHit)> {
+        use crate::settings::{Kind, SECTIONS};
+        let accent = s.color("colors.tools");
+        let setup = self.only.is_some();
+        let title = match (setup, self.query.is_empty()) {
+            (true, _) => "first start".to_string(),
+            (false, true) => SECTIONS[self.section].to_string(),
+            (false, false) => "search".to_string(),
+        };
+        let version = concat!("VVIM ", env!("CARGO_PKG_VERSION"));
+        let head = Header { tag: if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context: &title, key: version };
+        let body = shell(cr, s, dim, r, &head, &[("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Esc", if setup { "done" } else { "close" })]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let left_w = (body.w * 0.26).clamp(200.0, 320.0);
+        let mut hits = Vec::new();
+
+        let sr = Rect { w: left_w, h: 48.0, ..body };
+        if self.query.is_empty() {
+            boxed(cr, s, sr, "search", None);
+            let band = (sr.y, sr.h);
+            let pw = text(cr, &layout, &bold, ">", accent, sr.x + 20.0, band);
+            text(cr, &layout, &f, "search settings", s.color("colors.name_tag"), sr.x + 34.0 + pw, band);
+        } else {
+            search(cr, s, sr, &self.query, accent);
+        }
+        let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
+        let row_h = 32.0;
+        if setup {
+            boxed(cr, s, list, "welcome", None);
+            let lines = ["pick your look:", "", "↑/↓  a row", "←/→  change it", "Enter  toggle or type", "Esc  done", "", "all of it stays in", "Alt+, settings"];
+            for (i, l) in lines.iter().enumerate() {
+                text(cr, &layout, &f, l, s.color(if i == 0 { "colors.fg" } else { "colors.name_tag" }), list.x + 24.0, (list.y + 16.0 + i as f64 * row_h, row_h));
+            }
+        } else {
+            boxed(cr, s, list, "sections", Some(&format!("{} / {}", self.section + 1, SECTIONS.len())));
+        }
+        for (i, name) in SECTIONS.iter().enumerate().filter(|_| !setup) {
+            let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + i as f64 * row_h, w: list.w - 16.0, h: row_h };
+            if i == self.section && self.query.is_empty() {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            text(cr, &layout, if i == self.section { &bold } else { &f }, name, s.color("colors.fg"), rr.x + 18.0, (rr.y, rr.h));
+            hits.push((rr, SettingsHit::Section(i)));
+        }
+
+        let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
+        let rows = self.rows();
+        boxed(cr, s, right, &title, Some(&format!("{} settings", rows.len())));
+        let row_h = 64.0;
+        let fit = ((right.h - 24.0) / row_h).max(1.0) as usize;
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + fit {
+            self.top = self.selected + 1 - fit;
+        }
+        let _ = cr.save();
+        cr.rectangle(right.x, right.y + 1.0, right.w, right.h - 12.0);
+        cr.clip();
+        for (i, d) in rows.iter().enumerate().skip(self.top).take(fit) {
+            let rr = Rect { x: right.x + 8.0, y: right.y + 14.0 + (i - self.top) as f64 * row_h, w: right.w - 16.0, h: row_h };
+            let locked = Self::locked(s, d);
+            cr.push_group();
+            if i == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            text(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + 6.0, 26.0));
+            let help = match (locked, d.help.is_empty()) {
+                (true, true) => "set in vvim.lua, locked here".to_string(),
+                (true, false) => format!("{} · set in vvim.lua, locked here", d.help),
+                (false, _) => d.help.to_string(),
+            };
+            layout.set_width(((rr.w * 0.58 - 18.0) * pango::SCALE as f64) as i32);
+            layout.set_ellipsize(pango::EllipsizeMode::End);
+            text(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0));
+            layout.set_width(-1);
+            layout.set_ellipsize(pango::EllipsizeMode::None);
+
+            // The control, right-aligned.
+            let band = (rr.y + 14.0, 36.0);
+            let right_edge = rr.x + rr.w - 16.0;
+            let pill = |cr: &Context, label: &str, fill: u32, ink: u32| -> Rect {
+                let w = width(&layout, &f, label) + 28.0;
+                let c = Rect { x: right_edge - w, y: band.0, w, h: band.1 };
+                rgb(cr, fill);
+                cr.rectangle(c.x, c.y, c.w, c.h);
+                let _ = cr.fill();
+                text(cr, &layout, &f, label, ink, c.x + 14.0, band);
+                c
+            };
+            let control = if locked {
+                let value = match d.kind {
+                    Kind::Bool => if Self::on(s, d) { "on" } else { "off" }.to_string(),
+                    Kind::Number { min, max } => shown_num(s.num(d.key), step(min, max)),
+                    _ => Self::current(s, d),
+                };
+                let w = width(&layout, &f, &value) + 56.0;
+                let c = Rect { x: right_edge - w, y: band.0, w, h: band.1 };
+                rgb(cr, s.color("colors.box"));
+                cr.set_dash(&[3.0, 3.0], 0.0);
+                cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+                // Padlock: shackle arc over a small body.
+                let (lx, ly) = (c.x + 16.0, c.y + c.h / 2.0);
+                rgb(cr, s.color("colors.name_tag"));
+                cr.set_line_width(1.5);
+                cr.arc(lx + 5.0, ly - 2.0, 3.5, std::f64::consts::PI, 0.0);
+                let _ = cr.stroke();
+                cr.rectangle(lx, ly - 2.0, 10.0, 8.0);
+                let _ = cr.fill();
+                text(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 36.0, band);
+                c
+            } else {
+                match d.kind {
+                    _ if self.steps(d) => {
+                        let c = pill(cr, &format!("◀  {}  ▶", Self::current(s, d)), s.color("colors.select"), s.color("colors.fg"));
+                        // The arrows in the accent, over the pill's text.
+                        rgb(cr, s.color("colors.select"));
+                        cr.rectangle(c.x + 8.0, c.y + 4.0, ARROW_W - 12.0, c.h - 8.0);
+                        cr.rectangle(c.x + c.w - ARROW_W + 4.0, c.y + 4.0, ARROW_W - 12.0, c.h - 8.0);
+                        let _ = cr.fill();
+                        text(cr, &layout, &bold, "◀", accent, c.x + 12.0, band);
+                        text(cr, &layout, &bold, "▶", accent, c.x + c.w - ARROW_W + 8.0, band);
+                        c
+                    }
+                    Kind::Bool if Self::on(s, d) => pill(cr, "[■ on ]", s.color("colors.focus"), s.color("colors.on_fill")),
+                    Kind::Bool => pill(cr, "[  off ]", s.color("colors.select"), s.color("colors.fg")),
+                    Kind::Number { min, max } => {
+                        let st = step(min, max);
+                        let v = s.num(d.key);
+                        let value = shown_num(v, st);
+                        let vw = 64.0;
+                        text(cr, &layout, &f, &value, s.color("colors.fg"), right_edge - width(&layout, &f, &value), band);
+                        let cells = 20;
+                        let filled = (((v - min) / (max - min)) * cells as f64).round() as usize;
+                        let c = Rect { x: right_edge - vw - 12.0 * cells as f64, y: band.0 + 12.0, w: 12.0 * cells as f64, h: 12.0 };
+                        for k in 0..cells {
+                            rgb(cr, if k < filled { s.color("colors.focus") } else { s.color("colors.box") });
+                            cr.rectangle(c.x + k as f64 * 12.0, c.y, 10.0, c.h);
+                            let _ = cr.fill();
+                        }
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
+                    Kind::Text | Kind::Color | Kind::Choice(_) => {
+                        let editing = i == self.selected && self.editing.is_some();
+                        let value = if editing { format!("[ {}█ ]", self.editing.as_deref().unwrap_or("")) } else { format!("[ {} ]", Self::current(s, d)) };
+                        let c = pill(cr, &value, s.color("colors.select"), s.color("colors.fg"));
+                        if d.kind == Kind::Color {
+                            rgb(cr, s.color(d.key));
+                            cr.rectangle(c.x - 30.0, c.y + 8.0, 20.0, c.h - 16.0);
+                            let _ = cr.fill();
+                        }
+                        c
+                    }
+                }
+            };
+            let _ = cr.pop_group_to_source();
+            let _ = cr.paint_with_alpha(if locked { 0.6 } else { 1.0 });
+            if i + 1 < rows.len() {
+                rgb(cr, s.color("colors.box"));
+                cr.set_dash(&[2.0, 3.0], 0.0);
+                cr.set_line_width(1.0);
+                cr.move_to(rr.x, rr.y + rr.h - 0.5);
+                cr.line_to(rr.x + rr.w, rr.y + rr.h - 0.5);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
+            }
+            hits.push((rr, SettingsHit::Row(i)));
+            hits.push((control, SettingsHit::Control(i)));
+        }
+        let _ = cr.restore();
+        hits
+    }
+}
+
+/// What a click on the settings page landed on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SettingsHit {
+    Section(usize),
+    Row(usize),
+    Control(usize),
+}
+
+/// `today 08:51`, `yesterday 17:02` or `Nov 08 14:02`.
+fn when(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    let (Ok(at), Ok(now)) = (gtk4::glib::DateTime::from_unix_local(secs), gtk4::glib::DateTime::now_local()) else { return String::new() };
+    let day = |d: &gtk4::glib::DateTime| (d.year(), d.day_of_year());
+    let hm = at.format("%H:%M").map(|s| s.to_string()).unwrap_or_default();
+    if day(&at) == day(&now) {
+        format!("today {hm}")
+    } else if now.add_days(-1).is_ok_and(|y| day(&y) == day(&at)) {
+        format!("yesterday {hm}")
+    } else {
+        at.format("%b %d %H:%M").map(|s| s.to_string()).unwrap_or_default()
+    }
+}
+
+fn bytes(n: u64) -> String {
+    match n {
+        n if n < 1024 => format!("{n} B"),
+        n if n < 1024 * 1024 => format!("{:.1} KB", n as f64 / 1024.0),
+        n => format!("{:.1} MB", n as f64 / 1024.0 / 1024.0),
+    }
+}
+
+/// The run output (Alt+R).
+pub struct Run {
+    pub id: u64,
+    pub file: String,
+    pub command: String,
+    pub cwd: PathBuf,
+    /// Text and whether it came from stderr.
+    pub lines: Vec<(String, bool)>,
+    pub exit: Option<i32>,
+    pub started: Instant,
+    pub took: Option<Duration>,
+    pub top: usize,
+    /// Set by the app: whether new lines keep the view at the bottom.
+    pub follow: bool,
+}
+
+/// What clicking a run footer button does.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RunButton {
+    Stop,
+    Again,
+    Copy,
+    Close,
+}
+
+pub fn millis(d: Duration) -> String {
+    format!("{:.3} ms", d.as_secs_f64() * 1000.0)
+}
+
+impl Run {
+    pub fn output(&self) -> String {
+        self.lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        match key {
+            gdk::Key::c if ctrl => Outcome::Stop,
+            gdk::Key::y => Outcome::Copy(self.output()),
+            gdk::Key::j | gdk::Key::Down => {
+                self.top = (self.top + 1).min(self.lines.len());
+                self.follow = false;
+                Outcome::Keep
+            }
+            gdk::Key::k | gdk::Key::Up => {
+                self.top = self.top.saturating_sub(1);
+                self.follow = false;
+                Outcome::Keep
+            }
+            gdk::Key::G => {
+                self.follow = true;
+                Outcome::Keep
+            }
+            _ => Outcome::Keep,
+        }
+    }
+
+    pub fn button(&self, b: RunButton) -> Outcome {
+        match b {
+            RunButton::Stop => Outcome::Stop,
+            RunButton::Again => Outcome::RunAgain,
+            RunButton::Copy => Outcome::Copy(self.output()),
+            RunButton::Close => Outcome::Close,
+        }
+    }
+
+    /// Design: `run` + file tags, `exit N` (Moss or red), the time; an output box with
+    /// stderr in red; the command and folder; buttons. Returns the buttons' rects.
+    pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, RunButton)> {
+        let took = self.took.unwrap_or_else(|| self.started.elapsed());
+        let mut extra = vec![(self.file.clone(), s.color("colors.bar"))];
+        match self.exit {
+            Some(0) => extra.push(("exit 0".into(), s.color("colors.run_tag"))),
+            Some(code) => extra.push((format!("exit {code}"), s.color("colors.error"))),
+            None => {}
+        }
+        let context = if self.exit.is_some() { millis(took) } else { format!("running {:.1}s", took.as_secs_f64()) };
+        let head = Header { tag: "run", tag_colour: s.color("colors.run_tag"), extra: &extra, context: &context, key: "Alt+R" };
+        let body = shell(cr, s, dim, r, &head, &[]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let code = pango::FontDescription::from_string(&format!("{} {}px", s.text("code.font"), s.num("ui.size")));
+        let out = Rect { h: body.h - 92.0, ..body };
+        let errs = self.lines.iter().filter(|l| l.1).count();
+        let count = if errs > 0 { format!("{} lines · {errs} to stderr", self.lines.len()) } else { format!("{} lines", self.lines.len()) };
+        boxed(cr, s, out, "output", Some(&count));
+        let line_h = 24.0;
+        let rows = ((out.h - 30.0) / line_h).max(1.0) as usize;
+        let total = self.lines.len() + usize::from(self.exit.is_some());
+        if self.follow {
+            self.top = total.saturating_sub(rows);
+        }
+        let _ = cr.save();
+        cr.rectangle(out.x + 1.0, out.y + 1.0, out.w - 2.0, out.h - 2.0);
+        cr.clip();
+        for i in self.top..(self.top + rows).min(total) {
+            let y = out.y + 16.0 + (i - self.top) as f64 * line_h;
+            match self.lines.get(i) {
+                Some((l, err)) => text(cr, &layout, &code, l, s.color(if *err { "colors.error" } else { "colors.fg" }), out.x + 18.0, (y, line_h)),
+                None => text(cr, &layout, &code, "— done —", s.color("colors.name_tag"), out.x + 18.0, (y, line_h)),
+            };
+        }
+        let _ = cr.restore();
+        let home = std::env::var("HOME").unwrap_or_default();
+        let command = if home.is_empty() { self.command.clone() } else { self.command.replace(&home, "~") };
+        let cmd = format!("{command}   ·   in {}", short_path(&self.cwd));
+        layout.set_width((body.w * pango::SCALE as f64) as i32);
+        layout.set_ellipsize(pango::EllipsizeMode::Middle);
+        text(cr, &layout, &f, &cmd, s.color("colors.name_tag"), body.x, (out.y + out.h + 12.0, 26.0));
+        layout.set_width(-1);
+        layout.set_ellipsize(pango::EllipsizeMode::None);
+
+        // Buttons in the footer band: `[ stop  Ctrl+C ]` … `[ close  Esc ]` on the right.
+        let fy = r.y + r.h - 32.0 - 2.0;
+        let mut x = r.x + 24.0;
+        let mut hits = Vec::new();
+        for (label, key, b, fill) in [("stop", "Ctrl+C", RunButton::Stop, false), ("run again", "Alt+R", RunButton::Again, true), ("copy output", "y", RunButton::Copy, false), ("close", "Esc", RunButton::Close, false)] {
+            let t = format!("[ {label}   {key} ]");
+            let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
+            let bx = if b == RunButton::Close { r.x + r.w - 24.0 - tw } else { x };
+            let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
+            let ink = if fill {
+                rgb(cr, s.color("colors.run_tag"));
+                cr.rectangle(br.x, br.y, br.w, br.h);
+                let _ = cr.fill();
+                s.color("colors.on_fill")
+            } else {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(br.x, br.y, br.w, br.h);
+                let _ = cr.fill();
+                if b == RunButton::Stop && self.exit.is_some() { s.color("colors.name_tag") } else { s.color("colors.fg") }
+            };
+            text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
+            hits.push((br, b));
+            if b != RunButton::Close {
+                x += tw + 12.0;
+            }
+        }
+        hits
+    }
+}
+
+/// A right-click menu: a short list at the pointer. Items are (label, id, danger).
+pub struct Menu {
+    pub items: Vec<(String, &'static str, bool)>,
+    pub at: (f64, f64),
+    pub selected: usize,
+    /// What the menu acts on (a tree row's path).
+    pub path: Option<PathBuf>,
+}
+
+impl Menu {
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let before = self.selected;
+        let outcome = self.step(key, state);
+        // Separators are skipped in the direction of travel.
+        while self.items[self.selected].1 == "-" {
+            let next = if self.selected > before { self.selected + 1 } else { self.selected.wrapping_sub(1) };
+            match self.items.get(next) {
+                Some(_) => self.selected = next,
+                None => {
+                    self.selected = before;
+                    break;
+                }
+            }
+        }
+        outcome
+    }
+
+    fn step(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        match key {
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::l => Outcome::Pick(self.items[self.selected].1),
+            gdk::Key::j => {
+                self.selected = (self.selected + 1).min(self.items.len() - 1);
+                Outcome::Keep
+            }
+            gdk::Key::k => {
+                self.selected = self.selected.saturating_sub(1);
+                Outcome::Keep
+            }
+            _ => {
+                list_move(&mut self.selected, self.items.len(), key, state);
+                Outcome::Keep
+            }
+        }
+    }
+
+    /// Draws at the pointer, kept inside `bounds`; returns item rects.
+    pub fn draw(&self, cr: &Context, s: &Settings, bounds: Rect) -> Vec<(Rect, usize)> {
+        let layout = pangocairo::functions::create_layout(cr);
+        let f = font(s, false);
+        let row_h = 28.0;
+        let w = self.items.iter().map(|i| width(&layout, &f, &i.0)).fold(0.0, f64::max) + 56.0;
+        let h = self.items.len() as f64 * row_h + 12.0;
+        let x = self.at.0.min(bounds.x + bounds.w - w - 14.0).max(bounds.x);
+        let y = if self.at.1 + h > bounds.y + bounds.h { (self.at.1 - h).max(bounds.y) } else { self.at.1 };
+        rgb(cr, s.color("colors.popup_shadow"));
+        cr.rectangle(x + 6.0, y + 6.0, w, h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.popup_bg"));
+        cr.rectangle(x, y, w, h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.box"));
+        cr.set_line_width(1.0);
+        cr.rectangle(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+        let _ = cr.stroke();
+        let mut hits = Vec::new();
+        for (i, (label, id, danger)) in self.items.iter().enumerate() {
+            let rr = Rect { x: x + 6.0, y: y + 6.0 + i as f64 * row_h, w: w - 12.0, h: row_h };
+            if *id == "-" {
+                rgb(cr, s.color("colors.gap"));
+                cr.rectangle(rr.x + 8.0, rr.y + row_h / 2.0, rr.w - 16.0, 1.0);
+                let _ = cr.fill();
+                continue;
+            }
+            if i == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, s.color(if *danger { "colors.error" } else { "colors.box_title" }));
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            let colour = if *danger { s.color("colors.error") } else { s.color("colors.fg") };
+            text(cr, &layout, &f, label, colour, rr.x + 18.0, (rr.y, rr.h));
+            hits.push((rr, i));
+        }
+        hits
+    }
+}
+
+/// The themes list (Alt+T): moving previews, Enter keeps, Esc goes back.
+/// The themes tray (Alt+T): the window dims and a row of colour strips sits
+/// above the bottom edge, the selected one large; ←/→ preview live, Enter keeps.
+pub struct Themes {
+    pub names: Vec<String>,
+    /// Each theme's strip colours (`themes::strip`).
+    pub strips: Vec<[u32; 5]>,
+    pub selected: usize,
+    pub original: String,
+}
+
+const STRIP_W: f64 = 30.0;
+const SELECTED_STRIP: (f64, f64) = (76.0, 120.0);
+const STRIP_GAP: f64 = 6.0;
+const CAPTION_H: f64 = 34.0;
+const TRAY_BOTTOM: f64 = 28.0;
+const CAPTION_GAP: f64 = 16.0;
+
+/// Where each strip goes in `bounds`: (rect, distance from the selected one, side −1/0/+1).
+/// The row is centred, or follows the selected strip when it is wider than the window.
+fn strips(count: usize, selected: usize, bounds: Rect) -> Vec<(Rect, usize, f64)> {
+    let bottom = bounds.y + bounds.h - TRAY_BOTTOM - CAPTION_H - CAPTION_GAP;
+    let width = |i: usize| if i == selected { SELECTED_STRIP.0 } else { STRIP_W };
+    let total = (0..count).map(width).sum::<f64>() + STRIP_GAP * count.saturating_sub(1) as f64;
+    let mut x = if total <= bounds.w - 32.0 {
+        bounds.x + (bounds.w - total) / 2.0
+    } else {
+        let before = selected as f64 * (STRIP_W + STRIP_GAP);
+        let centred = bounds.x + bounds.w / 2.0 - before - SELECTED_STRIP.0 / 2.0;
+        centred.clamp(bounds.x + bounds.w - 16.0 - total, bounds.x + 16.0)
+    };
+    (0..count)
+        .map(|i| {
+            let distance = i.abs_diff(selected);
+            // Neighbours shrink with distance, like a coverflow seen at an angle.
+            let h = if distance == 0 { SELECTED_STRIP.1 } else { (SELECTED_STRIP.1 * (0.78 - 0.03 * distance as f64)).max(56.0) };
+            let rect = Rect { x, y: bottom - (SELECTED_STRIP.1 + h) / 2.0, w: width(i), h };
+            x += width(i) + STRIP_GAP;
+            (rect, distance, (i as f64 - selected as f64).signum())
+        })
+        .collect()
+}
+
+impl Themes {
+    pub fn new(themes: Vec<(String, [u32; 5])>, current: &str) -> Themes {
+        let selected = themes.iter().position(|(n, _)| n == current).unwrap_or(0);
+        let (names, strips) = themes.into_iter().unzip();
+        Themes { names, strips, selected, original: current.to_string() }
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let before = self.selected;
+        let last = self.names.len().saturating_sub(1);
+        match key {
+            gdk::Key::Return | gdk::Key::KP_Enter => return Outcome::Theme(self.names[self.selected].clone()),
+            gdk::Key::Right | gdk::Key::l | gdk::Key::j | gdk::Key::Down => self.selected = (self.selected + 1).min(last),
+            gdk::Key::Left | gdk::Key::h | gdk::Key::k | gdk::Key::Up => self.selected = self.selected.saturating_sub(1),
+            gdk::Key::Home => self.selected = 0,
+            gdk::Key::End => self.selected = last,
+            _ => {
+                list_move(&mut self.selected, self.names.len(), key, state);
+            }
+        }
+        if self.selected != before { Outcome::Preview(Some(self.names[self.selected].clone())) } else { Outcome::Keep }
+    }
+
+    /// A click on a strip: the selected one is kept, another one previews.
+    pub fn click(&mut self, i: usize) -> Outcome {
+        if i == self.selected {
+            return Outcome::Theme(self.names[i].clone());
+        }
+        self.selected = i;
+        Outcome::Preview(Some(self.names[i].clone()))
+    }
+
+    /// Draws over the whole window (`bounds`); returns the strips' rects.
+    pub fn draw(&self, cr: &Context, s: &Settings, bounds: Rect) -> Vec<(Rect, usize)> {
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.6);
+        cr.rectangle(bounds.x, bounds.y, bounds.w, bounds.h);
+        let _ = cr.fill();
+        let mut hits = Vec::new();
+        for (i, (rect, distance, side)) in strips(self.names.len(), self.selected, bounds).into_iter().enumerate() {
+            if rect.x + rect.w < bounds.x || rect.x > bounds.x + bounds.w {
+                continue;
+            }
+            let _ = cr.save();
+            if distance > 0 {
+                // A strip turned away from the viewer: its far edge drops (a shear about its centre).
+                let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+                cr.translate(cx, cy);
+                cr.transform(gtk4::cairo::Matrix::new(1.0, side * 0.12, 0.0, 1.0, 0.0, 0.0));
+                cr.translate(-cx, -cy);
+            }
+            let alpha = if distance == 0 { 1.0 } else { (0.9 - 0.08 * distance as f64).max(0.35) };
+            let colours = self.strips[i];
+            let band = rect.h / colours.len() as f64;
+            for (b, c) in colours.iter().enumerate() {
+                cr.set_source_rgba(((c >> 16) & 0xff) as f64 / 255.0, ((c >> 8) & 0xff) as f64 / 255.0, (c & 0xff) as f64 / 255.0, alpha);
+                cr.rectangle(rect.x, rect.y + b as f64 * band, rect.w, band + 0.5);
+                let _ = cr.fill();
+            }
+            rgb(cr, s.color("colors.box"));
+            cr.set_line_width(1.0);
+            cr.rectangle(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0);
+            let _ = cr.stroke();
+            if distance == 0 {
+                // Hard shadow and a 2px ring in the theme's own Moss.
+                rgb(cr, colours[3]);
+                cr.set_line_width(2.0);
+                cr.rectangle(rect.x - 4.0, rect.y - 4.0, rect.w + 8.0, rect.h + 8.0);
+                let _ = cr.stroke();
+            }
+            let _ = cr.restore();
+            hits.push((rect, i));
+        }
+
+        // Caption: one BBS bar with a slanted tag, like the popups' header.
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let name = &self.names[self.selected];
+        let label = if name == "bbs" { "bbs · design 004".to_string() } else { name.clone() };
+        let count = format!("{} / {}", self.selected + 1, self.names.len());
+        let keys = [("← →", "browse"), ("Enter", "keep"), ("Esc", "back")];
+        let tag_w = width(&layout, &bold, "themes") + 24.0 + SLANT;
+        let label_w = width(&layout, &bold, &label);
+        let keys_w: f64 = keys.iter().map(|(k, a)| width(&layout, &f, k) + 8.0 + width(&layout, &f, a) + 20.0).sum();
+        let w = (tag_w + 14.0 + label_w + 20.0 + width(&layout, &f, &count) + 28.0 + keys_w).min(bounds.w - 32.0);
+        let bar = Rect { x: bounds.x + (bounds.w - w) / 2.0, y: bounds.y + bounds.h - TRAY_BOTTOM - CAPTION_H, w, h: CAPTION_H };
+        rgb(cr, s.color("colors.popup_shadow"));
+        cr.rectangle(bar.x + 8.0, bar.y + 8.0, bar.w, bar.h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.bar"));
+        cr.rectangle(bar.x, bar.y, bar.w, bar.h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.tools"));
+        cr.move_to(bar.x, bar.y);
+        cr.line_to(bar.x + tag_w, bar.y);
+        cr.line_to(bar.x + tag_w - SLANT, bar.y + bar.h);
+        cr.line_to(bar.x, bar.y + bar.h);
+        cr.close_path();
+        let _ = cr.fill();
+        let band = (bar.y, bar.h);
+        text(cr, &layout, &bold, "themes", s.color("colors.on_fill"), bar.x + 12.0, band);
+        let mut x = bar.x + tag_w + 14.0;
+        x += text(cr, &layout, &bold, &label, s.color("colors.fg"), x, band) + 20.0;
+        x += text(cr, &layout, &f, &count, s.color("colors.bar_text"), x, band) + 28.0;
+        for (k, a) in keys {
+            x += text(cr, &layout, &f, k, s.color("colors.fg"), x, band) + 8.0;
+            x += text(cr, &layout, &f, a, s.color("colors.bar_text"), x, band) + 20.0;
+        }
+        hits
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menus_skip_separators() {
+        let item = |id: &'static str| (id.to_string(), id, false);
+        let mut m = Menu { items: vec![item("a"), item("-"), item("b")], at: (0.0, 0.0), selected: 0, path: None };
+        m.key(gdk::Key::j, gdk::ModifierType::empty());
+        assert_eq!(m.selected, 2);
+        m.key(gdk::Key::k, gdk::ModifierType::empty());
+        assert_eq!(m.selected, 0);
+        assert_eq!(m.key(gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Pick("a"));
+    }
+
+    #[test]
+    fn fuzzy_prefers_the_file_name_and_runs() {
+        let (name, hits) = fuzzy("py", "exports/physics.py").unwrap();
+        let (dir, _) = fuzzy("py", "pyproject/readme").unwrap();
+        assert!(name > dir, "a match in the file name wins");
+        assert_eq!(hits, [16, 17], "the `py` of `.py`, in one piece");
+        assert_eq!(fuzzy("pys", "a/physics.py").unwrap().1, [2, 4, 5], "else letters in order");
+        assert!(fuzzy("zz", "a/b.py").is_none());
+        let (run, _) = fuzzy("phys", "a/physics.py").unwrap();
+        let (spread, _) = fuzzy("phys", "a/p_h_y_s.py").unwrap();
+        assert!(run > spread);
+        assert_eq!(fuzzy("", "x").unwrap().0, 0);
+        assert_eq!(fuzzy("PH", "a/physics.py").unwrap().1, [2, 3], "case does not matter");
+    }
+
+    #[test]
+    fn keys_group_repeats_into_one_row() {
+        let k = Keys::new(&Settings::default());
+        let row = |words: &str| k.rows.iter().find(|r| r.2 == words).map(|r| r.1.clone());
+        assert_eq!(row("workspace 1–10").as_deref(), Some("Alt+1 … Alt+0"));
+        assert_eq!(row("focus tile").as_deref(), Some("Alt+← → ↑ ↓"));
+        assert_eq!(row("new terminal tile").as_deref(), Some("Alt+Return"));
+        assert_eq!(k.rows[0].0, "workspaces", "groups in order");
+    }
+
+    #[test]
+    fn recent_folders_move_to_the_top_once() {
+        let text = add_recent("", Path::new("/a"), 10);
+        let text = add_recent(&text, Path::new("/b"), 20);
+        let text = add_recent(&text, Path::new("/a"), 30);
+        assert_eq!(read_recent(&text), vec![(PathBuf::from("/a"), 30), (PathBuf::from("/b"), 20)]);
+        assert_eq!(ago(7200), "2h ago");
+        assert_eq!(ago(90_000), "yesterday");
+    }
+
+    #[test]
+    fn selected_strip_is_large_and_the_row_follows_it() {
+        let bounds = Rect { x: 0.0, y: 0.0, w: 1440.0, h: 810.0 };
+        let s = strips(5, 2, bounds);
+        assert_eq!((s[2].0.w, s[2].0.h), SELECTED_STRIP);
+        assert!(((s[0].0.x + s[4].0.x + s[4].0.w) / 2.0 - 720.0).abs() < 1e-9, "a short row is centred");
+        assert!(s[0].0.h < s[1].0.h, "further strips are smaller");
+        let narrow = Rect { w: 600.0, ..bounds };
+        let s = strips(40, 30, narrow);
+        let mid = s[30].0.x + s[30].0.w / 2.0;
+        assert!((mid - 300.0).abs() < 1e-9, "a long row keeps the selected strip in view: {mid}");
+    }
+
+    #[test]
+    fn settings_page_steps_toggles_and_cycles() {
+        use crate::settings::{Settings, Val, SECTIONS};
+        let s = Settings::default();
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        assert!(SECTIONS.iter().enumerate().all(|(i, _)| {
+            p.section = i;
+            !p.rows().is_empty()
+        }), "no empty section");
+        p.section = SECTIONS.iter().position(|n| *n == "layout").unwrap();
+        let layout = p.rows().iter().position(|d| d.key == "layout").unwrap();
+        p.selected = layout;
+        assert_eq!(p.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("layout", Val::Text("niri".into())));
+        assert_eq!(p.key(&s, gdk::Key::Left, gdk::ModifierType::empty()), Outcome::Set("layout", Val::Text("vertical".into())));
+        p.query = "line height".into();
+        p.selected = 0;
+        assert_eq!(p.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("code.line_height", Val::Num(1.75)));
+        p.query = "blink".into();
+        assert_eq!(p.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Set("cursor.blink", Val::Bool(false)));
+        let mut plugins = SettingsPage::new(Vec::new(), vec![crate::settings::plugin_def("gitsigns.nvim", true)]);
+        plugins.section = SECTIONS.iter().position(|n| *n == "plugins").unwrap();
+        plugins.selected = plugins.rows().iter().position(|d| d.key == "plugin:gitsigns.nvim").unwrap();
+        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Set("plugins.off", Val::Text("gitsigns.nvim".into())));
+        let mut setup = SettingsPage::setup(vec!["bbs".into(), "kanagawa-dragon".into()]);
+        assert_eq!(setup.rows().len(), SETUP.len(), "every setup key is a setting");
+        assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("kanagawa-dragon".into())));
+    }
+
+    #[test]
+    fn query_editing() {
+        let mut q = String::from("src/main.rs");
+        assert!(edit_query(&mut q, gdk::Key::w, gdk::ModifierType::CONTROL_MASK));
+        assert_eq!(q, "src/main.");
+        assert!(edit_query(&mut q, gdk::Key::BackSpace, gdk::ModifierType::empty()));
+        assert_eq!(q, "src/main");
+        assert!(edit_query(&mut q, gdk::Key::a, gdk::ModifierType::empty()));
+        assert_eq!(q, "src/maina");
+        assert!(!edit_query(&mut q, gdk::Key::p, gdk::ModifierType::ALT_MASK));
+    }
+
+    #[test]
+    fn paths_shorten_under_home() {
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        assert_eq!(short_path(&home.join("a/b/c/lab/numpy")), "~/…/lab/numpy");
+        assert_eq!(short_path(&home.join("x")), "~/x");
+        assert_eq!(short_path(Path::new("/tmp/a/b/c/numpy")), "/…/c/numpy");
+    }
+}
