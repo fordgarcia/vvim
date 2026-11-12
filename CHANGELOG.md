@@ -1,12 +1,54 @@
 # Changelog
 
+## VVIM 0.7.0-alpha.24 (2026-11-12): the plugin search has its own box
+
+- **Changed: plugin search is separate from the settings search.** The plugins section has its own search box at the bottom (↓ from the last row, or click it). It lists your installed plugins that match, then GitHub's. The settings search at the top left searches settings only and never asks GitHub. ↑ leaves the box, Enter jumps to the results.
+- **Better GitHub results:** plugins are matched by name, so well-known ones like harpoon, telescope and oil come first. Plugins written only in Vim script (vim-fugitive) don't show.
+- **Fixed:** removing your last searched plugin no longer makes lazy.nvim complain about an empty `lua/plugins/` at the next start.
+- **Fixed:** if VVIM can't list the unsaved files when you quit, it stays open and tells you how to save, instead of quitting.
+
+## VVIM 0.7.0-alpha.23 (2026-11-12): unsaved-changes window, plugin search, language servers, colours
+
+- **New: the unsaved-changes window** (Alt+U, and whenever you quit or close the last tile or workspace with unsaved files). It lists each unsaved file with its added and removed lines, and offers **save all** (y), **discard & exit** (n) and **cancel** (Esc or c), by key or mouse. It replaces Neovim's question at the bottom of the window, which didn't take your keys.
+- **New: plugin search** (settings → plugins, type a name). Besides your installed plugins it lists GitHub's Neovim plugins (most stars first); turning one on adds it to `lua/plugins/`, and lazy.nvim installs it at the next start. Turning it off again before then removes it.
+- **New: language servers install themselves** on a language's first file (Python: pyright + ruff, HTML, CSS, JavaScript/TypeScript, JSON, Lua, Rust, Go, C/C++, shell, Markdown, YAML, TOML, Java), so you get completion, lint warnings and errors, and hover docs (Alt+I) without opening Mason. Setting **install language servers** (settings → plugins) turns it off. Function signatures now show while you type arguments.
+- **Fixed: HTML, CSS, JSON and Markdown were barely coloured.** Tags, attributes, properties, CSS values, headings (each level its own colour), bold, italic, quotes, lists, links, escapes and TODO/NOTE comments now each have a colour, in every built-in theme.
+
+## VVIM 0.7.0-alpha.22 (2026-11-12): import from VS Code
+
+- **New: import from VS Code** (settings → share). Scans your VS Code extensions (and VSCodium's and Cursor's):
+  - **colour themes** become VVIM themes named `vscode-<name>` (Alt+T), from each theme's editor and terminal colours;
+  - **snippets** (from extensions and your VS Code user snippets) are copied where completion finds them;
+  - **extensions** are matched: language servers (Python/Pylance → pyright, Ruff, rust-analyzer, Go, clangd, ESLint, Tailwind, YAML, Java, Lua, Docker, PHP, Vue, Svelte, TOML, Terraform, Prisma) install through mason, and Prettier, Auto Rename Tag, indent-rainbow, Rainbow CSV, Markdown All in One, Error Lens and WakaTime become their Neovim counterparts, all in `lua/plugins/vscode.lua` (restart VVIM to load them). Vim, GitLens, Jupyter, debugpy and the like are noted as already built in; the rest are listed as unmatched.
+- A `lua/plugins/vscode.lua` you wrote yourself is never replaced.
+
+## VVIM 0.7.0-alpha.21 (2026-11-12): niri and vertical layouts as designed
+
+- **Changed: niri layout.** The column before the focused ones peeks in at the left edge, and two half-width columns fill the rest of the window, as in `docs/design/001/niri-style.png`.
+- **Changed: vertical layout.** The focused tile fills the height and the one above (or below) peeks in as a strip; each tile has a title bar with a dot (green when focused, sand when unsaved), its file, `N of M` and a × that closes it (`docs/design/001/vertical-style.png`). `:split` / Alt+S add rows; `:vsplit` puts tiles side by side within a row.
+- **New settings (layout):** **peek** (px of the neighbouring column or row; 0 = none, default 48) and **title bars** (vertical layout).
+- Gaps and rounded corners from the references were left out, as decided.
+
+## VVIM 0.7.0-alpha.20 (2026-11-12): matching gutter, bold and italic code
+
+- **Fixed: the line numbers' background could differ from the editor's** (your screenshot in `docs/design/problems/`). New setting **matching gutter** (on by default): after any colour scheme, the number, sign and fold columns take the editor's background, and the cursor line's number takes the cursor line's.
+- **Fixed: some Omarchy themes didn't colour the code** (hackerman, and others built on another theme plugin): the plugin they need is now fetched and loaded too, so the code looks as in your own Neovim, bold and italics included.
+- **New: bold code and italic code** settings (on by default; also on the first-start window). Off removes bold or italics from the code whatever the colour scheme says; on again restores the scheme's own. VVIM's `bbs` theme now has bold keywords and functions.
+
+## VVIM 0.7.0-alpha.19 (2026-11-11): first-start window, rices
+
+- **New: the first-start window.** Four sections (Tab moves between them): **look** (theme, layout, fonts, Vim keys…), **parts** (a switch for each part of the window: top bar and its pieces, file tree, statusline, name tags, welcome, message line, command-line popup, zen), **plugins** (each plugin on or off), and **share**. Esc finishes, or skips it all.
+- **New: rices.** Settings → share (and the first-start window): **import a rice** from a folder or a git URL, **import a theme** (a palette `.txt`, an Omarchy `colors.toml` or theme folder; it's used at once), and **export my rice** (your settings, themes and plugin specs into `~/vvim-rice` or another folder). Importing never replaces your own files with the same name, and a rice's settings are read, not run. Its plugins load after a restart.
+- **Fixed:** the settings page showed an old version number (alpha.15).
+- **Removed:** Alt+N (from alpha.18); the welcome line names Alt+1…9 for workspaces.
+
 ## VVIM 0.7.0-alpha.18 (2026-11-11): Vim keys optional, zen mode, sizes per part, full Omarchy themes
 
 - **New: Vim keys can be turned off** (settings → editor → Vim keys, also on the first-start page). VVIM then has no modes: you always type, Ctrl+S saves, Ctrl+Z / Ctrl+Y undo / redo, Ctrl+A selects all, Ctrl+F finds, Shift+arrows or a mouse drag select (typing replaces the selection), Ctrl+C / X / V copy, cut and paste. The mode block leaves the statusline.
 - **New: zen mode (Alt+Shift+Z).** Hides the top bar, statusline, message line, name tags and file tree; Alt+Shift+Z again brings them back. Also a setting (bars → zen mode).
 - **New: text and icon sizes per part.** The top bar, statusline, file tree, name tags and popups each have their own text size (0 = the interface size, as before), and the top bar, statusline and tree have an icon size.
 - **New: Omarchy themes in full.** Picking an `omarchy/<name>` theme now also colours the code with that theme's own Neovim colour scheme (fetched once on first use), not only the window.
-- **New: Alt+N opens a new workspace.** The welcome line now reads `Alt+F file · Alt+D folder · Alt+N workspace · Alt+B tree · Alt+K keys`.
+- **Welcome line:** now reads `Alt+F file · Alt+D folder · Alt+1…9 workspace · Alt+B tree · Alt+K keys`.
 - **README:** "Why VVIM" lists what VVIM is for; planned parts are marked *coming*.
 
 ## VVIM 0.7.0-alpha.17 (2026-11-11): README

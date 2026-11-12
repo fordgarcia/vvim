@@ -10,7 +10,9 @@ mod popup;
 mod pytest;
 mod testing;
 mod render;
+mod rice;
 mod rpc;
+mod vscode;
 mod screen;
 mod settings;
 mod themes;
@@ -136,6 +138,8 @@ struct App {
     rel_sent: Option<bool>,
     /// The last `editor.vim_keys` sent to Neovim, negated (`vvim.modeless`).
     modeless_sent: Option<bool>,
+    /// The last gutter / bold / italic styles sent to Neovim (`vvim.styles`).
+    styles_sent: Option<[bool; 3]>,
     /// A VVIM message (config errors, failed commands) shown on the message line.
     notice: Option<String>,
     /// Clickable parts of the chrome, from the last draw.
@@ -301,7 +305,9 @@ impl App {
         if let Some(i) = self.workspaces.iter().position(|w| w.tab == tab) {
             return i;
         }
-        self.workspaces.push(Workspace { tab, layout: Layout::new(layout_kind(self.settings.text("layout")), 0.5), tiles: HashMap::new() });
+        let mut layout = Layout::new(layout_kind(self.settings.text("layout")), 0.5);
+        layout.set_peek(self.settings.num("tiles.peek"), self.tiles_area(), self.gap());
+        self.workspaces.push(Workspace { tab, layout, tiles: HashMap::new() });
         self.workspaces.len() - 1
     }
 
@@ -341,6 +347,17 @@ impl App {
         self.wins.get(&screen::handle_number(self.screen.wins.get(&grid)?)?)
     }
 
+    /// Height of the tiles' title bars (vertical layout); 0 without them.
+    fn title_h(&self) -> f64 {
+        let on = self.ws().layout.kind() == LayoutKind::Stack && self.settings.flag("tiles.title_bar") && !self.zen();
+        if on { (self.settings.ui_px("tiles.name_tag_size") * 2.6).round() } else { 0.0 }
+    }
+
+    /// Room above a tile's text: the title bar and the top padding.
+    fn pad_top(&self) -> f64 {
+        self.title_h() + self.settings.num("tiles.padding_top")
+    }
+
     /// Lays tiles out and asks each window grid to take its tile's size in cells.
     fn relayout(&mut self) {
         let (area, gap) = (self.tiles_area(), self.gap());
@@ -351,7 +368,7 @@ impl App {
             self.cell_sent = (cw, ch);
             self.rpc.call("nvim_set_var", vec!["vvim_cell".into(), Value::Array(vec![cw.into(), ch.into()])]);
         }
-        let pad = self.settings.num("tiles.padding_top");
+        let pad = self.pad_top();
         for (grid, r) in self.rects() {
             let side = self.side_padding(grid);
             let want = ((((r.w - 2.0 * side) / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
@@ -431,8 +448,10 @@ impl App {
             }
         }
         let (area, gap) = (self.tiles_area(), self.gap());
+        let peek = self.settings.num("tiles.peek");
         for ws in &mut self.workspaces {
             ws.layout.set_kind(kind, area, gap);
+            ws.layout.set_peek(peek, area, gap);
         }
         // VVIM's statusline already shows the mode and position, its top bar the tabpages.
         let own = if statusline == "nvim" { "laststatus=3 showmode ruler" } else { "laststatus=0 noshowmode noruler" };
@@ -455,6 +474,12 @@ impl App {
             self.lua("local ok, v = pcall(require, 'vvim') if ok then v.modeless(...) end", vec![modeless.into()]);
         }
         self.modeless_sent = Some(modeless);
+        let styles = [self.settings.flag("editor.gutter_match"), self.settings.flag("code.bold"), self.settings.flag("code.italic")];
+        if self.styles_sent != Some(styles) {
+            let table = Value::Map(["gutter", "bold", "italic"].iter().zip(styles).map(|(k, v)| ((*k).into(), v.into())).collect());
+            self.lua("local ok, v = pcall(require, 'vvim') if ok then v.styles(...) end", vec![table]);
+            self.styles_sent = Some(styles);
+        }
         if font_changed {
             self.resize_outer();
         }
@@ -596,6 +621,7 @@ impl App {
                 }
             }
             "refresh" => self.refresh_tree(true),
+            "quit" => self.unsaved(true),
             "state" => {
                 if let Some(s) = data.first() {
                     self.state(s);
@@ -611,6 +637,11 @@ impl App {
             "plugins" => {
                 let list = data.first().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
                 self.plugins = list.iter().filter_map(|p| Some(settings::plugin_def(field(p, "name")?.as_str()?, field(p, "ours").and_then(Value::as_bool) == Some(true)))).collect();
+                // The first-start window can open before lazy.nvim reports.
+                if let Some(popup::Popup::Settings(page)) = &mut self.popup {
+                    page.plugins = self.plugins.clone();
+                    self.area.queue_draw();
+                }
             }
             "breakpoints" => {
                 if let Some(path) = data.first().and_then(Value::as_str) {
@@ -699,7 +730,7 @@ impl App {
                 "nvim_exec_lua",
                 vec![
                     "local tiles = vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == '' end, vim.api.nvim_tabpage_list_wins(0))
-                     if #tiles > 1 then vim.cmd.close() else vim.cmd('confirm quit') end"
+                     if #tiles > 1 then vim.cmd.close() elseif #vim.api.nvim_list_tabpages() > 1 then vim.cmd('confirm quit') else require('vvim').notify('quit') end"
                         .into(),
                     Value::Array(vec![]),
                 ],
@@ -753,7 +784,7 @@ impl App {
                     f.enter = popup::OpenHow::SplitRight;
                 }
             }
-            "close_workspace" => self.lua("if #vim.api.nvim_list_tabpages() > 1 then vim.cmd('tabclose') else vim.cmd('confirm qa') end", vec![]),
+            "close_workspace" => self.lua("if #vim.api.nvim_list_tabpages() > 1 then vim.cmd('tabclose') else require('vvim').notify('quit') end", vec![]),
             "wrap" => self.rpc.command("setlocal wrap!"),
             "zen" => {
                 let on = !self.settings.flag("zen");
@@ -794,7 +825,8 @@ impl App {
             }),
             "plugins" => self.lua("if vim.fn.exists(':Lazy') == 2 then vim.cmd('Lazy') else vim.notify('VVIM: no plugin manager (lazy.nvim) is loaded', vim.log.levels.WARN) end", vec![]),
             "hover" => self.lua("vim.lsp.buf.hover()", vec![]),
-            "quit" => self.rpc.command("confirm qa"),
+            "quit" => self.unsaved(true),
+            "unsaved" => self.unsaved(false),
             "config_workspace" => {
                 let dir = self.vvim_lua.parent().map(|d| d.display().to_string()).unwrap_or_default();
                 self.lua("local d = ... vim.cmd('$tabnew') vim.cmd.tcd(vim.fn.fnameescape(d)) vim.cmd.edit(vim.fn.fnameescape(d .. '/vvim.lua'))", vec![dir.into()]);
@@ -909,7 +941,7 @@ impl App {
             return Some((0.0, self.outer_top() + row as f64 * ch));
         }
         if let Some(r) = rects.get(&grid) {
-            return Some((r.x + self.side_padding(grid), r.y + self.settings.num("tiles.padding_top")));
+            return Some((r.x + self.side_padding(grid), r.y + self.pad_top()));
         }
         let f = self.screen.floats.get(&grid)?;
         let (ax, ay) = self.origin(f.anchor_grid, rects)?;
@@ -1021,6 +1053,9 @@ impl App {
         let focused = self.focused_grid();
         let mut welcome = Vec::new();
         let tiles_area = self.tiles_area();
+        let title_h = self.title_h();
+        let order: Vec<u64> = self.ws().layout.ids().iter().filter_map(|id| self.ws().tiles.get(id).copied()).collect();
+        let mut tile_hits = Vec::new();
         for (&grid, r) in &rects {
             let _ = cr.save();
             // A scrolled-away column (columns layout) stays inside the tiles' area.
@@ -1055,7 +1090,11 @@ impl App {
                     }
                 }
             }
-            if s.flag("tiles.name_tags") && !self.zen() && rects.len() > 1 {
+            if title_h > 0.0 {
+                let place = format!("{} of {}", order.iter().position(|g| *g == grid).map_or(0, |i| i + 1), order.len());
+                let close = chrome::title_bar(cr, s, Rect { h: title_h, ..*r }, &Self::tag(&info), &place, info.modified, focused == Some(grid));
+                tile_hits.push((close, chrome::Hit::CloseTile(grid)));
+            } else if s.flag("tiles.name_tags") && !self.zen() && rects.len() > 1 {
                 chrome::name_tag(cr, s, *r, &Self::tag(&info), info.modified, focused == Some(grid));
             }
             let _ = cr.restore();
@@ -1120,14 +1159,14 @@ impl App {
             pangocairo::functions::show_layout(cr, &layout);
         }
 
-        let mut hits = Vec::new();
+        let mut hits = tile_hits;
         if s.flag("topbar.show") && !self.zen() {
             let names: Vec<String> = self.workspaces.iter().map(|ws| self.tab_names.iter().find(|t| t.0 == ws.tab).map_or_else(String::new, |t| t.1.clone())).collect();
             let order: Vec<String> = self.tab_names.iter().map(|t| t.1.clone()).collect();
             let current = self.tab_names.iter().position(|t| t.0 == self.ws().tab).unwrap_or(self.current);
             let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
             let names = if order.is_empty() { &names } else { &order };
-            hits = chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown() }, w);
+            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown() }, w));
         }
         if let Some(r) = self.tree_area() {
             let rows = tree::draw(cr, s, &self.tree, r, self.tree_focus);
@@ -1325,6 +1364,7 @@ impl App {
             Some(popup::Popup::Themes(t)) => t.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Menu(m)) => m.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Tests) => self.tests.as_mut().map_or_else(Vec::new, |t| t.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect()),
+            Some(popup::Popup::Unsaved(u)) => u.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             None => Vec::new(),
         };
     }
@@ -1356,10 +1396,91 @@ impl App {
             Some(popup::Popup::Menu(m)) => m.key(key, state),
             Some(popup::Popup::Themes(t)) => t.key(key, state),
             Some(popup::Popup::Tests) => self.tests.as_mut().map_or(popup::Outcome::Close, |t| t.key(key, state)),
+            Some(popup::Popup::Unsaved(_)) => popup::Unsaved::key(key),
             None => popup::Outcome::Keep,
         };
         self.outcome(outcome);
+        self.plugin_search();
         true
+    }
+
+    /// Typing in the plugins section's search box also searches GitHub (Lua repos by name,
+    /// most stars first), 400 ms after the last key; a newer query drops older answers.
+    fn plugin_search(&mut self) {
+        let Some(popup::Popup::Settings(p)) = &mut self.popup else { return };
+        let q = p.plugin_query.trim().to_string();
+        if !p.plugin_box() || q.chars().count() < 2 || q == p.searched {
+            return;
+        }
+        p.searched = q.clone();
+        glib::timeout_add_local_once(Duration::from_millis(400), move || {
+            let current = with(|a| matches!(&a.popup, Some(popup::Popup::Settings(p)) if p.plugin_query.trim() == q)).unwrap_or(false);
+            if !current {
+                return;
+            }
+            std::thread::spawn(move || {
+                // Name + Lua: the `neovim-plugin` topic missed big plugins (harpoon), README search
+                // pulled in awesome-lists. shortcut: Vim-script-only plugins (vim-fugitive) don't
+                // show; add a second query for them if users ask.
+                let out = std::process::Command::new("curl")
+                    .args(["-sL", "-m", "10", "-H", "Accept: application/vnd.github+json", "--get", "--data-urlencode", &format!("q={q} in:name language:Lua"), "-d", "sort=stars", "-d", "per_page=20", "https://api.github.com/search/repositories"])
+                    .output();
+                let found = match out {
+                    Ok(o) if o.status.success() => settings::github_repos(&String::from_utf8_lossy(&o.stdout)),
+                    Ok(_) => Err("GitHub didn't answer (offline?)".into()),
+                    Err(e) => Err(format!("curl: {e}")),
+                };
+                glib::idle_add_once(move || {
+                    with(|a| a.plugins_found(&q, found));
+                });
+            });
+        });
+    }
+
+    fn plugins_found(&mut self, q: &str, found: Result<Vec<(String, String, u64)>, String>) {
+        let dir = self.vvim_lua.with_file_name("lua").join("plugins");
+        let Some(popup::Popup::Settings(p)) = &mut self.popup else { return };
+        if p.plugin_query.trim() != q {
+            return;
+        }
+        match found {
+            Ok(repos) => {
+                p.added = repos.iter().filter(|(r, _, _)| dir.join(settings::search_spec(r).0).exists()).map(|(r, _, _)| r.clone()).collect();
+                p.found = repos.iter().map(|(r, about, stars)| settings::github_def(r, about, *stars)).collect();
+            }
+            Err(e) => self.notice = Some(format!("plugin search: {e}")),
+        }
+        self.area.queue_draw();
+    }
+
+    /// A plugin-search row turned on writes `lua/plugins/<name>.lua` (lazy.nvim installs it
+    /// on the next start); off deletes it, only if the search wrote it.
+    fn toggle_search_plugin(&mut self, repo: &str, on: bool) {
+        let dir = self.vvim_lua.with_file_name("lua").join("plugins");
+        let (file, text) = settings::search_spec(repo);
+        let path = dir.join(&file);
+        let done = if on {
+            std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, text)).map_err(|e| e.to_string())
+        } else {
+            match std::fs::read_to_string(&path) {
+                Ok(t) if t.starts_with(settings::SEARCH_SPEC_MARK) => std::fs::remove_file(&path).map_err(|e| e.to_string()),
+                Ok(_) => Err(format!("lua/plugins/{file} is your own spec, left as it was")),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        self.notice = Some(match &done {
+            Ok(()) => format!("{repo} {} · restart VVIM to apply", if on { "added: lua/plugins/".to_string() + &file } else { "removed".into() }),
+            Err(e) => format!("{repo}: {e}"),
+        });
+        if done.is_ok()
+            && let Some(popup::Popup::Settings(p)) = &mut self.popup
+        {
+            if on {
+                p.added.insert(repo.to_string());
+            } else {
+                p.added.remove(repo);
+            }
+        }
     }
 
     /// The folder popup for a workspace just made (number `n`, no folder yet).
@@ -1374,6 +1495,49 @@ impl App {
         let tab = self.workspaces.get(self.current).map(|w| w.tab);
         let i = self.tab_names.iter().position(|(t, _)| Some(*t) == tab).unwrap_or(0);
         (i + 1, self.tab_names.get(i).map(|(_, n)| n.clone()).unwrap_or_default())
+    }
+
+    /// Alt+U, and every quit: the unsaved-changes popup, or (quitting with nothing
+    /// unsaved) the quit. VVIM's popup replaces Neovim's `:confirm` prompt.
+    fn unsaved(&mut self, quit: bool) {
+        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').unsaved()".into(), Value::Array(vec![])], Some(Box::new(move |r| {
+            with(|a| a.show_unsaved(r.ok().as_ref(), quit, None));
+        })));
+    }
+
+    /// Shows the files `list` (from `vvim.unsaved` / `save_all`) or, with none, quits or closes.
+    fn show_unsaved(&mut self, list: Option<&Value>, quit: bool, saved: Option<usize>) {
+        // An empty Lua table may come as a map; anything else means the check failed, and a
+        // failed check must never read as "nothing unsaved". Nothing quits then: Neovim's own
+        // `:confirm qa` over RPC was seen exiting without saving.
+        let items = match list {
+            Some(Value::Array(a)) => a.as_slice(),
+            Some(Value::Map(m)) if m.is_empty() => &[],
+            _ => {
+                self.notice = Some("couldn't list unsaved files: save with :wa, then quit with :qa".into());
+                self.area.queue_draw();
+                return;
+            }
+        };
+        let files: Vec<popup::UnsavedFile> = items.iter().map(|f| {
+            let n = |k: &str| field(f, k).and_then(Value::as_u64).unwrap_or(0);
+            popup::UnsavedFile { name: field(f, "name").and_then(Value::as_str).unwrap_or("").to_string(), added: n("added"), removed: n("removed") }
+        }).collect();
+        if files.is_empty() {
+            if quit {
+                // Unsaved files were just checked; `!` also ends running terminals.
+                self.rpc.command("qa!");
+            } else {
+                self.popup = None;
+                self.notice = Some(saved.map_or_else(|| "no unsaved changes".into(), |n| format!("saved {n} files")));
+            }
+        } else {
+            if let Some(n) = saved {
+                self.notice = Some(format!("{} of {n} files not saved: no name (:w <file>) or a write error", files.len()));
+            }
+            self.popup = Some(popup::Popup::Unsaved(popup::Unsaved { files, quit }));
+        }
+        self.area.queue_draw();
     }
 
     fn close_popup(&mut self) {
@@ -1427,6 +1591,8 @@ impl App {
                 self.popup = None;
                 self.tree_focus = false;
             }
+            popup::Outcome::Set(key, Val::Text(source)) if key.starts_with("share.") => self.share(key, source.trim()),
+            popup::Outcome::Set(key, Val::Bool(on)) if key.starts_with("github:") => self.toggle_search_plugin(&key[7..], on),
             popup::Outcome::Set(key, value) => {
                 if key == "theme.omarchy" {
                     // The palette button's path also tells the distro to follow Omarchy.
@@ -1447,6 +1613,14 @@ impl App {
                 {
                     let _ = c.kill();
                 }
+            }
+            popup::Outcome::Pick("discard") => self.rpc.command("qa!"),
+            popup::Outcome::Pick("save_all") => {
+                let Some(popup::Popup::Unsaved(u)) = &self.popup else { return };
+                let (quit, count) = (u.quit, u.files.len());
+                self.rpc.request("nvim_exec_lua", vec!["return require('vvim').save_all()".into(), Value::Array(vec![])], Some(Box::new(move |r| {
+                    with(|a| a.show_unsaved(r.ok().as_ref(), quit, Some(count)));
+                })));
             }
             popup::Outcome::Pick(id) => {
                 let (path, selected) = match self.popup.take() {
@@ -1705,6 +1879,120 @@ impl App {
         self.area.queue_draw();
     }
 
+    /// The settings page's share rows: import a rice or a theme, export the user's rice.
+    fn share(&mut self, key: &str, source: &str) {
+        if source.is_empty() {
+            return;
+        }
+        let config = self.vvim_lua.parent().map(Path::to_path_buf).unwrap_or_default();
+        match key {
+            "share.import_theme" => match rice::import_theme(source, &config.join("themes")) {
+                Ok(name) => {
+                    self.refresh_setup_themes();
+                    self.outcome(popup::Outcome::Set("theme", Val::Text(name.clone())));
+                    self.notice = Some(format!("theme {name} imported and in use"));
+                }
+                Err(e) => self.notice = Some(e),
+            },
+            "share.import_vscode" => {
+                self.notice = Some("importing from VS Code…".into());
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                let mut dirs: Vec<PathBuf> = vscode::EXTENSION_DIRS.iter().map(|d| home.join(d)).collect();
+                let typed = rice::expand(source);
+                if !dirs.contains(&typed) {
+                    dirs.insert(0, typed);
+                }
+                let snippets = vscode::USER_SNIPPETS.iter().map(|d| home.join(d)).collect::<Vec<_>>();
+                std::thread::spawn(move || {
+                    let result = vscode::import(&dirs, &snippets, &config);
+                    glib::idle_add_once(move || {
+                        with(|a| a.vscode_imported(result));
+                    });
+                });
+            }
+            "share.export_rice" => {
+                let to = rice::expand(source);
+                self.notice = Some(match rice::export(&self.settings.rice_settings(), &config, &to) {
+                    Ok(n) => format!("rice exported to {} ({n} files)", to.display()),
+                    Err(e) => e,
+                });
+            }
+            "share.import_rice" => {
+                self.notice = Some(format!("importing {source}…"));
+                let (source, cache) = (source.to_string(), xdg("XDG_DATA_HOME", ".local/share").join("vvim/rices"));
+                std::thread::spawn(move || {
+                    let result = rice::fetch(&source, &cache).and_then(|dir| rice::install(&dir, &config));
+                    glib::idle_add_once(move || {
+                        with(|a| a.imported(result));
+                    });
+                });
+            }
+            _ => {}
+        }
+        self.area.queue_draw();
+    }
+
+    /// A rice's settings go to state.lua (keys vvim.lua sets stay as they are).
+    fn imported(&mut self, result: Result<rice::Imported, String>) {
+        let done = match result {
+            Ok(done) => done,
+            Err(e) => {
+                self.notice = Some(e);
+                self.area.queue_draw();
+                return;
+            }
+        };
+        let mut skipped = Vec::new();
+        for (key, value) in &done.settings {
+            if key.starts_with("share.") || !self.save_state(key, Val::Text(value.clone())) {
+                skipped.push(key.as_str());
+            }
+        }
+        self.refresh_setup_themes();
+        self.apply_settings(self.settings.clone());
+        let mut notice = format!("rice imported: {} settings, {} files · restart VVIM for its plugins", done.settings.len() - skipped.len(), done.copied);
+        if !done.kept.is_empty() {
+            notice.push_str(&format!(" · kept yours: {}", done.kept.join(", ")));
+        }
+        if !skipped.is_empty() {
+            notice.push_str(&format!(" · not applied (locked or unknown): {}", skipped.join(", ")));
+        }
+        self.notice = Some(notice);
+        self.area.queue_draw();
+    }
+
+    fn vscode_imported(&mut self, result: Result<vscode::Report, String>) {
+        let r = match result {
+            Ok(r) => r,
+            Err(e) => {
+                self.notice = Some(e);
+                self.area.queue_draw();
+                return;
+            }
+        };
+        self.refresh_setup_themes();
+        let mut parts = vec![format!("VS Code: {} themes (Alt+T, vscode-…)", r.themes.len()), format!("{} snippet files", r.snippets), format!("{} language servers, {} plugins (restart VVIM)", r.servers.len(), r.plugins)];
+        if !r.built_in.is_empty() {
+            parts.push(format!("{} already built in", r.built_in.len()));
+        }
+        if r.kept_plugin_file {
+            parts.push("lua/plugins/vscode.lua is yours, left as it was".into());
+        }
+        if !r.unmatched.is_empty() {
+            parts.push(format!("no match: {}", r.unmatched.join(", ")));
+        }
+        self.notice = Some(parts.join(" · "));
+        self.area.queue_draw();
+    }
+
+    /// An open settings page steps through the themes that exist now.
+    fn refresh_setup_themes(&mut self) {
+        let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
+        if let Some(popup::Popup::Settings(page)) = &mut self.popup {
+            page.themes = themes;
+        }
+    }
+
     /// Writes one choice to state.lua (unless vvim.lua locks it).
     /// Sets and saves a setting; false when it is locked or not a valid value.
     fn save_state(&mut self, key: &str, value: Val) -> bool {
@@ -1832,6 +2120,7 @@ impl App {
                     popup::Outcome::Pick(m.items[i].1)
                 }
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Themes(t))) => t.click(i),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Unsaved(_))) => popup::Unsaved::button(i),
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Tests)) => {
                     if let Some(t) = self.tests.as_mut() {
                         t.select(i);
@@ -2001,6 +2290,12 @@ impl App {
         match hit {
             chrome::Hit::Workspace(i) => self.action(&format!("workspace_{}", i + 1)),
             chrome::Hit::NewWorkspace => self.action("new_workspace"),
+            chrome::Hit::CloseTile(grid) => {
+                if let Some(handle) = self.screen.wins.get(&grid).cloned() {
+                    self.rpc.call("nvim_set_current_win", vec![handle]);
+                    self.action("close");
+                }
+            }
             chrome::Hit::Palette => self.action("toggle_omarchy"),
             chrome::Hit::Settings => self.action("settings"),
             chrome::Hit::TreeToggle => {
@@ -2257,7 +2552,7 @@ fn read_config(result: Result<Value, Value>) {
         a.attach();
         if std::mem::take(&mut a.setup) {
             let themes = themes::all(&a.vvim_lua.with_file_name("themes"));
-            a.popup = Some(popup::Popup::Settings(popup::SettingsPage::setup(themes)));
+            a.popup = Some(popup::Popup::Settings(popup::SettingsPage::setup(themes, a.plugins.clone())));
         }
     });
 }
@@ -2309,6 +2604,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
         cell_sent: (0.0, 0.0),
         rel_sent: None,
         modeless_sent: None,
+        styles_sent: None,
         debug: debug::Debug::default(),
         launch_pick: HashMap::new(),
         launch_shown: Vec::new(),
@@ -2400,13 +2696,12 @@ fn build(app: &gtk4::Application, args: &[String]) {
         with(|a| a.area.queue_draw());
         glib::ControlFlow::Continue
     });
-    // Closing the window is `:confirm qa`: Neovim asks about unsaved files, and its exit
-    // closes the window.
+    // Closing the window asks about unsaved files in VVIM's popup; Neovim's exit closes it.
     window.connect_close_request(|_| {
         let running = with(|a| {
             let running = a.rpc.running();
             if running {
-                a.rpc.command("confirm qa");
+                a.unsaved(true);
             }
             running
         });

@@ -54,7 +54,7 @@ function M.use(roles, scheme_file, following)
       if vim.v.vim_did_enter == 1 then
         apply()
       else
-        vim.api.nvim_create_autocmd("VimEnter", { once = true, callback = apply })
+        vim.api.nvim_create_autocmd("VimEnter", { once = true, nested = true, callback = apply })
       end
     end
   elseif vim.g.colors_name == "vvim" or was then
@@ -108,15 +108,15 @@ function M.load()
     Todo = { fg = c.black, bg = c.sand, bold = true },
 
     Comment = { fg = c.muted, italic = true },
-    Keyword = { fg = c.rose_text },
-    Statement = { fg = c.rose_text },
-    Conditional = { fg = c.rose_text },
-    Repeat = { fg = c.rose_text },
-    Include = { fg = c.rose_text },
+    Keyword = { fg = c.rose_text, bold = true },
+    Statement = { fg = c.rose_text, bold = true },
+    Conditional = { fg = c.rose_text, bold = true },
+    Repeat = { fg = c.rose_text, bold = true },
+    Include = { fg = c.rose_text, bold = true },
     PreProc = { fg = c.rose_text },
     String = { fg = c.sage },
     Character = { fg = c.sage },
-    Function = { fg = c.sand },
+    Function = { fg = c.sand, bold = true },
     Number = { fg = c.teal_text },
     Float = { fg = c.teal_text },
     Boolean = { fg = c.teal_text },
@@ -140,9 +140,52 @@ function M.load()
     ["@constant"] = { link = "Constant" },
     ["@operator"] = { link = "Operator" },
     ["@punctuation"] = { fg = c.fg2 },
+    -- Members, attributes and tags were plain fg, so HTML, CSS, JSON and object-heavy code
+    -- read uncoloured: each gets its own hue.
+    ["@property"] = { fg = c.moss },
+    ["@variable.member"] = { link = "@property" },
+    ["@attribute"] = { fg = c.olive },
+    ["@tag"] = { fg = c.rose_text },
+    ["@tag.builtin"] = { link = "@tag" },
+    ["@tag.attribute"] = { fg = c.sand, italic = true },
+    ["@tag.delimiter"] = { fg = c.muted },
+    ["@module"] = { fg = c.teal_text, italic = true },
+    ["@label"] = { fg = c.olive },
+    ["@constructor"] = { fg = c.sand },
+    ["@type.builtin"] = { fg = c.sage, italic = true },
+    ["@variable.builtin"] = { fg = c.rose_text, italic = true },
+    ["@constant.builtin"] = { fg = c.teal_text, bold = true },
+    ["@string.escape"] = { fg = c.olive },
+    ["@string.special"] = { fg = c.olive },
+    ["@string.regexp"] = { fg = c.olive },
+    ["@character.special"] = { fg = c.olive },
+    ["@string.documentation"] = { fg = c.muted, italic = true },
+    ["@comment.todo"] = { link = "Todo" },
+    ["@comment.error"] = { fg = c.black, bg = c.red_text, bold = true },
+    ["@comment.warning"] = { fg = c.black, bg = c.sand, bold = true },
+    ["@comment.note"] = { fg = c.black, bg = c.teal_text, bold = true },
     ["@markup.heading"] = { fg = c.sand, bold = true },
+    ["@markup.heading.1"] = { fg = c.sand, bold = true },
+    ["@markup.heading.2"] = { fg = c.rose_text, bold = true },
+    ["@markup.heading.3"] = { fg = c.sage, bold = true },
+    ["@markup.heading.4"] = { fg = c.teal_text, bold = true },
+    ["@markup.heading.5"] = { fg = c.moss, bold = true },
+    ["@markup.heading.6"] = { fg = c.olive, bold = true },
+    ["@markup.strong"] = { fg = c.fg, bold = true },
+    ["@markup.italic"] = { fg = c.fg, italic = true },
+    ["@markup.strikethrough"] = { fg = c.muted, strikethrough = true },
+    ["@markup.underline"] = { underline = true },
+    ["@markup.quote"] = { fg = c.fg2, italic = true },
+    ["@markup.list"] = { fg = c.rose_text },
+    ["@markup.list.checked"] = { fg = c.moss },
+    ["@markup.list.unchecked"] = { fg = c.muted },
     ["@markup.raw"] = { fg = c.sage },
     ["@markup.link"] = { fg = c.teal_text, underline = true },
+    ["@markup.link.label"] = { fg = c.teal_text },
+    ["@markup.link.url"] = { fg = c.muted, underline = true },
+    ["@diff.plus"] = { fg = c.moss },
+    ["@diff.minus"] = { fg = c.red_text },
+    ["@diff.delta"] = { fg = c.sand },
 
     DiagnosticError = { fg = c.red_text },
     DiagnosticWarn = { fg = c.sand },
@@ -176,6 +219,8 @@ function M.load()
   for i, colour in ipairs(terminal) do
     vim.g["terminal_color_" .. (i - 1)] = colour
   end
+  -- Not a colors/ file, so say it as `:colorscheme` would (VVIM's style pass listens).
+  vim.api.nvim_exec_autocmds("ColorScheme", { pattern = "vvim", modeline = false })
 end
 
 return M

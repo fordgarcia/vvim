@@ -86,6 +86,38 @@ function M.notify(...)
   notify(...)
 end
 
+--- Modified files for VVIM's unsaved popup: buffer, name, lines added / removed vs the disk.
+function M.unsaved()
+  local out = {}
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[b].modified and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
+      local name = vim.api.nvim_buf_get_name(b)
+      local now = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+      local added, removed = #now, 0
+      local ok, disk = pcall(vim.fn.readfile, name)
+      if name ~= "" and ok and vim.uv.fs_stat(name) then
+        added = 0
+        local diff = vim.text and vim.text.diff or vim.diff
+        for _, h in ipairs(diff(table.concat(disk, "\n") .. "\n", table.concat(now, "\n") .. "\n", { result_type = "indices" })) do
+          removed, added = removed + h[2], added + h[4]
+        end
+      end
+      table.insert(out, { buf = b, name = name, added = added, removed = removed })
+    end
+  end
+  return out
+end
+
+--- Writes every modified file; returns those still unsaved (no name, or the write failed).
+function M.save_all()
+  for _, f in ipairs(M.unsaved()) do
+    pcall(vim.api.nvim_buf_call, f.buf, function()
+      vim.cmd("silent write")
+    end)
+  end
+  return M.unsaved()
+end
+
 -- File operations for the tree's menu. Names come through vim.ui.input, so prompt
 -- plugins style them; open buffers follow a renamed or moved file.
 local function follow(old, new)
@@ -529,4 +561,76 @@ function M.modeless(on)
   vim.api.nvim_create_autocmd("ModeChanged", { group = modeless_group, pattern = "*:n", callback = back_to_typing })
   vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, { group = modeless_group, callback = back_to_typing })
   back_to_typing()
+end
+
+-- After any colour scheme: the number and sign columns take the editor's background (the
+-- cursor line's on its row), and bold / italic code can be turned off.
+local styles = { gutter = true, bold = true, italic = true }
+local gutter = { "LineNr", "LineNrAbove", "LineNrBelow", "SignColumn", "FoldColumn", "CursorLineSign", "CursorLineFold" }
+local signs = { "DiagnosticSignError", "DiagnosticSignWarn", "DiagnosticSignInfo", "DiagnosticSignHint", "GitSignsAdd", "GitSignsChange", "GitSignsDelete" }
+-- Classic syntax groups; treesitter (`@…`) and LSP groups are matched by their prefix.
+local syntax = {
+  Comment = true, Constant = true, String = true, Character = true, Number = true, Boolean = true, Float = true,
+  Identifier = true, Function = true, Statement = true, Conditional = true, Repeat = true, Label = true,
+  Operator = true, Keyword = true, Exception = true, PreProc = true, Include = true, Define = true, Macro = true,
+  PreCondit = true, Type = true, StorageClass = true, Structure = true, Typedef = true, Special = true,
+  SpecialChar = true, Tag = true, Delimiter = true, SpecialComment = true, Debug = true,
+}
+
+local function restyle(name, change)
+  local old = vim.api.nvim_get_hl(0, { name = name, link = false })
+  if next(old) == nil then
+    return
+  end
+  local new = vim.deepcopy(old)
+  change(new)
+  if not vim.deep_equal(new, old) then
+    vim.api.nvim_set_hl(0, name, new)
+  end
+end
+
+local function tidy_highlights()
+  if styles.gutter then
+    local bg = vim.api.nvim_get_hl(0, { name = "Normal", link = false }).bg
+    local cursor_bg = vim.api.nvim_get_hl(0, { name = "CursorLine", link = false }).bg
+    for _, name in ipairs(gutter) do
+      restyle(name, function(h) h.bg = bg end)
+    end
+    restyle("CursorLineNr", function(h) h.bg = cursor_bg end)
+    for _, name in ipairs(signs) do
+      restyle(name, function(h) if h.bg then h.bg = bg end end)
+    end
+  end
+  if styles.bold and styles.italic then
+    return
+  end
+  for name in pairs(vim.api.nvim_get_hl(0, {})) do
+    if syntax[name] or name:sub(1, 1) == "@" then
+      restyle(name, function(h)
+        h.bold = styles.bold and h.bold or nil
+        h.italic = styles.italic and h.italic or nil
+        if h.cterm then
+          h.cterm.bold = styles.bold and h.cterm.bold or nil
+          h.cterm.italic = styles.italic and h.cterm.italic or nil
+        end
+      end)
+    end
+  end
+end
+vim.api.nvim_create_autocmd("ColorScheme", { group = group, callback = tidy_highlights })
+
+--- VVIM's settings editor.gutter_match, code.bold, code.italic. Turning a style back on
+--- needs the scheme's own highlights, so the scheme is applied again.
+function M.styles(new)
+  local back = (new.bold and not styles.bold) or (new.italic and not styles.italic) or (not new.gutter and styles.gutter)
+  styles = new
+  if back and vim.g.colors_name then
+    if vim.g.colors_name == "vvim" then
+      require("vvim.theme").load()
+    else
+      pcall(vim.cmd.colorscheme, vim.g.colors_name)
+    end
+  else
+    tidy_highlights()
+  end
 end

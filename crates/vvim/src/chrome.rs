@@ -21,6 +21,8 @@ pub enum Hit {
     Palette,
     Settings,
     TreeToggle,
+    /// A title bar's ×: close that tile (its grid).
+    CloseTile(u64),
     Tree(crate::tree::Hit),
     Debug(crate::debug::Hit),
 }
@@ -368,6 +370,31 @@ pub fn name_tag(cr: &Context, s: &Settings, r: Rect, name: &str, modified: bool,
     let tw = width(&layout, &font, &text);
     let colour = if focused { s.color("colors.focus") } else { s.color("colors.name_tag") };
     label(cr, &layout, &font, &text, colour, r.x + r.w - 12.0 - tw, (r.y + 6.0, layout.pixel_size().1 as f64));
+}
+
+/// The vertical layout's title bar (design/001): a dot (focus colour when focused, the
+/// modified colour when unsaved), the file name, "N of M" and ×. Returns the ×'s rect.
+pub fn title_bar(cr: &Context, s: &Settings, r: Rect, name: &str, place: &str, modified: bool, focused: bool) -> Rect {
+    rgb(cr, s.color("colors.bar"));
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    let _ = cr.fill();
+    rgb(cr, s.color("colors.gap"));
+    cr.rectangle(r.x, r.y + r.h - 1.0, r.w, 1.0);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let font = ui_font(s, "tiles.name_tag_size", false);
+    let band = (r.y, r.h);
+    let dot = if modified { "colors.modified" } else if focused { "colors.focus" } else { "colors.name_tag" };
+    rgb(cr, s.color(dot));
+    cr.arc(r.x + 22.0, r.y + r.h / 2.0, 4.5, 0.0, 2.0 * PI);
+    let _ = cr.fill();
+    let text = if name.is_empty() { "Untitled" } else { name };
+    label(cr, &layout, &font, text, s.color(if focused { "colors.fg" } else { "colors.name_tag" }), r.x + 38.0, band);
+    let close = Rect { x: r.x + r.w - r.h, y: r.y, w: r.h, h: r.h };
+    label(cr, &layout, &font, "×", s.color("colors.name_tag"), close.x + (close.w - width(&layout, &font, "×")) / 2.0, band);
+    let pw = width(&layout, &font, place);
+    label(cr, &layout, &font, place, s.color("colors.name_tag"), close.x - 8.0 - pw, band);
+    close
 }
 
 const ART: [&str; 6] = [

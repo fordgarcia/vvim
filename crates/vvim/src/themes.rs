@@ -174,6 +174,11 @@ pub fn load(name: &str, themes_dir: &Path) -> Result<Roles, String> {
     roles(&parse(&text)).ok_or_else(|| format!("theme {name}: needs Everforest (bg0, fg, red…) or ANSI (Background, Red…) colour names"))
 }
 
+/// Whether `text` (a palette file) names enough colours to be a theme.
+pub fn valid(text: &str) -> bool {
+    roles(&parse(text)).is_some()
+}
+
 /// Every theme to pick: `bbs`, the built-in files, then the user's `<dir>/*.txt`.
 pub fn all(themes_dir: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::iter::once("bbs").chain(names()).map(str::to_string).collect();

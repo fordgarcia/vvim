@@ -44,7 +44,25 @@ pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
 pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
-pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "debug", "plugins", "theme editor"];
+pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "debug", "plugins", "share", "theme editor"];
+
+/// The first-start window's sections (`setup_section` fills them).
+pub const SETUP_SECTIONS: &[&str] = &["look", "parts", "plugins", "share"];
+
+const SETUP_LOOK: &[&str] = &["theme", "theme.omarchy", "layout", "code.font", "code.size", "code.bold", "code.italic", "ui.size", "editor.vim_keys", "cursor.blink", "window.opaque"];
+const SETUP_PARTS: &[&str] = &[
+    "topbar.show", "topbar.wordmark", "topbar.clock", "topbar.tools", "topbar.tree_toggle", "tree.open", "statusline.source", "tiles.name_tags", "welcome.show", "welcome.quotes", "message_line", "cmdline.popup", "zen",
+];
+
+pub fn setup_section(key: &str) -> Option<&'static str> {
+    match key {
+        k if SETUP_LOOK.contains(&k) => Some("look"),
+        k if SETUP_PARTS.contains(&k) => Some("parts"),
+        k if k.starts_with("plugin:") || k.starts_with("github:") => Some("plugins"),
+        k if k.starts_with("share.") => Some("share"),
+        _ => None,
+    }
+}
 
 pub fn section(key: &str) -> &'static str {
     match key {
@@ -55,7 +73,8 @@ pub fn section(key: &str) -> &'static str {
         "cursor.blink" | "motion.smooth_scroll" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
         k if k.starts_with("debug.") => "debug",
-        k if k.starts_with("plugins.") || k.starts_with("plugin:") => "plugins",
+        k if k.starts_with("plugins.") || k.starts_with("plugin:") || k.starts_with("github:") => "plugins",
+        k if k.starts_with("share.") => "share",
         _ => "appearance",
     }
 }
@@ -67,6 +86,9 @@ pub const DEFS: &[Def] = &[
     def("code.font", Kind::Text, "JetBrains Mono", "code font", "font family of the tiles' text"),
     def("code.size", num(6.0, 48.0), "14", "code size", "px; Alt+= / Alt+- change it"),
     def("code.line_height", num(1.0, 3.0), "1.7", "line height", "times the code size"),
+    def("code.bold", Kind::Bool, "true", "bold code", "keywords, functions… in bold where the colour scheme asks for it; off: never"),
+    def("code.italic", Kind::Bool, "true", "italic code", "comments… in italics where the colour scheme asks for it; off: never"),
+    def("editor.gutter_match", Kind::Bool, "true", "matching gutter", "line numbers and signs on the editor's background, whatever the colour scheme sets"),
     def("ui.font", Kind::Text, "JetBrains Mono", "interface font", "bars and popups"),
     def("ui.size", num(8.0, 32.0), "14", "interface size", "px; the parts below set 0 to use it"),
     def("topbar.font_size", num(0.0, 32.0), "0", "top bar text", "px; 0 = interface size"),
@@ -91,6 +113,8 @@ pub const DEFS: &[Def] = &[
     def("tiles.gap", num(0.0, 40.0), "1", "gap", "px between tiles"),
     def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
     def("tiles.terminal_padding", num(0.0, 40.0), "12", "terminal padding", "px left and right of a terminal's text"),
+    def("tiles.peek", num(0.0, 200.0), "48", "peek", "px of the next column (niri) or row (vertical) showing at the window's edge; 0 = none"),
+    def("tiles.title_bar", Kind::Bool, "true", "title bars", "vertical layout: each tile's file, N of M and × on top"),
     def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
     def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
@@ -109,7 +133,7 @@ pub const DEFS: &[Def] = &[
     def("welcome.show", Kind::Bool, "true", "welcome", "art and hints in an empty tile"),
     def("welcome.quotes", Kind::Bool, "true", "quotes", "a quote under the art instead of \"versatile vim\", changing every few seconds"),
     def("welcome.quote_seconds", num(3.0, 600.0), "10", "quote time", "seconds each quote shows"),
-    def("welcome.hint", Kind::Text, "Alt+F file · Alt+D folder · Alt+N workspace · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
+    def("welcome.hint", Kind::Text, "Alt+F file · Alt+D folder · Alt+1…9 workspace · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
     def("motion.smooth_scroll", num(0.0, 400.0), "120", "smooth scroll", "ms a scroll glides into place; 0 = off; off when the system asks for reduced motion"),
     def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
     def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
@@ -123,6 +147,11 @@ pub const DEFS: &[Def] = &[
     def("statusline.notebook", Kind::Bool, "true", "notebook kernel", "kernel and its state (idle, busy) in a notebook"),
     def("cmdline.popup", Kind::Bool, "false", "command-line popup", "the : and / line as a popup in the middle, as LazyVim (noice.nvim); restart VVIM to apply"),
     def("plugins.off", Kind::Text, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
+    def("plugins.lsp_install", Kind::Bool, "true", "install language servers", "on a language's first file, its server (completion, lint, hover docs) installs through Mason; others: :Mason"),
+    def("share.import_rice", Kind::Text, "", "import a rice", "a folder or git URL with settings.lua, themes/*.txt, plugins/*.lua; Enter, type it, Enter imports (your own files are kept)"),
+    def("share.import_theme", Kind::Text, "", "import a theme", "a palette .txt, an Omarchy colors.toml or theme folder; Enter, type the path, Enter imports and uses it"),
+    def("share.import_vscode", Kind::Text, "~/.vscode/extensions", "import from VS Code", "its colour themes (as vscode-<name>), snippets, and extensions matched to language servers and Neovim plugins; VSCodium's and Cursor's too; Enter, Enter imports"),
+    def("share.export_rice", Kind::Text, "~/vvim-rice", "export my rice", "your settings, themes and plugins into this folder, to import elsewhere; Enter, Enter exports"),
     def("message_line", Kind::Bool, "true", "message line", "under the statusline; when off, it shows only while you type a command"),
     def("colors.bg", Kind::Color, "#0b0d0b", "background", "tiles, when the colour scheme leaves it transparent"),
     def("colors.fg", Kind::Color, "#dcd7c3", "text", "when the colour scheme sets none"),
@@ -212,6 +241,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "comma", "settings"),
     ("alt", "i", "hover"),
     ("alt", "escape", "quit"),
+    ("alt", "u", "unsaved"),
     ("alt", "left", "focus_left"),
     ("alt", "right", "focus_right"),
     ("alt", "up", "focus_up"),
@@ -230,7 +260,6 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "p", "files"),
     ("alt", "o", "folder"),
     ("alt", "d", "folder"),
-    ("alt", "n", "new_workspace"),
     ("alt", "k", "keys"),
     ("alt", "r", "run"),
     ("alt", "l", "launch"),
@@ -257,7 +286,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
+    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -311,10 +340,78 @@ pub fn plugin_def(name: &str, ours: bool) -> &'static Def {
     Box::leak(Box::new(def(key, Kind::Bool, "true", &key[7..], help)))
 }
 
+/// A plugin-search row for a GitHub repo (`owner/name`); on = its spec file is in lua/plugins/.
+// shortcut: leaks one small Def per distinct repo found (cached, so repeated searches add
+// none); keep owned rows in SettingsPage if sessions ever search thousands of repos.
+// shortcut: the spec names only the repo, so a plugin that needs others (telescope → plenary)
+// relies on lazy.nvim reading its rockspec / lazy.lua; add `dependencies` if that misses.
+pub fn github_def(repo: &str, about: &str, stars: u64) -> &'static Def {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<String, &'static Def>> = Default::default();
+    }
+    SEEN.with_borrow_mut(|seen| {
+        *seen.entry(repo.to_string()).or_insert_with(|| {
+            let key: &'static str = Box::leak(format!("github:{repo}").into_boxed_str());
+            let stars = if stars >= 1000 { format!("{:.1}k", stars as f64 / 1000.0) } else { stars.to_string() };
+            let about = if about.is_empty() { String::new() } else { format!(" · {about}") };
+            let help: &'static str = Box::leak(format!("github · ★ {stars}{about}").into_boxed_str());
+            Box::leak(Box::new(def(key, Kind::Bool, "false", &key[7..], help)))
+        })
+    })
+}
+
+/// GitHub's repository search answer → (`owner/name`, description, stars).
+pub fn github_repos(json: &str) -> Result<Vec<(String, String, u64)>, String> {
+    let v: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let items = v["items"].as_array().ok_or_else(|| v["message"].as_str().unwrap_or("no results").to_string())?;
+    Ok(items.iter().filter_map(|r| Some((r["full_name"].as_str()?.to_string(), r["description"].as_str().unwrap_or("").to_string(), r["stargazers_count"].as_u64().unwrap_or(0)))).collect())
+}
+
+/// The first line of a spec file the plugin search writes; only such files does it delete.
+pub const SEARCH_SPEC_MARK: &str = "-- Added by VVIM's plugin search; turning it off there deletes this file.";
+
+/// The spec file for `owner/name`: `lua/plugins/<owner>-<name>.lua` (the owner keeps forks
+/// apart; dots made dashes, as Lua module names can't hold them) and its text.
+pub fn search_spec(repo: &str) -> (String, String) {
+    let name = repo.replace(['/', '.'], "-");
+    (format!("{name}.lua"), format!("{SEARCH_SPEC_MARK}\nreturn {{ {repo:?} }}\n"))
+}
+
 /// `#rrggbb` → 0xrrggbb.
 pub fn rgb(text: &str) -> Option<u32> {
     let hex = text.strip_prefix('#').filter(|h| h.len() == 6)?;
     u32::from_str_radix(hex, 16).ok()
+}
+
+fn lua_table<'a>(comment: &str, entries: impl Iterator<Item = (&'a str, &'a Val)>) -> String {
+    let mut out = format!("{comment}\nreturn {{\n");
+    for (k, v) in entries {
+        let v = match v {
+            Val::Text(t) => format!("{t:?}"),
+            Val::Num(n) => n.to_string(),
+            Val::Bool(b) => b.to_string(),
+        };
+        out.push_str(&format!("  [{k:?}] = {v},\n"));
+    }
+    out.push_str("}\n");
+    out
+}
+
+/// The `["key"] = value,` lines of a state.lua-form file, values as `parse` reads them.
+/// Read as text, never run: a rice comes from someone else.
+// shortcut: only the form VVIM writes (one setting per line, quoted keys), enough for exported rices.
+pub fn read_lua_table(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|l| {
+            let (k, v) = l.trim().strip_prefix("[\"")?.split_once("\"] = ")?;
+            let v = v.trim_end_matches(',').trim();
+            let v = match v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+                Some(quoted) => quoted.replace("\\\"", "\"").replace("\\\\", "\\"),
+                None => v.to_string(),
+            };
+            Some((k.to_string(), v))
+        })
+        .collect()
 }
 
 /// A Lua value as the text `parse` reads.
@@ -481,17 +578,13 @@ impl Settings {
         let value = parse(d, &text)?;
         self.values.insert(d.key, value.clone());
         self.state.insert(d.key, value);
-        let mut out = String::from("-- Written by VVIM (settings page and toggles). vvim.lua wins over this file.\nreturn {\n");
-        for (k, v) in &self.state {
-            let v = match v {
-                Val::Text(t) => format!("{t:?}"),
-                Val::Num(n) => n.to_string(),
-                Val::Bool(b) => b.to_string(),
-            };
-            out.push_str(&format!("  [{k:?}] = {v},\n"));
-        }
-        out.push_str("}\n");
-        Some(out)
+        Some(lua_table("-- Written by VVIM (settings page and toggles). vvim.lua wins over this file.", self.state.iter().map(|(k, v)| (*k, v))))
+    }
+
+    /// A rice's `settings.lua`: what the user chose (state.lua and vvim.lua), in state.lua's form.
+    pub fn rice_settings(&self) -> String {
+        let chosen: BTreeMap<&str, &Val> = self.state.iter().map(|(k, v)| (*k, v)).chain(self.locked.iter().filter_map(|k| Some((*k, self.values.get(k)?)))).filter(|(k, _)| !k.starts_with("share.")).collect();
+        lua_table("-- A VVIM rice's settings (state.lua's form).", chosen.into_iter())
     }
 
     /// A theme's colours for every colour setting the user hasn't set (in vvim.lua or
@@ -545,7 +638,8 @@ pub fn template() -> String {
          -- settings page. `vvim --settings` lists them with their help.\n\
          local vvim = require(\"vvim\")\n\nvvim.setup({\n",
     );
-    for d in DEFS {
+    // share.* rows are actions on the settings page, not settings to keep.
+    for d in DEFS.iter().filter(|d| !d.key.starts_with("share.")) {
         out.push_str(&format!("  -- [{:?}] = {}, -- {}: {}\n", d.key, lua_value(d), d.label, d.help));
     }
     out.push_str("})\n\n-- Keys: vvim.bind(mods, key, action); \"none\" removes a default.\n");
@@ -583,6 +677,19 @@ mod tests {
         assert!(!s.plugin_on("gitsigns.nvim") && s.plugin_on("which-key.nvim"));
         assert_eq!(s.toggle_plugin("gitsigns.nvim"), Val::Text("noice.nvim".into()));
         assert_eq!(s.toggle_plugin("which-key.nvim"), Val::Text("noice.nvim,gitsigns.nvim,which-key.nvim".into()));
+    }
+
+    #[test]
+    fn plugin_search_reads_github_and_names_specs() {
+        let json = r#"{"total_count":2,"items":[{"full_name":"nvim-telescope/telescope.nvim","description":"Find, Filter","stargazers_count":17000},{"full_name":"a/b","description":null}]}"#;
+        assert_eq!(github_repos(json).unwrap(), vec![("nvim-telescope/telescope.nvim".into(), "Find, Filter".into(), 17000), ("a/b".into(), String::new(), 0)]);
+        assert_eq!(github_repos(r#"{"message":"API rate limit exceeded"}"#), Err("API rate limit exceeded".into()));
+        let (file, text) = search_spec("nvim-telescope/telescope.nvim");
+        assert_eq!(file, "nvim-telescope-telescope-nvim.lua");
+        assert_ne!(search_spec("a/foo.nvim").0, search_spec("b/foo.nvim").0);
+        assert!(text.starts_with(SEARCH_SPEC_MARK) && text.ends_with("return { \"nvim-telescope/telescope.nvim\" }\n"));
+        assert!(std::ptr::eq(github_def("a/b", "", 0), github_def("a/b", "x", 1)));
+        assert_eq!(github_def("nvim-telescope/telescope.nvim", "", 17000).label, "nvim-telescope/telescope.nvim");
     }
 
     #[test]
@@ -635,7 +742,7 @@ mod tests {
     #[test]
     fn the_template_lists_every_setting_commented_out() {
         let t = template();
-        for d in DEFS {
+        for d in DEFS.iter().filter(|d| !d.key.starts_with("share.")) {
             assert!(t.contains(&format!("-- [{:?}]", d.key)), "{}", d.key);
         }
         assert!(t.contains("-- [\"tiles.gap\"] = 1,") && t.contains("-- [\"layout\"] = \"grid\","));

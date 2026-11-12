@@ -62,6 +62,68 @@ local function bootstrap()
   return true
 end
 
+-- Mason packages installed on a language's first file (completion, diagnostics / lint,
+-- hover docs); mason-lspconfig enables each once installed. Other languages: :Mason.
+local servers = {
+  python = { "pyright", "ruff" },
+  html = { "html-lsp" },
+  css = { "css-lsp" },
+  scss = { "css-lsp" },
+  less = { "css-lsp" },
+  javascript = { "typescript-language-server" },
+  javascriptreact = { "typescript-language-server" },
+  typescript = { "typescript-language-server" },
+  typescriptreact = { "typescript-language-server" },
+  json = { "json-lsp" },
+  jsonc = { "json-lsp" },
+  lua = { "lua-language-server" },
+  rust = { "rust-analyzer" },
+  go = { "gopls" },
+  c = { "clangd" },
+  cpp = { "clangd" },
+  sh = { "bash-language-server" },
+  bash = { "bash-language-server" },
+  markdown = { "marksman" },
+  yaml = { "yaml-language-server" },
+  toml = { "taplo" },
+  java = { "jdtls" },
+}
+
+local function install_servers(ft)
+  local names = servers[ft]
+  local ok, registry = pcall(require, "mason-registry")
+  if not names or not ok then
+    return
+  end
+  registry.refresh(function()
+    local todo = vim.tbl_filter(function(name)
+      local found, pkg = pcall(registry.get_package, name)
+      return found and not pkg:is_installed() and not pkg:is_installing()
+    end, names)
+    if #todo == 0 then
+      return
+    end
+    -- One message at a time: stacked ones raise Neovim's Press-ENTER prompt, which
+    -- stalls Mason's scheduled steps until a key comes.
+    vim.notify("VVIM: installing " .. table.concat(todo, ", ") .. " for " .. ft .. " (Mason)")
+    local left, failed = #todo, {}
+    for _, name in ipairs(todo) do
+      registry.get_package(name):install({}, function(success)
+        vim.schedule(function()
+          left = left - 1
+          if not success then
+            table.insert(failed, name)
+          end
+          if left == 0 then
+            local msg = #failed == 0 and (table.concat(todo, ", ") .. " installed") or (table.concat(failed, ", ") .. " failed to install: see :Mason")
+            vim.notify("VVIM: " .. msg, #failed == 0 and vim.log.levels.INFO or vim.log.levels.WARN)
+          end
+        end)
+      end)
+    end
+  end)
+end
+
 local plugins = {
   {
     "nvim-treesitter/nvim-treesitter",
@@ -69,6 +131,15 @@ local plugins = {
     build = ":TSUpdate",
     lazy = false,
     config = function()
+      -- CSS keyword values (`red`, `flex`) have no capture upstream; first, so upstream's
+      -- more specific patterns still win.
+      local css = vim.treesitter.query.get_files("css", "highlights")
+      if #css > 0 then
+        local text = vim.tbl_map(function(f)
+          return table.concat(vim.fn.readfile(f), "\n")
+        end, css)
+        pcall(vim.treesitter.query.set, "css", "highlights", "((plain_value) @constant)\n" .. table.concat(text, "\n"))
+      end
       -- Parsers install on the first file of their language.
       vim.api.nvim_create_autocmd("FileType", {
         callback = function(ev)
@@ -94,12 +165,19 @@ local plugins = {
     event = { "BufReadPre", "BufNewFile" },
     dependencies = { "mason-org/mason.nvim", "neovim/nvim-lspconfig" },
     opts = {},
+    config = function(_, opts)
+      require("mason-lspconfig").setup(opts)
+      -- Loaded on BufReadPre, so the first file's FileType still comes.
+      if require("vvim").get("plugins.lsp_install") ~= false then
+        vim.api.nvim_create_autocmd("FileType", { callback = function(ev) install_servers(ev.match) end })
+      end
+    end,
   },
   {
     "saghen/blink.cmp",
     version = "1.*",
     event = "InsertEnter",
-    opts = { keymap = { preset = "enter" }, completion = { documentation = { auto_show = true } } },
+    opts = { keymap = { preset = "enter" }, completion = { documentation = { auto_show = true } }, signature = { enabled = true } },
   },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
   { "folke/which-key.nvim", event = "VeryLazy", opts = { preset = "helix" } },
@@ -121,6 +199,11 @@ local function omarchy(file)
     if s[1] == "LazyVim/LazyVim" then
       scheme = type(s.opts) == "table" and s.opts.colorscheme or scheme
     elseif type(s) == "table" then
+      -- Dependencies first (hackerman needs aether), as plugins of their own, so a theme
+      -- picked outside lazy.nvim's startup is fetched and loaded whole.
+      for _, dep in ipairs(type(s.dependencies) == "table" and s.dependencies or {}) do
+        table.insert(specs, type(dep) == "table" and dep or { dep })
+      end
       s.lazy = false
       table.insert(specs, s)
     end
@@ -275,7 +358,8 @@ function M.setup()
   for i = themes_from + 1, #spec do
     themes[plugin_name(spec[i]) or ""] = true
   end
-  if vim.uv.fs_stat(vim.fn.stdpath("config") .. "/lua/plugins") then
+  -- An empty folder (the plugin search removed its last spec) makes lazy.nvim complain at start.
+  if #vim.fn.glob(vim.fn.stdpath("config") .. "/lua/plugins/*.lua", false, true) > 0 then
     table.insert(spec, { import = "plugins" })
   end
   require("lazy").setup({

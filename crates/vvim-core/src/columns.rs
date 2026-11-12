@@ -98,7 +98,9 @@ impl Columns {
     /// Never so wide that a column between two others hides both neighbours' peeks.
     fn column_width(&self, col: &Column, area: Rect, gap: f64) -> f64 {
         let widest = if self.peek > 0.0 { (area.w - 2.0 * (self.peek + gap)).max(area.w / 2.0) } else { area.w };
-        (col.width * area.w).max(MIN_COLUMN_WIDTH.min(area.w)).min(widest)
+        // Widths share what the peek leaves, so two half columns and a peek fill the region.
+        let room = if self.peek > 0.0 { area.w - self.peek - 2.0 * gap } else { area.w };
+        (col.width * room).max(MIN_COLUMN_WIDTH.min(area.w)).min(widest)
     }
 
     /// Left edge of each column relative to the strip's start, and its width. A lone
@@ -211,6 +213,20 @@ mod tests {
         assert_eq!(rects[0].1, Rect { x: 100.0, y: 20.0, w: 500.0, h: 600.0 });
         assert_eq!(rects[1].1.x, 610.0);
         assert_eq!(rects[2].1.x, 1120.0, "third column starts off-screen");
+    }
+
+    #[test]
+    fn two_half_columns_and_a_peek_fill_the_region() {
+        let area = Rect { x: 0.0, y: 0.0, w: 1920.0, h: 1000.0 };
+        let mut c = Columns { peek: 48.0, ..Columns::default() };
+        for id in 0..3 {
+            c.insert(id, false, 0.5);
+            c.ensure_visible(area, 2.0);
+        }
+        let shown: Vec<Rect> = c.layout(area, 2.0, c.scroll()).into_iter().map(|(_, r)| r).collect();
+        assert!((shown[0].x + shown[0].w - 48.0).abs() < 1e-6, "48 px of the first column: {:?}", shown[0]);
+        assert!((shown[2].x + shown[2].w - 1920.0).abs() < 1e-6, "the focused column ends at the edge: {:?}", shown[2]);
+        assert!((shown[1].x - 50.0).abs() < 1e-6, "{:?}", shown[1]);
     }
 
     #[test]

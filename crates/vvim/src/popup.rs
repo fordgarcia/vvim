@@ -58,6 +58,7 @@ pub enum Popup {
     Themes(Themes),
     /// Its data stays in `App::tests`, so F8 works after it closes.
     Tests,
+    Unsaved(Unsaved),
 }
 
 /// The code font at the interface size (output in popups).
@@ -352,6 +353,7 @@ fn describe(action: &str) -> (&'static str, String) {
         "paste" => ("code", "paste from the clipboard (files, terminals, prompts)"),
         "plugins" => ("view", "plugin manager (lazy.nvim)"),
         "quit" => ("view", "quit VVIM"),
+        "unsaved" => ("files", "unsaved changes: save all, discard, cancel"),
         a if a.starts_with("focus_") => ("tiles", "focus tile"),
         a if a.starts_with("resize_") => ("tiles", "resize tile"),
         a if a.starts_with("move_") => ("tiles", "move tile"),
@@ -1009,18 +1011,23 @@ pub struct SettingsPage {
     top: usize,
     /// A text or colour row being typed into.
     pub editing: Option<String>,
-    /// First-start setup: just these rows, no sections.
-    pub only: Option<&'static [&'static str]>,
+    /// The first-start window: its own sections (`settings::SETUP_SECTIONS`).
+    pub setup: bool,
     /// Theme names ←/→ step through on the theme row.
     pub themes: Vec<String>,
     /// One row per lazy.nvim plugin, in the plugins section (`settings::plugin_def`).
     pub plugins: Vec<&'static crate::settings::Def>,
+    /// The plugins section's own search box (its bottom): installed plugins and GitHub.
+    /// The settings search (top left) never asks GitHub.
+    pub plugin_query: String,
+    /// Keys type into the plugin search box.
+    pub plugin_focus: bool,
+    /// GitHub's repos for the plugin query `searched` (`settings::github_def`).
+    pub found: Vec<&'static crate::settings::Def>,
+    pub searched: String,
+    /// Repos (`owner/name`) whose search spec file exists: their rows show on.
+    pub added: std::collections::HashSet<String>,
 }
-
-/// The first-start setup's rows: the look, in a few picks.
-pub const SETUP: &[&str] = &[
-    "theme", "theme.omarchy", "layout", "code.font", "code.size", "ui.size", "editor.vim_keys", "tree.open", "topbar.show", "statusline.source", "welcome.quotes", "cmdline.popup", "cursor.blink", "window.opaque",
-];
 
 /// Width of the `◀` end of a `◀ value ▶` control.
 const ARROW_W: f64 = 36.0;
@@ -1041,22 +1048,42 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, only: None, themes, plugins }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, setup: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
     }
 
-    pub fn setup(themes: Vec<String>) -> SettingsPage {
-        SettingsPage { only: Some(SETUP), ..SettingsPage::new(themes, Vec::new()) }
+    pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
+        SettingsPage { setup: true, ..SettingsPage::new(themes, plugins) }
+    }
+
+    fn sections(&self) -> &'static [&'static str] {
+        if self.setup { crate::settings::SETUP_SECTIONS } else { crate::settings::SECTIONS }
+    }
+
+    fn section_of(&self, key: &str) -> Option<&'static str> {
+        if self.setup { crate::settings::setup_section(key) } else { Some(crate::settings::section(key)) }
     }
 
     /// The rows shown: the section's settings, or every match of the search.
     pub fn rows(&self) -> Vec<&'static crate::settings::Def> {
-        use crate::settings::{section, DEFS, SECTIONS};
         let q = self.query.to_lowercase();
         let found = |d: &&crate::settings::Def| [d.key, d.label, d.help].iter().any(|t| t.to_lowercase().contains(&q));
-        if let Some(keys) = self.only {
-            return keys.iter().filter_map(|k| DEFS.iter().find(|d| d.key == *k)).filter(|d| found(d)).collect();
+        let here = self.sections()[self.section];
+        if self.plugin_box() && !self.plugin_query.trim().is_empty() {
+            // Installed plugins matching, then GitHub's; a repo lazy.nvim already has shows as its plugin row.
+            let pq = self.plugin_query.trim().to_lowercase();
+            let known = |d: &&crate::settings::Def| self.plugins.iter().any(|p| d.label.rsplit('/').next() == Some(p.label));
+            return self.plugins.iter().copied().filter(|d| d.label.to_lowercase().contains(&pq)).chain(self.found.iter().copied().filter(|d| !known(d))).collect();
         }
-        DEFS.iter().chain(self.plugins.iter().copied()).filter(|d| if q.is_empty() { section(d.key) == SECTIONS[self.section] } else { found(d) }).collect()
+        crate::settings::DEFS
+            .iter()
+            .chain(self.plugins.iter().copied())
+            .filter(|d| self.section_of(d.key).is_some_and(|sec| if q.is_empty() { sec == here } else { found(d) }))
+            .collect()
+    }
+
+    /// The plugins section, not the settings search, is shown: it has its plugin search box.
+    pub fn plugin_box(&self) -> bool {
+        self.query.is_empty() && self.sections()[self.section] == "plugins"
     }
 
     /// A plugin row's value is in `plugins.off`, so that row locks with it.
@@ -1064,7 +1091,10 @@ impl SettingsPage {
         s.locked.contains(d.key) || d.key.starts_with("plugin:") && s.locked.contains("plugins.off")
     }
 
-    fn on(s: &Settings, d: &crate::settings::Def) -> bool {
+    fn on(&self, s: &Settings, d: &crate::settings::Def) -> bool {
+        if let Some(repo) = d.key.strip_prefix("github:") {
+            return self.added.contains(repo);
+        }
         d.key.strip_prefix("plugin:").map_or_else(|| s.flag(d.key), |name| s.plugin_on(name))
     }
 
@@ -1075,6 +1105,9 @@ impl SettingsPage {
         }
         if let Some(name) = d.key.strip_prefix("plugin:") {
             return Outcome::Set("plugins.off", s.toggle_plugin(name));
+        }
+        if d.key.starts_with("github:") {
+            return Outcome::Set(d.key, Val::Bool(!self.on(s, d)));
         }
         if d.key == "theme" && !self.themes.is_empty() {
             let i = self.themes.iter().position(|t| t == s.text("theme")).unwrap_or(0) as isize;
@@ -1110,7 +1143,7 @@ impl SettingsPage {
     }
 
     pub fn key(&mut self, s: &Settings, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
-        use crate::settings::{Kind, Val, SECTIONS};
+        use crate::settings::{Kind, Val};
         let rows = self.rows();
         if let Some(text) = &mut self.editing {
             match key {
@@ -1126,12 +1159,36 @@ impl SettingsPage {
             }
             return Outcome::Keep;
         }
+        if self.plugin_focus && !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
+            match key {
+                gdk::Key::Up => {
+                    self.plugin_focus = false;
+                    self.selected = rows.len().saturating_sub(1);
+                }
+                gdk::Key::Down => {}
+                gdk::Key::Return | gdk::Key::KP_Enter if !rows.is_empty() => {
+                    self.plugin_focus = false;
+                    self.selected = 0;
+                    self.top = 0;
+                }
+                _ => {
+                    if edit_query(&mut self.plugin_query, key, state) {
+                        self.selected = 0;
+                        self.top = 0;
+                    }
+                }
+            }
+            return Outcome::Keep;
+        }
         let row = rows.get(self.selected).copied();
         match key {
-            gdk::Key::Tab | gdk::Key::ISO_Left_Tab if self.only.is_none() => {
+            gdk::Key::Down if self.plugin_box() && self.selected + 1 >= rows.len() => self.plugin_focus = true,
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                 let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
-                self.section = (self.section as isize + if back { -1 } else { 1 }).rem_euclid(SECTIONS.len() as isize) as usize;
+                self.section = (self.section as isize + if back { -1 } else { 1 }).rem_euclid(self.sections().len() as isize) as usize;
                 self.query.clear();
+                self.plugin_query.clear();
+                self.plugin_focus = false;
                 self.selected = 0;
                 self.top = 0;
             }
@@ -1157,10 +1214,13 @@ impl SettingsPage {
     pub fn click(&mut self, s: &Settings, hit: SettingsHit, (at, w): (f64, f64)) -> Outcome {
         use crate::settings::{Kind, Val};
         self.editing = None;
+        self.plugin_focus = hit == SettingsHit::PluginSearch;
         match hit {
+            SettingsHit::PluginSearch => Outcome::Keep,
             SettingsHit::Section(i) => {
                 self.section = i;
                 self.query.clear();
+                self.plugin_query.clear();
                 self.selected = 0;
                 self.top = 0;
                 Outcome::Keep
@@ -1192,17 +1252,13 @@ impl SettingsPage {
     }
 
     pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, SettingsHit)> {
-        use crate::settings::{Kind, SECTIONS};
+        use crate::settings::Kind;
         let accent = s.color("colors.tools");
-        let setup = self.only.is_some();
-        let title = match (setup, self.query.is_empty()) {
-            (true, _) => "first start".to_string(),
-            (false, true) => SECTIONS[self.section].to_string(),
-            (false, false) => "search".to_string(),
-        };
+        let (setup, sections) = (self.setup, self.sections());
+        let title = if self.query.is_empty() { sections[self.section].to_string() } else { "search".to_string() };
         let version = concat!("VVIM ", env!("CARGO_PKG_VERSION"));
         let head = Header { tag: if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context: &title, key: version };
-        let body = shell(cr, s, dim, r, &head, &[("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Esc", if setup { "done" } else { "close" })]);
+        let body = shell(cr, s, dim, r, &head, &[("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Tab", "next section"), ("Esc", if setup { "done · skip" } else { "close" })]);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
         let left_w = (body.w * 0.26).clamp(200.0, 320.0);
@@ -1219,16 +1275,8 @@ impl SettingsPage {
         }
         let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
         let row_h = 32.0;
-        if setup {
-            boxed(cr, s, list, "welcome", None);
-            let lines = ["pick your look:", "", "↑/↓  a row", "←/→  change it", "Enter  toggle or type", "Esc  done", "", "all of it stays in", "Alt+, settings"];
-            for (i, l) in lines.iter().enumerate() {
-                text(cr, &layout, &f, l, s.color(if i == 0 { "colors.fg" } else { "colors.name_tag" }), list.x + 24.0, (list.y + 16.0 + i as f64 * row_h, row_h));
-            }
-        } else {
-            boxed(cr, s, list, "sections", Some(&format!("{} / {}", self.section + 1, SECTIONS.len())));
-        }
-        for (i, name) in SECTIONS.iter().enumerate().filter(|_| !setup) {
+        boxed(cr, s, list, if setup { "make it yours" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
+        for (i, name) in sections.iter().enumerate() {
             let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + i as f64 * row_h, w: list.w - 16.0, h: row_h };
             if i == self.section && self.query.is_empty() {
                 rgb(cr, s.color("colors.select"));
@@ -1242,9 +1290,23 @@ impl SettingsPage {
             hits.push((rr, SettingsHit::Section(i)));
         }
 
-        let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
+        let mut right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
         let rows = self.rows();
-        boxed(cr, s, right, &title, Some(&format!("{} settings", rows.len())));
+        if self.plugin_box() {
+            right.h -= 72.0;
+            let pr = Rect { y: right.y + right.h + 24.0, h: 48.0, ..right };
+            if self.plugin_focus || !self.plugin_query.is_empty() {
+                search(cr, s, pr, &self.plugin_query, accent);
+            } else {
+                boxed(cr, s, pr, "search", None);
+                let band = (pr.y, pr.h);
+                let pw = text(cr, &layout, &bold, ">", accent, pr.x + 20.0, band);
+                text(cr, &layout, &f, "search plugins: yours and GitHub's  (↓ or click)", s.color("colors.name_tag"), pr.x + 34.0 + pw, band);
+            }
+            hits.push((pr, SettingsHit::PluginSearch));
+        }
+        let count = if self.plugin_box() && !self.plugin_query.trim().is_empty() { format!("{} plugins", rows.len()) } else { format!("{} settings", rows.len()) };
+        boxed(cr, s, right, &title, Some(&count));
         let row_h = 64.0;
         let fit = ((right.h - 24.0) / row_h).max(1.0) as usize;
         if self.selected < self.top {
@@ -1259,7 +1321,7 @@ impl SettingsPage {
             let rr = Rect { x: right.x + 8.0, y: right.y + 14.0 + (i - self.top) as f64 * row_h, w: right.w - 16.0, h: row_h };
             let locked = Self::locked(s, d);
             cr.push_group();
-            if i == self.selected {
+            if i == self.selected && !self.plugin_focus {
                 rgb(cr, s.color("colors.select"));
                 cr.rectangle(rr.x, rr.y, rr.w, rr.h);
                 let _ = cr.fill();
@@ -1289,7 +1351,7 @@ impl SettingsPage {
             };
             let control = if locked {
                 let value = match d.kind {
-                    Kind::Bool => if Self::on(s, d) { "on" } else { "off" }.to_string(),
+                    Kind::Bool => if self.on(s, d) { "on" } else { "off" }.to_string(),
                     Kind::Number { min, max } => shown_num(s.num(d.key), step(min, max)),
                     _ => Self::current(s, d),
                 };
@@ -1323,7 +1385,7 @@ impl SettingsPage {
                         text(cr, &layout, &bold, "▶", accent, c.x + c.w - ARROW_W + 8.0, band);
                         c
                     }
-                    Kind::Bool if Self::on(s, d) => pill(cr, "[■ on ]", s.color("colors.focus"), s.color("colors.on_fill")),
+                    Kind::Bool if self.on(s, d) => pill(cr, "[■ on ]", s.color("colors.focus"), s.color("colors.on_fill")),
                     Kind::Bool => pill(cr, "[  off ]", s.color("colors.select"), s.color("colors.fg")),
                     Kind::Number { min, max } => {
                         let st = step(min, max);
@@ -1367,6 +1429,8 @@ impl SettingsPage {
 /// What a click on the settings page landed on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsHit {
+    /// The plugins section's search box.
+    PluginSearch,
     Section(usize),
     Row(usize),
     Control(usize),
@@ -1532,6 +1596,88 @@ impl Run {
             if b != RunButton::Close {
                 x += tw + 12.0;
             }
+        }
+        hits
+    }
+}
+
+pub struct UnsavedFile {
+    /// Empty for a buffer that has no file yet.
+    pub name: String,
+    pub added: u64,
+    pub removed: u64,
+}
+
+/// Unsaved changes (Alt+U, and every quit with modified files): the files and their
+/// changed lines; save all, discard & exit, or cancel. y / n / c answer as Vim's prompt did.
+pub struct Unsaved {
+    pub files: Vec<UnsavedFile>,
+    /// Opened by a quit: once all are saved, VVIM exits.
+    pub quit: bool,
+}
+
+const UNSAVED_BUTTONS: [(&str, &str, &str); 3] = [("save all", "y", "save_all"), ("discard & exit", "n", "discard"), ("cancel", "Esc", "")];
+
+impl Unsaved {
+    pub fn key(key: gdk::Key) -> Outcome {
+        match key {
+            gdk::Key::y | gdk::Key::Y | gdk::Key::s | gdk::Key::Return | gdk::Key::KP_Enter => Self::button(0),
+            gdk::Key::n | gdk::Key::N | gdk::Key::d => Self::button(1),
+            gdk::Key::c | gdk::Key::C | gdk::Key::q => Self::button(2),
+            _ => Outcome::Keep,
+        }
+    }
+
+    pub fn button(i: usize) -> Outcome {
+        match UNSAVED_BUTTONS.get(i) {
+            Some((_, _, "")) | None => Outcome::Close,
+            Some((_, _, id)) => Outcome::Pick(id),
+        }
+    }
+
+    /// A frame sized to the list, centred in `area`; returns the buttons' rects.
+    pub fn draw(&self, cr: &Context, s: &Settings, dim: Rect, area: Rect) -> Vec<(Rect, usize)> {
+        let row_h = 26.0;
+        let rows = self.files.len().min(((area.h - 190.0) / row_h).max(1.0) as usize);
+        let w = area.w.min(760.0);
+        let h = 30.0 + 24.0 + rows as f64 * row_h + 32.0 + 24.0 + 32.0 + 16.0;
+        let r = Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h).max(0.0) / 3.0, w, h };
+        let context = format!("{} {} with unsaved changes", self.files.len(), if self.files.len() == 1 { "file" } else { "files" });
+        let head = Header { tag: "unsaved", tag_colour: s.color("colors.modified"), extra: &[], context: &context, key: if self.quit { "quit" } else { "Alt+U" } };
+        let body = shell(cr, s, dim, r, &head, &[]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let list = Rect { h: rows as f64 * row_h + 30.0, ..body };
+        let more = self.files.len() - rows;
+        boxed(cr, s, list, "files", (more > 0).then(|| format!("+{more} more")).as_deref());
+        for (i, file) in self.files.iter().take(rows).enumerate() {
+            let band = (list.y + 15.0 + i as f64 * row_h, row_h);
+            let counts = format!("+{} −{}", file.added, file.removed);
+            let cw = width(&layout, &f, &counts);
+            let name = if file.name.is_empty() { "[no name]".to_string() } else { short_path(Path::new(&file.name)) };
+            clipped(cr, &layout, &f, &name, s.color("colors.fg"), list.x + 18.0, band, list.w - cw - 54.0);
+            text(cr, &layout, &f, &counts, s.color("colors.name_tag"), list.x + list.w - 18.0 - cw, band);
+        }
+        let fy = r.y + r.h - 34.0;
+        let mut x = r.x + 24.0;
+        let mut hits = Vec::new();
+        for (i, (label, key, id)) in UNSAVED_BUTTONS.iter().enumerate() {
+            let t = format!("[ {label}   {key} ]");
+            let fill = i == 0;
+            let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
+            let bx = if id.is_empty() { r.x + r.w - 24.0 - tw } else { x };
+            let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
+            rgb(cr, s.color(if fill { "colors.run_tag" } else { "colors.select" }));
+            cr.rectangle(br.x, br.y, br.w, br.h);
+            let _ = cr.fill();
+            let ink = s.color(match i {
+                0 => "colors.on_fill",
+                1 => "colors.error",
+                _ => "colors.fg",
+            });
+            text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
+            hits.push((br, i));
+            x += tw + 12.0;
         }
         hits
     }
@@ -1866,9 +2012,29 @@ mod tests {
         plugins.section = SECTIONS.iter().position(|n| *n == "plugins").unwrap();
         plugins.selected = plugins.rows().iter().position(|d| d.key == "plugin:gitsigns.nvim").unwrap();
         assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Set("plugins.off", Val::Text("gitsigns.nvim".into())));
-        let mut setup = SettingsPage::setup(vec!["bbs".into(), "kanagawa-dragon".into()]);
-        assert_eq!(setup.rows().len(), SETUP.len(), "every setup key is a setting");
+        // The plugin search box: ↓ past the last row, its own query, the settings search untouched.
+        plugins.selected = plugins.rows().len() - 1;
+        plugins.key(&s, gdk::Key::Down, gdk::ModifierType::empty());
+        assert!(plugins.plugin_focus);
+        for k in [gdk::Key::g, gdk::Key::i, gdk::Key::t] {
+            plugins.key(&s, k, gdk::ModifierType::empty());
+        }
+        assert_eq!((plugins.plugin_query.as_str(), plugins.query.as_str()), ("git", ""));
+        plugins.found = vec![crate::settings::github_def("lewis6991/gitsigns.nvim", "", 1), crate::settings::github_def("x/git-blame.nvim", "", 1)];
+        assert_eq!(plugins.rows().iter().map(|d| d.key).collect::<Vec<_>>(), ["plugin:gitsigns.nvim", "github:x/git-blame.nvim"]);
+        plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty());
+        assert!(!plugins.plugin_focus && plugins.selected == 0);
+        plugins.query = "git".into();
+        assert!(plugins.rows().iter().all(|d| !d.key.starts_with("github:")), "the settings search never lists GitHub");
+        let mut setup = SettingsPage::setup(vec!["bbs".into(), "kanagawa-dragon".into()], vec![crate::settings::plugin_def("gitsigns.nvim", true)]);
+        assert!(crate::settings::SETUP_SECTIONS.iter().enumerate().all(|(i, _)| {
+            setup.section = i;
+            !setup.rows().is_empty()
+        }), "no empty setup section");
+        setup.section = 0;
         assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("kanagawa-dragon".into())));
+        setup.query = "tree".into();
+        assert!(setup.rows().iter().all(|d| crate::settings::setup_section(d.key).is_some()), "search stays in the setup's rows");
     }
 
     #[test]

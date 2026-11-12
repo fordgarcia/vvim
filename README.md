@@ -22,7 +22,8 @@ look you can change down to every colour.
 
 ## Why VVIM
 
-1. **Easy to learn, plug and play.** A first-start setup page, a ready-made Neovim config
+1. **Easy to learn, plug and play.** A first-start window to pick your look, the parts you
+   want and your plugins (or skip it), a ready-made Neovim config
    (LSP, completion, treesitter, git signs) and Alt+K listing every key.
 2. **Customizable down to every part.** Each visible part has a setting to show or hide it,
    with its own text and icon size; **zen mode** (Alt+Shift+Z) hides everything but your
@@ -30,12 +31,13 @@ look you can change down to every colour.
 3. **Vim keys optional, mouse throughout.** Turn Vim keys off (settings → editor) and VVIM
    behaves like any editor: no modes, Ctrl+S / Ctrl+Z / Ctrl+C / Ctrl+V, Shift+arrows to
    select. Click, drag gaps to resize, Alt+drag tiles, right-click for menus.
-4. **A plugin manager in the settings** (lazy.nvim underneath). *Coming:* importing VS Code
-   themes and snippets, and matching your VS Code extensions to Neovim plugins.
-5. **Rices and themes from others.** Every installed Omarchy theme works, code colours
-   included. *Coming:* importing other people's rices (layout, look, plugins) in one step.
-6. **Take your setup anywhere.** *Coming:* exporting your plugins and rice for another
-   device or another person.
+4. **A plugin manager in the settings** (lazy.nvim underneath) that **imports from VS Code**:
+   its colour themes and snippets, and your extensions matched to language servers and
+   Neovim plugins (Python, Ruff, Rust, Go, C/C++, ESLint, Prettier…).
+5. **Rices and themes from others.** Import someone's rice (a folder or git URL) or a theme
+   file in one step; every installed Omarchy theme works too, code colours included.
+6. **Take your setup anywhere.** Export your settings, themes and plugins as a rice folder
+   for another device or another person.
 7. **Workspaces like a tiling window manager:** Alt+1…0, each with its own folder, tree and
    layout.
 
@@ -155,7 +157,7 @@ on Alt (Alt+K lists them all):
 | Alt+Return · Alt+W · Alt+S | terminal · close tile · split below |
 | Alt+arrows · Alt+Shift+arrows · Ctrl+Alt+Shift+arrows | focus · resize · move a tile |
 | Alt+Shift+V | next layout (grid, niri, hyprland, vertical) |
-| Alt+1…0 · Alt+N · Alt+Shift+W | workspaces · new workspace · close workspace |
+| Alt+1…0 · Alt+Shift+W | workspaces · close workspace |
 | Alt+F / Alt+P · Alt+E · Alt+B · Alt+D / Alt+O | find file · open in a new tile · file tree · change folder |
 | Alt+Shift+Z | zen mode |
 | Alt+R · Alt+L | run the file · pick a `.vscode/launch.json` config for Alt+R and F5 |
@@ -197,6 +199,16 @@ require("vvim").setup({
   `{hard,medium,soft}-everforest-{dark,light}`, every installed Omarchy theme (with its
   own Neovim colour scheme for the code), or
   `~/.config/vvim/themes/<name>.txt` (`name - #rrggbb` lines). Alt+T previews them.
+- **VS Code:** settings → share → import from VS Code scans `~/.vscode/extensions` (and
+  VSCodium's and Cursor's): colour themes become `vscode-<name>` themes, snippets go to
+  `~/.config/vvim/snippets/`, and known extensions are written to
+  `~/.config/vvim/lua/plugins/vscode.lua` (language servers through mason, plugins through
+  lazy.nvim); the rest are listed. VS Code extensions themselves don't run in VVIM.
+- **Rices:** settings → share (also on the first-start window) imports a rice from a folder
+  or git URL, imports a theme (a palette `.txt`, an Omarchy `colors.toml` or theme folder),
+  or exports yours (default `~/vvim-rice`). A rice is a folder with `settings.lua`
+  (`state.lua`'s form), `themes/*.txt` and `plugins/*.lua` (lazy.nvim specs); importing
+  never replaces your own files with the same name.
 - **Python:** notebooks, Alt+R and the debugger use the folder's chosen Python,
   `$VIRTUAL_ENV`, or the nearest virtualenv, then `python3`.
 
