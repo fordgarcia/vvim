@@ -25,6 +25,7 @@ pub enum Hit {
     CloseTile(u64),
     Tree(crate::tree::Hit),
     Debug(crate::debug::Hit),
+    Web(crate::browser::Hit),
 }
 
 /// The interface font at the size setting `size` (see `Settings::ui_px`).
@@ -70,6 +71,15 @@ pub struct TopBar<'a> {
     pub clock: String,
     pub omarchy: bool,
     pub tree_open: bool,
+    /// Browser mode's search bar.
+    pub address: Option<Address<'a>>,
+}
+
+pub struct Address<'a> {
+    pub text: &'a str,
+    pub editing: bool,
+    /// The page loading, 0…1.
+    pub progress: f64,
 }
 
 /// Design 004 §6: wordmark, workspaces (the active one a slanted Moss block), `+`, the
@@ -120,6 +130,7 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
     }
     let plus = label(cr, &layout, &bold, "+", s.color("colors.add"), x + 12.0, (0.0, h));
     hits.push((Rect { x, y: 0.0, w: plus + 24.0, h }, Hit::NewWorkspace));
+    x += plus + 24.0 + 12.0;
 
     let mut right = w;
     if s.flag("topbar.tools") {
@@ -148,6 +159,56 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         right -= cw + 16.0;
         label(cr, &layout, &font, &bar.clock, s.color("colors.clock"), right, (0.0, h));
     }
+    if let Some(a) = &bar.address {
+        hits.extend(address(cr, s, &layout, &font, a, (x, right - 16.0), h));
+    }
+    hits
+}
+
+/// Back, forward, reload and the address or search, from `x0` to `x1`.
+fn address(cr: &Context, s: &Settings, layout: &pango::Layout, font: &pango::FontDescription, a: &Address, (x0, x1): (f64, f64), h: f64) -> Vec<(Rect, Hit)> {
+    use crate::browser::Hit as Web;
+    let mut hits = Vec::new();
+    let mut x = x0;
+    for (glyph, hit) in [("←", Web::Back), ("→", Web::Forward), ("↻", Web::Reload)] {
+        let w = label(cr, layout, font, glyph, s.color("colors.bar_text"), x + 6.0, (0.0, h)) + 12.0;
+        hits.push((Rect { x, y: 0.0, w, h }, Hit::Web(hit)));
+        x += w;
+    }
+    let field = Rect { x: x + 6.0, y: 5.0, w: x1 - x - 6.0, h: h - 10.0 };
+    if field.w < 60.0 {
+        return hits;
+    }
+    rgb(cr, s.color("colors.bg"));
+    cr.rectangle(field.x, field.y, field.w, field.h);
+    let _ = cr.fill();
+    if a.editing {
+        rgb(cr, s.color("colors.focus"));
+        cr.set_line_width(1.0);
+        cr.rectangle(field.x + 0.5, field.y + 0.5, field.w - 1.0, field.h - 1.0);
+        let _ = cr.stroke();
+    }
+    if a.progress > 0.0 && a.progress < 1.0 {
+        rgb(cr, s.color("colors.focus"));
+        cr.rectangle(field.x, field.y + field.h - 2.0, field.w * a.progress, 2.0);
+        let _ = cr.fill();
+    }
+    let (text, colour) = if a.text.is_empty() { ("search or type an address", s.color("colors.bar_text")) } else { (a.text, s.color("colors.fg")) };
+    let _ = cr.save();
+    cr.rectangle(field.x, field.y, field.w - 8.0, field.h);
+    cr.clip();
+    // While typing, the end (the caret) stays in view.
+    let tw = width(layout, font, text);
+    let tx = if a.editing { (field.x + 8.0).min(field.x + field.w - 12.0 - tw) } else { field.x + 8.0 };
+    label(cr, layout, font, text, colour, tx, (field.y, field.h));
+    if a.editing {
+        let cx = if a.text.is_empty() { field.x + 8.0 } else { tx + tw + 1.0 };
+        rgb(cr, s.color("colors.fg"));
+        cr.rectangle(cx, field.y + 6.0, 1.5, field.h - 12.0);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+    hits.push((field, Hit::Web(Web::Address)));
     hits
 }
 
@@ -236,6 +297,7 @@ pub fn mode_label(mode: &str) -> (&'static str, &'static str) {
         "terminal" => ("TERMINAL", "colors.mode_terminal"),
         "picker" => ("PICKER", "colors.mode_picker"),
         "settings" => ("SETTINGS", "colors.tools"),
+        "browser" => ("BROWSER", "colors.workspace_active"),
         "cell" => ("CELL", "colors.mode_cell"),
         _ => ("NORMAL", "colors.mode_normal"),
     }
@@ -555,7 +617,7 @@ mod tests {
         let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, 1200, 40).unwrap();
         let cr = Context::new(&surface).unwrap();
         let names = ["code".to_string(), "data".to_string()];
-        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), omarchy: false, tree_open: true }, 1200.0);
+        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), omarchy: false, tree_open: true, address: None }, 1200.0);
         let kinds: Vec<Hit> = hits.iter().map(|h| h.1).collect();
         assert_eq!(kinds, [Hit::TreeToggle, Hit::Workspace(0), Hit::Workspace(1), Hit::NewWorkspace, Hit::Palette, Hit::Settings]);
         let (r, _) = hits[2];

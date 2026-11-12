@@ -44,10 +44,16 @@ pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
 pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
-pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "debug", "plugins", "share", "theme editor"];
+pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars", "motion", "debug", "plugins", "keybinds", "share", "theme editor"];
 
 /// The first-start window's sections (`setup_section` fills them).
 pub const SETUP_SECTIONS: &[&str] = &["look", "parts", "plugins", "share"];
+
+/// The browser's own settings page (Alt+, in browser mode); `web_section` fills it.
+pub const WEB_SECTIONS: &[&str] = &["general", "search", "privacy", "permissions", "look"];
+
+/// Search engines that don't profile you; `browser::target` has their addresses.
+pub const ENGINES: &[&str] = &["duckduckgo", "brave", "startpage", "mojeek"];
 
 const SETUP_LOOK: &[&str] = &["theme", "theme.omarchy", "layout", "code.font", "code.size", "code.bold", "code.italic", "ui.size", "editor.vim_keys", "cursor.blink", "window.opaque"];
 const SETUP_PARTS: &[&str] = &[
@@ -59,9 +65,20 @@ pub fn setup_section(key: &str) -> Option<&'static str> {
         k if SETUP_LOOK.contains(&k) => Some("look"),
         k if SETUP_PARTS.contains(&k) => Some("parts"),
         k if k.starts_with("plugin:") || k.starts_with("github:") => Some("plugins"),
+        "plugins.browser" | "plugins.lazy_load" | "plugins.idle_minutes" => Some("plugins"),
         k if k.starts_with("share.") => Some("share"),
         _ => None,
     }
+}
+
+pub fn web_section(key: &str) -> Option<&'static str> {
+    Some(match key.strip_prefix("browser.")? {
+        "search" => "search",
+        "private" | "adblock" | "blocklists" | "third_party_cookies" | "tracking_prevention" | "https_only" | "strip_tracking" | "gpc" | "webrtc" | "javascript" => "privacy",
+        "camera" | "location" | "notifications" | "popups" | "autoplay" => "permissions",
+        "address_bar" | "zoom" | "font_size" | "smooth_scroll" => "look",
+        _ => "general",
+    })
 }
 
 pub fn section(key: &str) -> &'static str {
@@ -75,6 +92,7 @@ pub fn section(key: &str) -> &'static str {
         k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") || k.starts_with("github:") => "plugins",
         k if k.starts_with("share.") => "share",
+        k if k.starts_with("bind.") => "keybinds",
         _ => "appearance",
     }
 }
@@ -148,6 +166,33 @@ pub const DEFS: &[Def] = &[
     def("cmdline.popup", Kind::Bool, "false", "command-line popup", "the : and / line as a popup in the middle, as LazyVim (noice.nvim); restart VVIM to apply"),
     def("plugins.off", Kind::Text, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
     def("plugins.lsp_install", Kind::Bool, "true", "install language servers", "on a language's first file, its server (completion, lint, hover docs) installs through Mason; others: :Mason"),
+    def("plugins.browser", Kind::Bool, "false", "browser", "web pages in VVIM (Alt+Shift+M), tabs in the tree's place; turning it on installs WebKitGTK (webkitgtk-6.0) and video codecs in a terminal tile when it is missing"),
+    def("plugins.lazy_load", Kind::Bool, "true", "lazy-load", "heavy parts start on first use and stop when idle: the browser's pages, notebook kernels (their variables go with them)"),
+    def("plugins.idle_minutes", num(5.0, 120.0), "30", "idle minutes", "lazy-load stops a part unused this long"),
+    def("browser.restore", Kind::Bool, "true", "restore tabs", "reopen the last tabs (never in private mode)"),
+    def("browser.home", Kind::Text, "", "new tab page", "an address; empty: a blank page with the search bar ready"),
+    def("browser.downloads", Kind::Text, "~/Downloads", "downloads", "folder downloads are saved to"),
+    def("browser.dev_tools", Kind::Bool, "false", "developer tools", "right-click › Inspect Element"),
+    def("browser.search", Kind::Choice(ENGINES), "duckduckgo", "search engine", "what the search bar asks when you type words, not an address"),
+    def("browser.private", Kind::Bool, "true", "private mode", "nothing written to disk: cookies, history and cache end with VVIM (LibreWolf's default)"),
+    def("browser.third_party_cookies", Kind::Bool, "false", "third-party cookies", "cookies for sites other than the one you visit"),
+    def("browser.tracking_prevention", Kind::Bool, "true", "tracking prevention", "WebKit's Intelligent Tracking Prevention: cross-site trackers lose their cookies"),
+    def("browser.https_only", Kind::Bool, "true", "HTTPS upgrade", "http:// addresses load over https://, falling back when a site has none"),
+    def("browser.strip_tracking", Kind::Bool, "true", "strip tracking", "removes utm_*, fbclid, gclid… from addresses before they load"),
+    def("browser.adblock", Kind::Bool, "true", "block ads and trackers", "Brave's filter engine on the lists below; their requests never load and their boxes hide"),
+    def("browser.blocklists", Kind::Text, "https://easylist.to/easylist/easylist.txt, https://easylist.to/easylist/easyprivacy.txt, https://ublockorigin.github.io/uAssets/filters/filters.txt, https://ublockorigin.github.io/uAssets/filters/privacy.txt", "filter lists", "uBlock / EasyList lists, comma separated: https:// addresses (refreshed every 4 days) or files"),
+    def("browser.gpc", Kind::Bool, "true", "Global Privacy Control", "tells sites not to sell or share your data; new tabs"),
+    def("browser.webrtc", Kind::Bool, "false", "WebRTC", "calls in pages; off keeps your local IP address from leaking"),
+    def("browser.javascript", Kind::Bool, "true", "JavaScript", ""),
+    def("browser.camera", Kind::Bool, "false", "camera and microphone", "pages that ask get them; off: refused"),
+    def("browser.location", Kind::Bool, "false", "location", "pages that ask get it; off: refused"),
+    def("browser.notifications", Kind::Bool, "false", "notifications", "pages that ask may notify; off: refused"),
+    def("browser.popups", Kind::Bool, "false", "pop-ups", "pages open windows (as tabs) without a click"),
+    def("browser.autoplay", Kind::Bool, "false", "autoplay", "video and sound start without a click"),
+    def("browser.address_bar", Kind::Bool, "true", "search bar", "address and search in the top bar"),
+    def("browser.zoom", num(0.3, 3.0), "1", "page zoom", ""),
+    def("browser.font_size", num(8.0, 32.0), "16", "page text", "px, for pages that don't set it"),
+    def("browser.smooth_scroll", Kind::Bool, "true", "smooth scrolling", ""),
     def("share.import_rice", Kind::Text, "", "import a rice", "a folder or git URL with settings.lua, themes/*.txt, plugins/*.lua; Enter, type it, Enter imports (your own files are kept)"),
     def("share.import_theme", Kind::Text, "", "import a theme", "a palette .txt, an Omarchy colors.toml or theme folder; Enter, type the path, Enter imports and uses it"),
     def("share.import_vscode", Kind::Text, "~/.vscode/extensions", "import from VS Code", "its colour themes (as vscode-<name>), snippets, and extensions matched to language servers and Neovim plugins; VSCodium's and Cursor's too; Enter, Enter imports"),
@@ -265,6 +310,21 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "l", "launch"),
     ("alt+shift", "r", "test"),
     ("", "f8", "next_failure"),
+    ("alt+shift", "m", "browser"),
+    ("ctrl", "l", "web_address"),
+    ("ctrl", "t", "web_new_tab"),
+    ("ctrl", "w", "web_close_tab"),
+    ("ctrl", "tab", "web_next_tab"),
+    ("ctrl+shift", "iso_left_tab", "web_prev_tab"),
+    ("ctrl", "r", "web_reload"),
+    ("ctrl", "bracketleft", "web_back"),
+    ("ctrl", "bracketright", "web_forward"),
+    ("ctrl", "equal", "web_zoom_in"),
+    ("ctrl+shift", "plus", "web_zoom_in"),
+    ("ctrl", "kp_add", "web_zoom_in"),
+    ("ctrl", "minus", "web_zoom_out"),
+    ("ctrl", "kp_subtract", "web_zoom_out"),
+    ("ctrl", "0", "web_zoom_reset"),
     ("", "f5", "debug_start"),
     ("shift", "f5", "debug_stop"),
     ("", "f9", "breakpoint"),
@@ -286,7 +346,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "none",
+    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -302,13 +362,17 @@ pub struct Settings {
     /// Keys set in `vvim.lua`: shown locked on the settings page.
     pub locked: BTreeSet<&'static str>,
     pub binds: Vec<Bind>,
+    /// The keybinds section's choices, `["bind.<action>"] = "alt+p"` in state.lua ("": unbound).
+    rebinds: BTreeMap<String, String>,
+    /// Actions bound in vvim.lua (`vvim.bind`, `bind.<action>`): locked on the keybinds section.
+    pub bind_locked: BTreeSet<String>,
 }
 
 impl Default for Settings {
     fn default() -> Settings {
         let values = DEFS.iter().map(|d| (d.key, parse(d, d.default).expect("defaults are valid"))).collect();
         let binds = DEFAULT_BINDS.iter().map(|&(m, k, a)| Bind { mods: m.into(), key: k.into(), action: a.into() }).collect();
-        Settings { values, state: BTreeMap::new(), locked: BTreeSet::new(), binds }
+        Settings { values, state: BTreeMap::new(), locked: BTreeSet::new(), binds, rebinds: BTreeMap::new(), bind_locked: BTreeSet::new() }
     }
 }
 
@@ -457,6 +521,20 @@ impl Settings {
             }
             for (key, value) in entries {
                 let file = if lock { "vvim.lua" } else { "state.lua" };
+                if let Some(action) = key.strip_prefix("bind.") {
+                    match as_text(&value).filter(|c| known_action(action) && (c.is_empty() || split_combo(c).is_some())) {
+                        Some(combo) => {
+                            rebind(&mut s.binds, action, &combo);
+                            if lock {
+                                s.bind_locked.insert(action.to_string());
+                            } else {
+                                s.rebinds.insert(action.to_string(), combo);
+                            }
+                        }
+                        None => errors.push(format!("{file}: {key} = {value}: needs a known action and keys like \"alt+p\"")),
+                    }
+                    continue;
+                }
                 let Some(d) = DEFS.iter().find(|d| d.key == key) else {
                     errors.push(format!("{file}: unknown setting {key}"));
                     continue;
@@ -486,6 +564,7 @@ impl Settings {
                 continue;
             }
             let mods = normal_mods(&mods);
+            s.bind_locked.insert(action.clone());
             s.binds.retain(|old| !(old.mods == mods && old.key == key));
             s.binds.push(Bind { mods, key, action });
         }
@@ -578,7 +657,31 @@ impl Settings {
         let value = parse(d, &text)?;
         self.values.insert(d.key, value.clone());
         self.state.insert(d.key, value);
-        Some(lua_table("-- Written by VVIM (settings page and toggles). vvim.lua wins over this file.", self.state.iter().map(|(k, v)| (*k, v))))
+        Some(self.state_text())
+    }
+
+    fn state_text(&self) -> String {
+        let binds: Vec<(String, Val)> = self.rebinds.iter().map(|(a, c)| (format!("bind.{a}"), Val::Text(c.clone()))).collect();
+        lua_table("-- Written by VVIM (settings page and toggles). vvim.lua wins over this file.", self.state.iter().map(|(k, v)| (*k, v)).chain(binds.iter().map(|(k, v)| (k.as_str(), v))))
+    }
+
+    /// The keybinds section: `action` on `combo` alone (`""`: no keys); whoever had `combo`
+    /// loses it. Returns state.lua's new text, or `None` when vvim.lua binds `action`.
+    pub fn rebind(&mut self, action: &str, combo: &str) -> Option<String> {
+        if self.bind_locked.contains(action) || !known_action(action) || !(combo.is_empty() || split_combo(combo).is_some()) {
+            return None;
+        }
+        for c in self.rebinds.values_mut().filter(|c| c.as_str() == combo) {
+            c.clear();
+        }
+        rebind(&mut self.binds, action, combo);
+        self.rebinds.insert(action.to_string(), combo.to_string());
+        Some(self.state_text())
+    }
+
+    /// The keys `action` is on, as `mods+key` (the first, when several).
+    pub fn combo_of(&self, action: &str) -> Option<String> {
+        self.binds.iter().find(|b| b.action == action).map(|b| if b.mods.is_empty() { b.key.clone() } else { format!("{}+{}", b.mods, b.key) })
     }
 
     /// A rice's `settings.lua`: what the user chose (state.lua and vvim.lua), in state.lua's form.
@@ -612,6 +715,25 @@ fn kind_name(kind: Kind) -> String {
         Kind::Bool => "true/false".into(),
         Kind::Choice(o) => format!("choice ({})", o.join(", ")),
         Kind::Color => "#rrggbb colour".into(),
+    }
+}
+
+/// `"ctrl+shift+tab"` → (`ctrl+shift`, `tab`); `None` for keys a bind can't take: VVIM's binds
+/// need Alt, Ctrl or Super, or an F key, so typing keeps its keys.
+pub fn split_combo(combo: &str) -> Option<(String, String)> {
+    let combo = combo.trim().to_lowercase();
+    let (mods, key) = combo.rsplit_once('+').unwrap_or(("", combo.as_str()));
+    let mods = normal_mods(mods);
+    let held = mods.split('+').any(|m| ["alt", "ctrl", "super"].contains(&m));
+    (!key.is_empty() && (held || crate::keys::is_function(key))).then(|| (mods, key.to_string()))
+}
+
+/// `action` on `combo` only, taking it from whoever had it.
+fn rebind(binds: &mut Vec<Bind>, action: &str, combo: &str) {
+    binds.retain(|b| b.action != action);
+    if let Some((mods, key)) = split_combo(combo) {
+        binds.retain(|b| !(b.mods == mods && b.key == key));
+        binds.push(Bind { mods, key, action: action.to_string() });
     }
 }
 
@@ -714,6 +836,24 @@ mod tests {
     }
 
     #[test]
+    fn the_keybinds_section_moves_keys_and_saves_them() {
+        let mut s = Settings::default();
+        let holder = s.action("alt", "p").unwrap().to_string();
+        let text = s.rebind("zen", "alt+p").unwrap();
+        assert_eq!(s.action("alt", "p"), Some("zen"));
+        assert_ne!(s.combo_of(&holder).as_deref(), Some("alt+p"), "the old holder loses the keys");
+        assert!(text.contains("[\"bind.zen\"] = \"alt+p\""));
+        assert!(s.rebind("zen", "shift+a").is_none() && s.rebind("zen", "q").is_none(), "typing keeps its keys");
+        assert!(s.rebind("zen", "f4").is_some());
+        let (again, errors) = Settings::load(&map(vec![("state", map(vec![("bind.zen", "alt+p".into())]))]));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(again.action("alt", "p"), Some("zen"));
+        let (mut locked, _) = Settings::load(&map(vec![("config", map(vec![("bind", map(vec![("zen", "alt+z".into())]))]))]));
+        assert_eq!(locked.action("alt", "z"), Some("zen"));
+        assert!(locked.rebind("zen", "alt+y").is_none(), "vvim.lua's binds are locked");
+    }
+
+    #[test]
     fn state_keeps_earlier_choices_and_respects_locks() {
         let read = map(vec![("state", map(vec![("layout", "columns".into())])), ("config", map(vec![("tiles", map(vec![("gap", 3.into())]))]))]);
         let (mut s, _) = Settings::load(&read);
@@ -754,8 +894,9 @@ mod tests {
         for d in DEFS {
             assert!(s.values.contains_key(d.key), "{}", d.key);
         }
-        for (_, _, a) in DEFAULT_BINDS {
+        for (i, (m, k, a)) in DEFAULT_BINDS.iter().enumerate() {
             assert!(known_action(a), "{a}");
+            assert!(!DEFAULT_BINDS[..i].iter().any(|(m2, k2, _)| m2 == m && k2 == k), "{m}+{k} is bound twice");
         }
         assert!(!known_action("workspace_11") && !known_action("explode"));
     }

@@ -1,5 +1,33 @@
 # Changelog
 
+## VVIM 0.7.0-alpha.28 (2026-11-12): hide the browser's tabs
+
+- **Fixed: Alt+B (and the top bar's tree button) didn't hide the tab list in browser mode.** It now shows and hides the tabs; the page takes the room. The file tree keeps its own shown/hidden state for when you leave browser mode.
+
+## VVIM 0.7.0-alpha.27 (2026-11-12): browser keys, zoom, last tile keeps VVIM open
+
+- **Fixed: Ctrl+W didn't close a tab** while the search bar was waiting for input (every new tab, by default). The browser's keys now come first there too; Ctrl+Backspace deletes a word in the search bar.
+- **New: page zoom**: Ctrl+= (or Ctrl+Shift++, Ctrl+keypad +) zooms in, Ctrl+- out, Ctrl+0 back to the page-zoom setting. Rebindable in Settings › keybinds.
+- **Changed: the top bar always shows in browser mode**, since the search bar is there, even if you hid it (or use zen mode); leaving browser mode hides it again.
+- **Changed: Alt+W on the last tile** shows the welcome page instead of quitting VVIM (unsaved changes stay in their hidden buffer; quitting still asks). Alt+Esc quits.
+- **YouTube** says the browser can't play its videos without the codecs: VVIM now says so when browser mode opens without them (`sudo pacman -S gst-plugins-bad gst-libav`), and installing the browser plugin installs them.
+
+## VVIM 0.7.0-alpha.26 (2026-11-12): browser crash fixed, settings scrollbar
+
+- **Fixed: VVIM crashed when browser mode opened** (Alt+Shift+M). Pages now open; the tab list shows their titles and the search bar their address.
+- **Fixed: tracking removal and the HTTPS upgrade could replace a page with one of its embedded frames.** Only links you click in the page itself, and addresses you type, are cleaned and upgraded; embedded frames load as the site made them.
+- **New: a scrollbar on the settings page** when a section has more rows than fit (plugins, keybinds…), showing where you are in the list.
+
+## VVIM 0.7.0-alpha.25 (2026-11-12): keybinds in settings, browser plugin (preview), lazy-load
+
+- **New: keybinds in settings** (Settings › keybinds). One row per action with its keys. Enter or a click asks **change** or **cancel**; after change, press the keys (hold Alt, Ctrl or Super, or use an F key). The window shows what you pressed and which action had those keys before; nothing changes until **done** (or Return), and **cancel** (or Esc) leaves it as it was. Saved to `state.lua`; `vvim.bind` and `bind = { … }` in `vvim.lua` still win and lock their rows.
+- **New: run the first-start setup again** from settings (F2 switches between the setup and all settings), or with the `setup` action. Nothing needs reinstalling.
+- **New, preview: the browser plugin** (Settings › plugins › browser, also on the setup's plugins page). Off by default; turning it on installs WebKitGTK in a terminal tile if it is missing. **Alt+Shift+M** switches browser mode: tabs in the tree's place, back / forward / reload and a search bar in the top bar, Vim keys off until you leave it (Alt keys keep working). Ctrl+L search bar, Ctrl+T / Ctrl+W new / close tab, Ctrl+Tab / Ctrl+Shift+Tab next / previous, Ctrl+R reload, Ctrl+[ / Ctrl+] back / forward. Alt+, in browser mode opens the browser's own settings (general, search, privacy, permissions, look).
+  - Privacy by default, after LibreWolf and Brave: private mode (nothing kept on disk), ads and trackers blocked with Brave's filter engine on EasyList, EasyPrivacy and uBlock's lists, third-party cookies off, tracking prevention, http:// upgraded to https://, tracking parameters (utm_*, fbclid, gclid…) removed from addresses, Global Privacy Control, WebRTC off; camera, microphone, location and notifications refused unless turned on. Downloads go to ~/Downloads and never overwrite a file.
+  - Browser extensions can't be installed yet: WebKitGTK doesn't support them.
+- **New: lazy-load** (Settings › plugins, on by default, 30 idle minutes). The browser's pages close after that long out of browser mode (tabs stay and reload when you come back), and a notebook kernel stops after that long with nothing run (the next run starts a fresh one; its variables are gone).
+- **Fixed:** Alt+W closes the tile again; an earlier draft had taken it for the browser.
+
 ## VVIM 0.7.0-alpha.24 (2026-11-12): the plugin search has its own box
 
 - **Changed: plugin search is separate from the settings search.** The plugins section has its own search box at the bottom (↓ from the last row, or click it). It lists your installed plugins that match, then GitHub's. The settings search at the top left searches settings only and never asks GitHub. ↑ leaves the box, Enter jumps to the results.

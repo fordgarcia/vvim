@@ -15,5 +15,7 @@ libc = "0.2"
 gtk4 = { version = "0.11.5", features = ["v4_12"] }
 pangocairo = "0.22.9"
 rmpv = "1.3.1"
+# Brave's filter engine: uBlock/EasyList lists → WebKit content-blocker rules for the browser.
+adblock = { version = "0.13.5", features = ["content-blocking"] }
 # Same version gtk4 uses; adds PNG output for VVIM_SCRIPT snapshots.
 cairo-rs = { version = "0.22.9", features = ["png"] }

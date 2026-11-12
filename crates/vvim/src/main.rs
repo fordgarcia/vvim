@@ -3,6 +3,8 @@
 //! out as tiles (`vvim_core::layout`), draws them (design 004) and owns the Alt keys.
 //! Arguments go to Neovim unchanged (`vvim file.py`, `vvim --clean`).
 
+mod blocklist;
+mod browser;
 mod chrome;
 mod debug;
 mod keys;
@@ -158,6 +160,7 @@ struct App {
     /// `window.opaque` as last told to the compositor.
     opaque_told: Option<bool>,
     tree: tree::Tree,
+    browser: browser::Browser,
     /// `None` until settings arrive (then `tree.open`); toggled by Alt+B.
     tree_open: Option<bool>,
     /// Keys go to the tree, not Neovim.
@@ -200,6 +203,8 @@ enum RunEvent {
 
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    /// Where the browser's pages go (the tiles' area), read while GTK lays the overlay out.
+    static WEB_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 1, 1)) };
 }
 
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -273,12 +278,17 @@ impl App {
     }
 
     fn top_h(&self) -> f64 {
-        if self.settings.flag("topbar.show") && !self.zen() { self.settings.num("topbar.height") } else { 0.0 }
+        if self.topbar_shown() { self.settings.num("topbar.height") } else { 0.0 }
+    }
+
+    /// Browser mode always shows it (its search bar is there); leaving it, the setting rules again.
+    fn topbar_shown(&self) -> bool {
+        self.browser.on || self.settings.flag("topbar.show") && !self.zen()
     }
 
     /// The tree shows when open, unless this workspace has no folder yet.
     fn tree_shown(&self) -> bool {
-        self.tree_open.unwrap_or(false) && !self.nofolder && !self.zen()
+        (if self.browser.on { self.browser.tabs_shown } else { self.tree_open.unwrap_or(false) && !self.nofolder }) && !self.zen()
     }
 
     /// Left of the tiles: the tree panel and its 1px line.
@@ -408,6 +418,11 @@ impl App {
     }
 
     fn apply_settings(&mut self, mut new: Settings) {
+        self.browser.apply(&new);
+        if !new.flag("plugins.browser") {
+            self.browser.hide();
+            self.browser.unload();
+        }
         let themes_dir = self.vvim_lua.with_file_name("themes");
         let roles = themes::load(new.text("theme"), &themes_dir).unwrap_or_else(|e| {
             self.notice = Some(e);
@@ -730,7 +745,8 @@ impl App {
                 "nvim_exec_lua",
                 vec![
                     "local tiles = vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == '' end, vim.api.nvim_tabpage_list_wins(0))
-                     if #tiles > 1 then vim.cmd.close() elseif #vim.api.nvim_list_tabpages() > 1 then vim.cmd('confirm quit') else require('vvim').notify('quit') end"
+                     if #tiles > 1 then vim.cmd.close() elseif #vim.api.nvim_list_tabpages() > 1 then vim.cmd('confirm quit')
+                     elseif vim.api.nvim_buf_get_name(0) ~= '' or vim.bo.modified or vim.bo.buftype ~= '' or vim.api.nvim_buf_line_count(0) > 1 then vim.cmd.enew() end"
                         .into(),
                     Value::Array(vec![]),
                 ],
@@ -861,6 +877,11 @@ impl App {
                     }
                 }
             },
+            "toggle_tree" if self.browser.on => {
+                // Browser mode: the tabs, in the tree's place.
+                self.browser.tabs_shown = !self.browser.tabs_shown;
+                self.relayout();
+            }
             "toggle_tree" => {
                 // Alt+B: hidden → shown and focused; shown, tiles focused → focus it; focused → hide.
                 match (self.tree_shown(), self.tree_focus) {
@@ -878,9 +899,39 @@ impl App {
                 self.save_state("tree.open", Val::Bool(self.tree_shown()));
                 self.relayout();
             }
-            "settings" => {
+            "settings" | "setup" => {
                 let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
-                self.popup = Some(popup::Popup::Settings(popup::SettingsPage::new(themes, self.plugins.clone())));
+                let page = match action {
+                    "setup" => popup::SettingsPage::setup(themes, self.plugins.clone()),
+                    _ if self.browser.on => popup::SettingsPage::web(themes, self.plugins.clone()),
+                    _ => popup::SettingsPage::new(themes, self.plugins.clone()),
+                };
+                self.popup = Some(popup::Popup::Settings(page));
+                self.area.queue_draw();
+            }
+            "browser" => self.toggle_browser(),
+            a if a.starts_with("web_") && self.browser.on => {
+                let (b, s) = (&mut self.browser, &self.settings);
+                let n = b.tabs.len().max(1);
+                match a {
+                    "web_address" => b.address = Some(String::new()),
+                    "web_new_tab" => b.new_tab(s),
+                    "web_close_tab" => b.close(s, b.current),
+                    "web_next_tab" => b.select(s, (b.current + 1) % n),
+                    "web_prev_tab" => b.select(s, (b.current + n - 1) % n),
+                    "web_reload" => b.reload(),
+                    "web_back" => b.back(),
+                    "web_forward" => b.forward(),
+                    "web_zoom_in" | "web_zoom_out" | "web_zoom_reset" => {
+                        let zoom = b.zoom(match a {
+                            "web_zoom_in" => Some(0.1),
+                            "web_zoom_out" => Some(-0.1),
+                            _ => None,
+                        }, s);
+                        self.notice = zoom.map(|z| format!("zoom {:.0}%", z * 100.0));
+                    }
+                    _ => {}
+                }
                 self.area.queue_draw();
             }
             _ => {
@@ -905,13 +956,16 @@ impl App {
     }
 
     fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        if self.browser.on {
+            return self.web_key(key, state);
+        }
         if self.popup.is_some() {
             return self.popup_key(key, state);
         }
         let mods = keys::mods(state);
         let name = keys::name(key);
         if (!mods.is_empty() || keys::is_function(&name))
-            && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
+            && let Some(action) = self.settings.action(&mods, &name).filter(|a| !a.starts_with("web_")).map(str::to_string)
         {
             self.action(&action);
             return true;
@@ -927,6 +981,75 @@ impl App {
         }
         self.rpc.call("nvim_input", vec![input.into()]);
         true
+    }
+
+    /// Browser mode's keys: popups, the search bar, then Alt binds and the browser's own;
+    /// the rest go to the page (`false`), never to Neovim: Vim keys are off.
+    fn web_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        if self.popup.is_some() {
+            return self.popup_key(key, state);
+        }
+        let mods = keys::mods(state);
+        let name = keys::name(key);
+        let action = self.settings.action(&mods, &name).filter(|a| a.starts_with("web_") || mods.contains("alt")).map(str::to_string);
+        // The browser's keys win over the search bar's editing (Ctrl+W closes the tab, as in browsers).
+        if let Some(text) = self.browser.address.as_mut().filter(|_| action.is_none()) {
+            let done = match key {
+                gdk::Key::Return | gdk::Key::KP_Enter => Some(true),
+                gdk::Key::Escape => Some(false),
+                _ => None,
+            };
+            let typed = done.is_none() && popup::edit_query(text, key, state);
+            if let Some(go) = done {
+                let text = self.browser.address.take().unwrap_or_default();
+                if go {
+                    self.browser.go(&self.settings, &text);
+                } else {
+                    self.browser.select(&self.settings, self.browser.current);
+                }
+            }
+            if done.is_some() || typed {
+                self.area.queue_draw();
+                return true;
+            }
+        }
+        if let Some(action) = action {
+            self.action(&action);
+            return true;
+        }
+        false
+    }
+
+    /// Alt+W: browser mode on or off; the plugin is turned on and installed first.
+    fn toggle_browser(&mut self) {
+        if self.browser.on {
+            self.browser.hide();
+        } else if !self.settings.flag("plugins.browser") {
+            self.notice = Some("the browser is a plugin: turn it on in Settings › plugins › browser".into());
+        } else if !self.browser.show(&self.settings) {
+            self.install_browser();
+        } else if !Path::new("/usr/lib/gstreamer-1.0/libgstlibav.so").exists() {
+            // shortcut: Arch's path; other distros only miss this hint.
+            self.notice = Some("videos (YouTube) need codecs: sudo pacman -S gst-plugins-bad gst-libav".into());
+        }
+        if !self.browser.on {
+            self.area.grab_focus();
+        }
+        self.relayout();
+    }
+
+    /// WebKitGTK, in a terminal tile (sudo asks there); Alt+W works once it is done.
+    fn install_browser(&mut self) {
+        if browser::available() {
+            return;
+        }
+        if vvim_core::run::on_path("pacman") {
+            // The GStreamer plugins play video and sound in pages (YouTube needs gst-libav).
+            self.rpc.command("botright split | terminal sudo pacman -S --needed webkitgtk-6.0 gst-plugins-good gst-plugins-bad gst-libav");
+            self.notice = Some("installing WebKitGTK for the browser · Alt+W when it is done".into());
+        } else {
+            self.notice = Some("the browser needs WebKitGTK 6.0: install it (webkitgtk-6.0, libwebkitgtk-6.0-4…) with your package manager".into());
+        }
     }
 
     /// Where a grid's top-left goes, in window px (`None`: not shown).
@@ -1014,7 +1137,8 @@ impl App {
         let project = Path::new(&self.cwd).file_name().and_then(|n| n.to_str()).unwrap_or("");
         let mode = match self.popup {
             Some(popup::Popup::Files(_) | popup::Popup::Keys(_) | popup::Popup::Folder(_)) => "picker",
-            Some(popup::Popup::Settings(_)) => "settings",
+            Some(popup::Popup::Settings(_) | popup::Popup::Rebind(_)) => "settings",
+            _ if self.browser.on => "browser",
             _ if self.screen.mode == "normal" && b.nb.as_ref().is_some_and(|nb| nb.cell_mode) => "cell",
             _ => self.screen.mode.as_str(),
         };
@@ -1160,15 +1284,23 @@ impl App {
         }
 
         let mut hits = tile_hits;
-        if s.flag("topbar.show") && !self.zen() {
+        if self.topbar_shown() {
             let names: Vec<String> = self.workspaces.iter().map(|ws| self.tab_names.iter().find(|t| t.0 == ws.tab).map_or_else(String::new, |t| t.1.clone())).collect();
             let order: Vec<String> = self.tab_names.iter().map(|t| t.1.clone()).collect();
             let current = self.tab_names.iter().position(|t| t.0 == self.ws().tab).unwrap_or(self.current);
             let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
             let names = if order.is_empty() { &names } else { &order };
-            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown() }, w));
+            let tab = self.browser.tab();
+            let address = (self.browser.on && s.flag("browser.address_bar")).then(|| chrome::Address {
+                text: self.browser.address.as_deref().unwrap_or_else(|| tab.map_or("", |t| t.uri.as_str())),
+                editing: self.browser.address.is_some(),
+                progress: tab.map_or(0.0, |t| t.progress),
+            });
+            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown(), address }, w));
         }
-        if let Some(r) = self.tree_area() {
+        if let Some(r) = self.tree_area().filter(|_| self.browser.on) {
+            hits.extend(browser::draw_tabs(cr, s, &self.browser, r).into_iter().map(|(r, h)| (r, chrome::Hit::Web(h))));
+        } else if let Some(r) = self.tree_area() {
             let rows = tree::draw(cr, s, &self.tree, r, self.tree_focus);
             hits.extend(rows.into_iter().map(|(r, h)| (r, chrome::Hit::Tree(h))));
         }
@@ -1205,6 +1337,23 @@ impl App {
         }
         self.hits = hits;
         self.draw_popup(cr);
+        self.place_pages();
+    }
+
+    /// The browser's pages over the tiles' area, hidden under a popup (VVIM draws those).
+    fn place_pages(&self) {
+        let r = self.tiles_area();
+        let rect = (r.x as i32, r.y as i32, r.w as i32, r.h as i32);
+        let shown = self.browser.on && self.popup.is_none();
+        if WEB_RECT.get() != rect || self.browser.host.is_visible() != shown {
+            WEB_RECT.set(rect);
+            let host = self.browser.host.clone();
+            // Not while GTK is drawing.
+            glib::idle_add_local_once(move || {
+                host.set_visible(shown);
+                host.queue_resize();
+            });
+        }
     }
 
     fn snapshot(&mut self, path: &str) -> Result<(), String> {
@@ -1365,11 +1514,21 @@ impl App {
             Some(popup::Popup::Menu(m)) => m.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Tests) => self.tests.as_mut().map_or_else(Vec::new, |t| t.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect()),
             Some(popup::Popup::Unsaved(u)) => u.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
+            Some(popup::Popup::Rebind(r)) => {
+                r.page.draw(cr, &s, dim, frame);
+                r.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect()
+            }
             None => Vec::new(),
         };
     }
 
     fn popup_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        // Keys being set are the keys pressed, binds and Esc included.
+        if let Some(popup::Popup::Rebind(r)) = &mut self.popup {
+            let step = r.key(key, state);
+            self.rebind_step(step);
+            return true;
+        }
         // Esc while typing a setting's value cancels the typing, not the page.
         let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.editing.is_some());
         if key == gdk::Key::Escape && !typing {
@@ -1397,11 +1556,33 @@ impl App {
             Some(popup::Popup::Themes(t)) => t.key(key, state),
             Some(popup::Popup::Tests) => self.tests.as_mut().map_or(popup::Outcome::Close, |t| t.key(key, state)),
             Some(popup::Popup::Unsaved(_)) => popup::Unsaved::key(key),
-            None => popup::Outcome::Keep,
+            Some(popup::Popup::Rebind(_)) | None => popup::Outcome::Keep,
         };
         self.outcome(outcome);
         self.plugin_search();
         true
+    }
+
+    /// The keybinds dialog's answer: back to the settings page, keys saved on done.
+    fn rebind_step(&mut self, step: popup::RebindStep) {
+        if let popup::RebindStep::Keep = step {
+            self.area.queue_draw();
+            return;
+        }
+        let Some(popup::Popup::Rebind(r)) = self.popup.take() else { return };
+        if let popup::RebindStep::Done(combo) = step {
+            match self.settings.rebind(r.action, &combo) {
+                Some(text) => {
+                    self.notice = Some(match self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+                        Ok(()) => "keys saved to state.lua".into(),
+                        Err(e) => format!("vvim: cannot save {}: {e}", self.state_file.display()),
+                    });
+                }
+                None => self.notice = Some(format!("{}: bound in vvim.lua, locked here", r.action)),
+            }
+        }
+        self.popup = Some(popup::Popup::Settings(*r.page));
+        self.area.queue_draw();
     }
 
     /// Typing in the plugins section's search box also searches GitHub (Lua repos by name,
@@ -1599,11 +1780,20 @@ impl App {
                     if value != Val::Bool(self.settings.flag(key)) {
                         self.action("toggle_omarchy");
                     }
+                } else if key == "plugins.browser" && value == Val::Bool(true) && !browser::available() {
+                    self.save_state(key, value);
+                    self.apply_settings(self.settings.clone());
+                    self.install_browser();
                 } else if self.save_state(key, value) {
                     self.notice = Some(if key == "plugins.off" { "saved to state.lua · restart VVIM to apply" } else { "saved to state.lua" }.into());
                     self.apply_settings(self.settings.clone());
                 } else {
                     self.notice = Some(format!("{key}: not a valid value"));
+                }
+            }
+            popup::Outcome::Rebind(action) => {
+                if let Some(popup::Popup::Settings(page)) = self.popup.take() {
+                    self.popup = Some(popup::Popup::Rebind(popup::Rebind::new(page, action)));
                 }
             }
             popup::Outcome::RunAgain => self.start_run(),
@@ -2107,6 +2297,13 @@ impl App {
             // Last match first: a row's control is listed after the row.
             let found = self.popup_hits.iter().rev().find(|(r, _)| inside(r)).copied();
             let hit = found.map(|(_, h)| h);
+            if let Some(popup::Popup::Rebind(r)) = &mut self.popup {
+                if let Some(PopupHit::Item(i)) = hit {
+                    let step = r.button(i);
+                    self.rebind_step(step);
+                }
+                return;
+            }
             let outcome = match (hit, &mut self.popup) {
                 (Some(PopupHit::Setting(h)), Some(popup::Popup::Settings(p))) => {
                     let r = found.map_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, |(r, _)| r);
@@ -2131,6 +2328,10 @@ impl App {
                 _ => popup::Outcome::Keep,
             };
             self.outcome(outcome);
+        } else if self.browser.on {
+            if let Some(hit) = chrome::hit_at(&self.hits, x, y) {
+                self.click(hit);
+            }
         } else if button == "right" && self.tree_area().is_some_and(|r| inside(&r)) {
             let path = match chrome::hit_at(&self.hits, x, y) {
                 Some(chrome::Hit::Tree(tree::Hit::Row(i))) => {
@@ -2298,6 +2499,7 @@ impl App {
             }
             chrome::Hit::Palette => self.action("toggle_omarchy"),
             chrome::Hit::Settings => self.action("settings"),
+            chrome::Hit::TreeToggle if self.browser.on => self.action("toggle_tree"),
             chrome::Hit::TreeToggle => {
                 self.tree_open = Some(!self.tree_shown());
                 self.tree_focus = self.tree_shown();
@@ -2312,6 +2514,19 @@ impl App {
             }
             chrome::Hit::Tree(tree::Hit::Button(b)) => self.tree_button(b),
             chrome::Hit::Debug(h) => self.debug_click(h),
+            chrome::Hit::Web(h) => {
+                let (b, s) = (&mut self.browser, &self.settings);
+                match h {
+                    browser::Hit::Tab(i) => b.select(s, i),
+                    browser::Hit::Close(i) => b.close(s, i),
+                    browser::Hit::New => b.new_tab(s),
+                    browser::Hit::Address => b.address = Some(String::new()),
+                    browser::Hit::Back => b.back(),
+                    browser::Hit::Forward => b.forward(),
+                    browser::Hit::Reload => b.reload(),
+                }
+                self.area.queue_draw();
+            }
         }
     }
 }
@@ -2543,6 +2758,19 @@ fn omarchy_colours() -> Option<(u32, u32)> {
     Some((get("foreground")?, get("background")?))
 }
 
+/// A page's news, delivered once VVIM is free (`browser::later`).
+fn browser_event(e: browser::Event) {
+    with(|a| {
+        match a.browser.event(&a.settings, e) {
+            Some(browser::Event::Open(uri)) => a.browser.open(&a.settings, &uri),
+            Some(browser::Event::Download(file)) => a.notice = Some(format!("downloading to {file}")),
+            Some(browser::Event::Notice(text)) => a.notice = Some(text),
+            _ => {}
+        }
+        a.area.queue_draw();
+    });
+}
+
 fn read_config(result: Result<Value, Value>) {
     with(|a| {
         match result {
@@ -2560,7 +2788,27 @@ fn read_config(result: Result<Value, Value>) {
 fn build(app: &gtk4::Application, args: &[String]) {
     let area = gtk4::DrawingArea::new();
     area.set_focusable(true);
-    let window = gtk4::ApplicationWindow::builder().application(app).title("VVIM").default_width(1440).default_height(900).child(&area).build();
+    let overlay = gtk4::Overlay::new();
+    overlay.set_child(Some(&area));
+    let web = gtk4::Stack::new();
+    web.set_visible(false);
+    overlay.add_overlay(&web);
+    overlay.connect_get_child_position(|_, _| {
+        let (x, y, w, h) = WEB_RECT.get();
+        Some(gdk::Rectangle::new(x, y, w, h))
+    });
+    // A click in a page leaves the search bar.
+    let page_click = gtk4::GestureClick::new();
+    page_click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    page_click.connect_pressed(|_, _, _, _| {
+        with(|a| {
+            if a.browser.address.take().is_some() {
+                a.area.queue_draw();
+            }
+        });
+    });
+    web.add_controller(page_click);
+    let window = gtk4::ApplicationWindow::builder().application(app).title("VVIM").default_width(1440).default_height(900).child(&overlay).build();
     // VVIM's own Neovim config unless the user picked another (`NVIM_APPNAME=nvim vvim`).
     let appname = std::env::var("NVIM_APPNAME").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "vvim".into());
     let config = xdg("XDG_CONFIG_HOME", ".config").join("vvim/vvim.lua");
@@ -2624,6 +2872,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
         _omarchy_watch: watch_omarchy(),
         opaque_told: None,
         tree: tree::Tree::default(),
+        browser: browser::Browser::new(web, state_file.with_file_name("tabs"), xdg("XDG_DATA_HOME", ".local/share").join("vvim/web"), xdg("XDG_CACHE_HOME", ".cache").join("vvim/web"), browser_event),
         tree_open: None,
         tree_focus: false,
         tree_scanned: Instant::now(),
@@ -2672,6 +2921,11 @@ fn build(app: &gtk4::Application, args: &[String]) {
     let keys = gtk4::EventControllerKey::new();
     keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.key(key, state)).unwrap_or(false)));
     area.add_controller(keys);
+    // Browser mode: VVIM's keys first (Alt binds, the search bar, popups), the rest to the page.
+    let web_keys = gtk4::EventControllerKey::new();
+    web_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    web_keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.browser.on && a.web_key(key, state)).unwrap_or(false)));
+    window.add_controller(web_keys);
     connect_mouse(&area);
     // Blink (design 004 §14: about 1 s, none with reduced motion) and the top bar's clock.
     glib::timeout_add_local(Duration::from_millis(530), || {
@@ -2693,7 +2947,12 @@ fn build(app: &gtk4::Application, args: &[String]) {
         glib::ControlFlow::Continue
     });
     glib::timeout_add_seconds_local(20, || {
-        with(|a| a.area.queue_draw());
+        with(|a| {
+            a.area.queue_draw();
+            if a.settings.flag("plugins.lazy_load") && a.browser.idle(Duration::from_secs_f64(a.settings.num("plugins.idle_minutes") * 60.0)) {
+                a.browser.unload();
+            }
+        });
         glib::ControlFlow::Continue
     });
     // Closing the window asks about unsaved files in VVIM's popup; Neovim's exit closes it.

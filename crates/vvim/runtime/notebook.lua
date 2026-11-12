@@ -403,6 +403,8 @@ local function start(book, python)
   end
   local partial = ""
   book.state = "starting"
+  book.used = vim.uv.now()
+  watch_idle()
   book.job = vim.fn.jobstart({ python, script, book.kernel, vim.fn.fnamemodify(book.path, ":p:h") }, {
     env = env,
     on_stdout = function(_, data)
@@ -411,6 +413,7 @@ local function start(book, python)
       for _, line in ipairs(data) do
         local ok, ev = pcall(vim.json.decode, line)
         if ok and type(ev) == "table" then
+          book.used = vim.uv.now()
           on_event(book, ev)
         end
       end
@@ -431,6 +434,32 @@ local function start(book, python)
     book.state = "off"
     vim.notify("vvim notebook: cannot run " .. python, vim.log.levels.ERROR)
   end
+end
+
+-- Lazy-load: a kernel with nothing run for plugins.idle_minutes stops (its variables go
+-- with it); the next run starts a fresh one, as the first did.
+local idle_timer
+local function watch_idle()
+  if idle_timer then
+    return
+  end
+  idle_timer = vim.uv.new_timer()
+  idle_timer:start(60000, 60000, vim.schedule_wrap(function()
+    if not setting("plugins.lazy_load", true) then
+      return
+    end
+    local minutes = setting("plugins.idle_minutes", 30)
+    for _, book in pairs(books) do
+      local running = false
+      for _, r in pairs(book.by_key) do
+        running = running or r.running ~= nil
+      end
+      if book.job and not running and vim.uv.now() - (book.used or 0) > minutes * 60000 then
+        vim.fn.jobstop(book.job)
+        vim.notify(("vvim notebook: kernel stopped after %d idle minutes (lazy-load); the next run starts a fresh one"):format(minutes))
+      end
+    end
+  end))
 end
 
 local function send(book, msg)
@@ -522,6 +551,7 @@ function M.run(buf, advance)
     local rec = c.rec
     rec.outputs, rec.count, rec.took, rec.running = {}, nil, nil, vim.uv.hrtime()
     local msg = { op = "execute", id = rec.key, code = source(lines, c) }
+    book.used = vim.uv.now()
     if book.job then
       send(book, msg)
     else

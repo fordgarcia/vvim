@@ -46,6 +46,8 @@ pub enum Outcome {
     OpenAt(PathBuf, u32),
     /// Tests popup: run the same tests again.
     TestAgain,
+    /// Settings page, keybinds section: change this action's keys.
+    Rebind(&'static str),
 }
 
 pub enum Popup {
@@ -59,6 +61,7 @@ pub enum Popup {
     /// Its data stays in `App::tests`, so F8 works after it closes.
     Tests,
     Unsaved(Unsaved),
+    Rebind(Rebind),
 }
 
 /// The code font at the interface size (output in popups).
@@ -194,6 +197,21 @@ pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Heade
 }
 
 /// A box titled on its top border, with an optional count on its bottom border.
+/// A thin bar along a list that holds more than it shows: the thumb is the shown part.
+pub(crate) fn scrollbar(cr: &Context, s: &Settings, track: Rect, top: usize, shown: usize, total: usize) {
+    if total <= shown || track.h <= 0.0 {
+        return;
+    }
+    rgb(cr, s.color("colors.box"));
+    cr.rectangle(track.x, track.y, track.w, track.h);
+    let _ = cr.fill();
+    let h = (track.h * shown as f64 / total as f64).clamp(16.0_f64.min(track.h), track.h);
+    let y = track.y + (track.h - h) * top.min(total - shown) as f64 / (total - shown) as f64;
+    rgb(cr, s.color("colors.bar_text"));
+    cr.rectangle(track.x, y, track.w, h);
+    let _ = cr.fill();
+}
+
 pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Option<&str>) {
     let layout = pangocairo::functions::create_layout(cr);
     let f = font(s, false);
@@ -228,15 +246,15 @@ fn search(cr: &Context, s: &Settings, r: Rect, query: &str, prompt_colour: u32) 
     let _ = cr.fill();
 }
 
-/// Typing into a query: printable keys, Backspace, Ctrl+U (clear), Ctrl+W (word).
-fn edit_query(query: &mut String, key: gdk::Key, state: gdk::ModifierType) -> bool {
+/// Typing into a query: printable keys, Backspace, Ctrl+U (clear), Ctrl+W or Ctrl+Backspace (word).
+pub fn edit_query(query: &mut String, key: gdk::Key, state: gdk::ModifierType) -> bool {
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
     match key {
-        gdk::Key::BackSpace => {
+        gdk::Key::BackSpace if !ctrl => {
             query.pop();
         }
         gdk::Key::u if ctrl => query.clear(),
-        gdk::Key::w if ctrl => {
+        gdk::Key::w | gdk::Key::BackSpace if ctrl => {
             let trimmed = query.trim_end().len();
             let cut = query[..trimmed].rfind([' ', '/', '.']).map_or(0, |i| i + 1);
             query.truncate(cut);
@@ -367,6 +385,19 @@ fn describe(action: &str) -> (&'static str, String) {
         "next_failure" => ("run", "go to the next failed test"),
         "keys" => ("view", "this list"),
         "settings" => ("view", "settings"),
+        "setup" => ("view", "first-start setup again"),
+        "browser" => ("browser", "browser mode on / off"),
+        "web_address" => ("browser", "type an address or a search"),
+        "web_new_tab" => ("browser", "new tab"),
+        "web_close_tab" => ("browser", "close tab"),
+        "web_next_tab" => ("browser", "next tab"),
+        "web_prev_tab" => ("browser", "previous tab"),
+        "web_reload" => ("browser", "reload"),
+        "web_back" => ("browser", "back"),
+        "web_forward" => ("browser", "forward"),
+        "web_zoom_in" => ("browser", "zoom in"),
+        "web_zoom_out" => ("browser", "zoom out"),
+        "web_zoom_reset" => ("browser", "zoom back to the page zoom setting"),
         "toggle_omarchy" => ("view", "follow Omarchy's theme"),
         "code_bigger" => ("view", "code size up"),
         "code_smaller" => ("view", "code size down"),
@@ -397,7 +428,7 @@ fn key_label(mods: &str, key: &str) -> String {
     if mods.is_empty() { key } else { format!("{}+{key}", mods.join("+")) }
 }
 
-const GROUPS: &[&str] = &["workspaces", "tiles", "files", "run", "code", "view", "other", "file tree", "mouse", "popups", "vim"];
+const GROUPS: &[&str] = &["workspaces", "tiles", "files", "run", "code", "view", "debug", "browser", "other", "file tree", "mouse", "popups", "vim"];
 
 impl Keys {
     pub fn new(s: &Settings) -> Keys {
@@ -472,7 +503,7 @@ impl Keys {
 
     pub fn draw(&self, cr: &Context, s: &Settings, dim: Rect, r: Rect) {
         let head = Header { tag: "keys", tag_colour: s.color("colors.keys_tag"), extra: &[], context: "VVIM's keys; Vim's own keys are Vim's", key: "Alt+K" };
-        let body = shell(cr, s, dim, r, &head, &[("rebind in vvim.lua:", "vvim.bind(mods, key, action)"), ("Esc", "close")]);
+        let body = shell(cr, s, dim, r, &head, &[("rebind:", "Settings › keybinds, or vvim.bind in vvim.lua"), ("Esc", "close")]);
         search(cr, s, Rect { h: 48.0, ..body }, &self.query, s.color("colors.keys_tag"));
         let list = Rect { y: body.y + 72.0, h: body.h - 72.0, ..body };
         let shown = self.shown();
@@ -1013,6 +1044,8 @@ pub struct SettingsPage {
     pub editing: Option<String>,
     /// The first-start window: its own sections (`settings::SETUP_SECTIONS`).
     pub setup: bool,
+    /// The browser's settings (`settings::WEB_SECTIONS`), opened in browser mode.
+    pub web: bool,
     /// Theme names ←/→ step through on the theme row.
     pub themes: Vec<String>,
     /// One row per lazy.nvim plugin, in the plugins section (`settings::plugin_def`).
@@ -1027,6 +1060,29 @@ pub struct SettingsPage {
     pub searched: String,
     /// Repos (`owner/name`) whose search spec file exists: their rows show on.
     pub added: std::collections::HashSet<String>,
+}
+
+/// One keybinds-section row per action (`bind.<action>`), its words from `describe`.
+fn bind_rows() -> &'static [&'static crate::settings::Def] {
+    static ROWS: std::sync::OnceLock<Vec<&'static crate::settings::Def>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        let workspaces = (1..=10).map(|n| format!("workspace_{n}"));
+        crate::settings::ACTIONS
+            .iter()
+            .filter(|a| **a != "none")
+            .map(|a| a.to_string())
+            .chain(workspaces)
+            .map(|a| {
+                let (group, mut words) = describe(&a);
+                if let Some(dir) = a.rsplit('_').next().filter(|d| ["left", "right", "up", "down"].contains(d)) {
+                    words = format!("{words} {dir}");
+                }
+                let key: &'static str = Box::leak(format!("bind.{a}").into_boxed_str());
+                let def = crate::settings::Def { key, kind: crate::settings::Kind::Text, default: "", label: Box::leak(words.into_boxed_str()), help: group };
+                &*Box::leak(Box::new(def))
+            })
+            .collect()
+    })
 }
 
 /// Width of the `◀` end of a `◀ value ▶` control.
@@ -1048,19 +1104,35 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, setup: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
     }
 
     pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
         SettingsPage { setup: true, ..SettingsPage::new(themes, plugins) }
     }
 
+    pub fn web(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
+        SettingsPage { web: true, ..SettingsPage::new(themes, plugins) }
+    }
+
     fn sections(&self) -> &'static [&'static str] {
-        if self.setup { crate::settings::SETUP_SECTIONS } else { crate::settings::SECTIONS }
+        if self.web {
+            crate::settings::WEB_SECTIONS
+        } else if self.setup {
+            crate::settings::SETUP_SECTIONS
+        } else {
+            crate::settings::SECTIONS
+        }
     }
 
     fn section_of(&self, key: &str) -> Option<&'static str> {
-        if self.setup { crate::settings::setup_section(key) } else { Some(crate::settings::section(key)) }
+        if self.web {
+            crate::settings::web_section(key)
+        } else if self.setup {
+            crate::settings::setup_section(key)
+        } else {
+            (!key.starts_with("browser.")).then(|| crate::settings::section(key))
+        }
     }
 
     /// The rows shown: the section's settings, or every match of the search.
@@ -1077,6 +1149,7 @@ impl SettingsPage {
         crate::settings::DEFS
             .iter()
             .chain(self.plugins.iter().copied())
+            .chain(bind_rows().iter().copied())
             .filter(|d| self.section_of(d.key).is_some_and(|sec| if q.is_empty() { sec == here } else { found(d) }))
             .collect()
     }
@@ -1088,7 +1161,7 @@ impl SettingsPage {
 
     /// A plugin row's value is in `plugins.off`, so that row locks with it.
     fn locked(s: &Settings, d: &crate::settings::Def) -> bool {
-        s.locked.contains(d.key) || d.key.starts_with("plugin:") && s.locked.contains("plugins.off")
+        s.locked.contains(d.key) || d.key.starts_with("plugin:") && s.locked.contains("plugins.off") || d.key.strip_prefix("bind.").is_some_and(|a| s.bind_locked.contains(a))
     }
 
     fn on(&self, s: &Settings, d: &crate::settings::Def) -> bool {
@@ -1100,7 +1173,7 @@ impl SettingsPage {
 
     fn change(&self, s: &Settings, d: &crate::settings::Def, delta: f64) -> Outcome {
         use crate::settings::{Kind, Val};
-        if Self::locked(s, d) {
+        if Self::locked(s, d) || d.key.starts_with("bind.") {
             return Outcome::Keep;
         }
         if let Some(name) = d.key.strip_prefix("plugin:") {
@@ -1136,6 +1209,9 @@ impl SettingsPage {
     }
 
     fn current(s: &Settings, d: &crate::settings::Def) -> String {
+        if let Some(action) = d.key.strip_prefix("bind.") {
+            return s.combo_of(action).and_then(|c| crate::settings::split_combo(&c)).map_or_else(|| "none".into(), |(m, k)| key_label(&m, &k));
+        }
         match d.kind {
             crate::settings::Kind::Color => format!("#{:06x}", s.color(d.key)),
             _ => s.text(d.key).to_string(),
@@ -1192,9 +1268,19 @@ impl SettingsPage {
                 self.selected = 0;
                 self.top = 0;
             }
+            gdk::Key::F2 if !self.web => {
+                self.setup = !self.setup;
+                self.section = 0;
+                self.query.clear();
+                self.plugin_query.clear();
+                self.plugin_focus = false;
+                self.selected = 0;
+                self.top = 0;
+            }
             gdk::Key::Left | gdk::Key::Right => return row.map_or(Outcome::Keep, |d| self.change(s, d, if key == gdk::Key::Left { -1.0 } else { 1.0 })),
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if self.query.is_empty() || key != gdk::Key::space => match row {
                 Some(d) if Self::locked(s, d) => {}
+                Some(d) if d.key.starts_with("bind.") => return Outcome::Rebind(&d.key[5..]),
                 Some(d) if matches!(d.kind, Kind::Text | Kind::Color) && !(d.key == "theme" && !self.themes.is_empty()) => self.editing = Some(Self::current(s, d)),
                 Some(d) => return self.change(s, d, 1.0),
                 None => {}
@@ -1234,6 +1320,7 @@ impl SettingsPage {
                 let Some(d) = self.rows().get(i).copied() else { return Outcome::Keep };
                 match d.kind {
                     _ if Self::locked(s, d) => Outcome::Keep,
+                    _ if d.key.starts_with("bind.") => Outcome::Rebind(&d.key[5..]),
                     Kind::Number { min, max } => {
                         let st = step(min, max);
                         let v = snap(min + (at / w).clamp(0.0, 1.0) * (max - min), st);
@@ -1254,11 +1341,16 @@ impl SettingsPage {
     pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, SettingsHit)> {
         use crate::settings::Kind;
         let accent = s.color("colors.tools");
-        let (setup, sections) = (self.setup, self.sections());
+        let (setup, web, sections) = (self.setup, self.web, self.sections());
         let title = if self.query.is_empty() { sections[self.section].to_string() } else { "search".to_string() };
         let version = concat!("VVIM ", env!("CARGO_PKG_VERSION"));
-        let head = Header { tag: if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context: &title, key: version };
-        let body = shell(cr, s, dim, r, &head, &[("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Tab", "next section"), ("Esc", if setup { "done · skip" } else { "close" })]);
+        let head = Header { tag: if web { "browser" } else if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context: &title, key: version };
+        let mut hints = vec![("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Tab", "next section")];
+        if !web {
+            hints.push(("F2", if setup { "settings" } else { "setup again" }));
+        }
+        hints.push(("Esc", if setup { "done" } else { "close" }));
+        let body = shell(cr, s, dim, r, &head, &hints);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
         let left_w = (body.w * 0.26).clamp(200.0, 320.0);
@@ -1275,7 +1367,7 @@ impl SettingsPage {
         }
         let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
         let row_h = 32.0;
-        boxed(cr, s, list, if setup { "make it yours" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
+        boxed(cr, s, list, if setup { "make it yours" } else if web { "browser" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
         for (i, name) in sections.iter().enumerate() {
             let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + i as f64 * row_h, w: list.w - 16.0, h: row_h };
             if i == self.section && self.query.is_empty() {
@@ -1314,6 +1406,7 @@ impl SettingsPage {
         } else if self.selected >= self.top + fit {
             self.top = self.selected + 1 - fit;
         }
+        scrollbar(cr, s, Rect { x: right.x + right.w - 6.0, y: right.y + 14.0, w: 3.0, h: right.h - 28.0 }, self.top, fit, rows.len());
         let _ = cr.save();
         cr.rectangle(right.x, right.y + 1.0, right.w, right.h - 12.0);
         cr.clip();
@@ -1683,6 +1776,118 @@ impl Unsaved {
     }
 }
 
+/// The keybinds section's dialog: change or cancel, then press the keys; nothing changes
+/// until done. Holds the settings page it returns to.
+pub struct Rebind {
+    pub page: Box<SettingsPage>,
+    pub action: &'static str,
+    /// Keys go to `combo` (after "change").
+    pub capturing: bool,
+    /// The keys pressed: `mods+key`.
+    pub combo: Option<String>,
+}
+
+pub enum RebindStep {
+    Keep,
+    /// Back to the settings page, nothing changed.
+    Back,
+    /// Back, with `action` on these keys.
+    Done(String),
+}
+
+const MODIFIER_KEYS: &[&str] = &["shift_l", "shift_r", "control_l", "control_r", "alt_l", "alt_r", "meta_l", "meta_r", "super_l", "super_r", "hyper_l", "hyper_r", "iso_level3_shift", "caps_lock"];
+
+impl Rebind {
+    pub fn new(page: SettingsPage, action: &'static str) -> Rebind {
+        Rebind { page: Box::new(page), action, capturing: false, combo: None }
+    }
+
+    /// While capturing every key is the combination, except plain Esc (cancel) and
+    /// plain Return (done): neither is a bind VVIM takes.
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> RebindStep {
+        let held = gdk::ModifierType::ALT_MASK | gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SUPER_MASK | gdk::ModifierType::SHIFT_MASK;
+        let plain = !state.intersects(held);
+        match key {
+            gdk::Key::Escape if plain || !self.capturing => RebindStep::Back,
+            gdk::Key::Return | gdk::Key::KP_Enter if plain || !self.capturing => self.button(0),
+            _ if !self.capturing => RebindStep::Keep,
+            _ => {
+                let name = crate::keys::name(key);
+                if !MODIFIER_KEYS.contains(&name.as_str()) {
+                    let mods = crate::keys::mods(state);
+                    self.combo = Some(if mods.is_empty() { name } else { format!("{mods}+{name}") });
+                }
+                RebindStep::Keep
+            }
+        }
+    }
+
+    /// 0: change, then done; 1: cancel.
+    pub fn button(&mut self, i: usize) -> RebindStep {
+        match (i, self.capturing) {
+            (0, false) => {
+                self.capturing = true;
+                RebindStep::Keep
+            }
+            (0, true) => match self.combo.clone().filter(|c| crate::settings::split_combo(c).is_some()) {
+                Some(c) => RebindStep::Done(c),
+                None => RebindStep::Keep,
+            },
+            _ => RebindStep::Back,
+        }
+    }
+
+    pub fn draw(&self, cr: &Context, s: &Settings, dim: Rect, area: Rect) -> Vec<(Rect, usize)> {
+        let w = area.w.min(620.0);
+        let h = 30.0 + 24.0 + 120.0 + 24.0 + 32.0 + 16.0;
+        let r = Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h).max(0.0) / 3.0, w, h };
+        let (_, words) = describe(self.action);
+        let head = Header { tag: "keys", tag_colour: s.color("colors.tools"), extra: &[], context: &words, key: "keybinds" };
+        let body = shell(cr, s, dim, r, &head, &[]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let label = |c: &str| crate::settings::split_combo(c).map_or_else(|| c.to_string(), |(m, k)| key_label(&m, &k));
+        let now = s.combo_of(self.action).map_or_else(|| "none".to_string(), |c| label(&c));
+        let list = Rect { h: 120.0, ..body };
+        boxed(cr, s, list, if self.capturing { "press the keys" } else { "keys" }, None);
+        let line = |i: f64| (list.y + 16.0 + i * 30.0, 30.0);
+        text(cr, &layout, &f, &format!("now: {now}"), s.color("colors.bar_text"), list.x + 18.0, line(0.0));
+        if self.capturing {
+            let (shown, colour) = match &self.combo {
+                Some(c) => (label(c), s.color("colors.fg")),
+                None => ("hold Alt, Ctrl or Super and press a key, or an F key".to_string(), s.color("colors.bar_text")),
+            };
+            text(cr, &layout, &bold, &shown, colour, list.x + 18.0, line(1.0));
+            let note = match &self.combo {
+                Some(c) if crate::settings::split_combo(c).is_none() => "needs Alt, Ctrl or Super (or an F key): plain keys are for typing".to_string(),
+                Some(c) => match crate::settings::split_combo(c).and_then(|(m, k)| s.action(&m, &k).map(str::to_string)) {
+                    Some(other) if other != self.action => format!("{} is on {}: it moves here", label(c), describe(&other).1),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
+            text(cr, &layout, &f, &note, s.color("colors.modified"), list.x + 18.0, line(2.0));
+        } else {
+            text(cr, &layout, &f, "change these keys?", s.color("colors.fg"), list.x + 18.0, line(1.0));
+        }
+        let buttons = [if self.capturing { ("done", "Return") } else { ("change", "Return") }, ("cancel", "Esc")];
+        let fy = r.y + r.h - 34.0;
+        let mut hits = Vec::new();
+        for (i, (name, key)) in buttons.iter().enumerate() {
+            let t = format!("[ {name}   {key} ]");
+            let fill = i == 0;
+            let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
+            let br = Rect { x: if fill { r.x + 24.0 } else { r.x + r.w - 24.0 - tw }, y: fy - 2.0, w: tw, h: 32.0 };
+            rgb(cr, s.color(if fill { "colors.run_tag" } else { "colors.select" }));
+            cr.rectangle(br.x, br.y, br.w, br.h);
+            let _ = cr.fill();
+            text(cr, &layout, if fill { &bold } else { &f }, &t, s.color(if fill { "colors.on_fill" } else { "colors.fg" }), br.x + 12.0, (br.y, br.h));
+            hits.push((br, i));
+        }
+        hits
+    }
+}
+
 /// A right-click menu: a short list at the pointer. Items are (label, id, danger).
 pub struct Menu {
     pub items: Vec<(String, &'static str, bool)>,
@@ -2031,7 +2236,34 @@ mod tests {
             setup.section = i;
             !setup.rows().is_empty()
         }), "no empty setup section");
-        setup.section = 0;
+        setup.section = 2;
+        setup.key(&s, gdk::Key::F2, gdk::ModifierType::empty());
+        assert!(!setup.setup && setup.section == 0, "F2 switches to all settings");
+        setup.key(&s, gdk::Key::F2, gdk::ModifierType::empty());
+        assert!(setup.setup, "and back to the setup");
+        let mut r = Rebind::new(SettingsPage::new(Vec::new(), Vec::new()), "zen");
+        let none = gdk::ModifierType::empty();
+        assert!(matches!(r.key(gdk::Key::y, gdk::ModifierType::ALT_MASK), RebindStep::Keep) && r.combo.is_none(), "keys wait for change");
+        assert!(matches!(r.key(gdk::Key::Return, none), RebindStep::Keep) && r.capturing);
+        r.key(gdk::Key::Alt_L, gdk::ModifierType::ALT_MASK);
+        assert!(r.combo.is_none(), "a modifier alone isn't a combination");
+        r.key(gdk::Key::Escape, gdk::ModifierType::ALT_MASK);
+        assert_eq!(r.combo.as_deref(), Some("alt+escape"), "held Esc is captured");
+        r.key(gdk::Key::q, none);
+        assert!(matches!(r.button(0), RebindStep::Keep), "plain keys can't be done");
+        r.key(gdk::Key::Y, gdk::ModifierType::ALT_MASK | gdk::ModifierType::SHIFT_MASK);
+        assert!(matches!(r.key(gdk::Key::Return, none), RebindStep::Done(c) if c == "alt+shift+y"));
+        assert!(matches!(r.key(gdk::Key::Escape, none), RebindStep::Back));
+        let mut web = SettingsPage::web(Vec::new(), Vec::new());
+        assert!(crate::settings::WEB_SECTIONS.iter().enumerate().all(|(i, _)| {
+            web.section = i;
+            !web.rows().is_empty()
+        }), "no empty browser section");
+        web.query = "cookie".into();
+        assert!(!web.rows().is_empty() && web.rows().iter().all(|d| d.key.starts_with("browser.")), "the browser page has only the browser's rows");
+        let mut all = SettingsPage::new(Vec::new(), Vec::new());
+        all.query = "cookie".into();
+        assert!(all.rows().iter().all(|d| !d.key.starts_with("browser.")), "and the settings page none of them");
         assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("kanagawa-dragon".into())));
         setup.query = "tree".into();
         assert!(setup.rows().iter().all(|d| crate::settings::setup_section(d.key).is_some()), "search stays in the setup's rows");

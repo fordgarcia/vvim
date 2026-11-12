@@ -202,7 +202,7 @@ pub enum Hit {
     Button(Button),
 }
 
-fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
+pub fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
     let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px("tree.font_size")));
     if bold {
         f.set_weight(pango::Weight::Bold);

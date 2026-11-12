@@ -163,7 +163,8 @@ on Alt (Alt+K lists them all):
 | Alt+R · Alt+L | run the file · pick a `.vscode/launch.json` config for Alt+R and F5 |
 | Alt+Shift+R · F8 | run the test at the cursor / file / all (pytest) · next failure |
 | F5 · F9 · F10 / F11 / Shift+F11 · Shift+F5 | debug / continue · breakpoint · step over / into / out · stop |
-| Alt+T · Alt+, · Alt+K | themes · settings · keys |
+| Alt+T · Alt+, · Alt+K | themes · settings · keys (change them in Settings › keybinds) |
+| Alt+Shift+M | browser mode (the browser plugin, a preview): Ctrl+L search, Ctrl+T / Ctrl+W tabs, Ctrl+= / Ctrl+- zoom |
 | Alt+C · Alt+V | copy · paste |
 | Alt+Shift+P · Alt+Shift+C | plugins (lazy.nvim) · VVIM's config |
 | F12 · Shift+F12 · F2 · Ctrl+. · Ctrl+Shift+I | definition · references · rename · code actions · format |
