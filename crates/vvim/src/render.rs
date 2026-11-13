@@ -23,6 +23,9 @@ pub struct Painter {
     /// Top of the text inside a cell (centres the font's line in the taller cell).
     text_y: f64,
     surfaces: HashMap<u64, ImageSurface>,
+    /// Grid 1's rows above the ones VVIM shows (the command line, the global statusline):
+    /// its surface holds only the bottom rows, so it isn't a second window-sized picture.
+    outer_skip: usize,
     /// Smooth scrolling: how long a scroll glides (ms; 0 = off), and the glides running.
     pub glide_ms: f64,
     glides: HashMap<u64, Glide>,
@@ -65,7 +68,7 @@ impl Painter {
         let ((cw, ch), text_y) = metrics(context, &font, line_height);
         // Rows on whole device pixels: a scroll's shifted rows then stay sharp.
         let cell = (cw, (ch * scale).round() / scale);
-        Painter { cell, font, scale, text_y, surfaces: HashMap::new(), glide_ms: 0.0, glides: HashMap::new() }
+        Painter { cell, font, scale, text_y, surfaces: HashMap::new(), outer_skip: 0, glide_ms: 0.0, glides: HashMap::new() }
     }
 
     pub fn surface(&self, grid: u64) -> Option<&ImageSurface> {
@@ -75,6 +78,7 @@ impl Painter {
     /// Places `grid`'s surface at `(x, y)`, mid-glide where it scrolled.
     pub fn paint(&self, cr: &Context, grid: u64, x: f64, y: f64) {
         let Some(surface) = self.surfaces.get(&grid) else { return };
+        let y = if grid == 1 { y + self.outer_skip as f64 * self.cell.1 } else { y };
         let (x, y) = (self.snap(x), self.snap(y));
         if cr.set_source_surface(surface, x, y).is_ok() {
             let _ = cr.paint();
@@ -161,19 +165,26 @@ impl Painter {
         }
     }
 
-    /// Repaints every grid's dirty rows into its surface, after shifting scrolled pixels.
-    pub fn update(&mut self, screen: &mut Screen) {
-        let Screen { grids, hl, fg, bg, sp, wins, floats, msg, .. } = screen;
-        self.surfaces.retain(|g, _| grids.contains_key(g));
+    /// Repaints every grid's dirty rows into its surface, after shifting scrolled pixels;
+    /// grid 1 keeps only its last `outer_rows`.
+    pub fn update(&mut self, screen: &mut Screen, outer_rows: usize) {
+        let Screen { grids, hl, fg, bg, sp, wins, floats, msg, hidden, .. } = screen;
+        // Windows on other workspaces keep only their cells: shown again, they get a new surface, fully painted.
+        self.surfaces.retain(|g, _| grids.contains_key(g) && !hidden.contains(g));
         self.glides.retain(|g, _| grids.contains_key(g));
         let (cw, ch) = self.cell;
         let scale = self.scale;
         for (&id, grid) in grids.iter_mut() {
             let scrolls = std::mem::take(&mut grid.scrolls);
-            if !grid.dirty.iter().any(|&d| d) && scrolls.is_empty() {
+            if hidden.contains(&id) || !grid.dirty.iter().any(|&d| d) && scrolls.is_empty() && self.surfaces.contains_key(&id) {
                 continue;
             }
-            let (pw, ph) = ((grid.w as f64 * cw * scale).ceil() as i32, (grid.h as f64 * ch * scale).ceil() as i32);
+            let skip = if id == 1 { grid.h.saturating_sub(outer_rows) } else { 0 };
+            if id == 1 {
+                self.outer_skip = skip;
+                grid.dirty[..skip].fill(false);
+            }
+            let (pw, ph) = ((grid.w as f64 * cw * scale).ceil() as i32, ((grid.h - skip) as f64 * ch * scale).ceil() as i32);
             let fits = self.surfaces.get(&id).is_some_and(|s| s.width() == pw.max(1) && s.height() == ph.max(1));
             if !fits {
                 let Ok(surface) = ImageSurface::create(cairo::Format::Rgb24, pw.max(1), ph.max(1)) else { continue };
@@ -185,6 +196,11 @@ impl Painter {
                 }
                 self.surfaces.insert(id, surface);
                 grid.dirty.fill(true);
+            } else if id == 1 {
+                // A few rows: repainting them beats shifting pixels by a row offset.
+                if !scrolls.is_empty() {
+                    grid.dirty[skip..].fill(true);
+                }
             } else {
                 // Only tiles glide (not floats, the message area or the outer grid).
                 let tile = id != 1 && wins.contains_key(&id) && !floats.contains_key(&id) && msg.is_none_or(|(m, _)| m != id);
@@ -195,9 +211,9 @@ impl Painter {
             let Ok(cr) = Context::new(&self.surfaces[&id]) else { continue };
             let layout = pangocairo::functions::create_layout(&cr);
             let colours = Colours { fg: *fg, bg: *bg, sp: *sp };
-            for r in 0..grid.h {
+            for r in skip..grid.h {
                 if grid.dirty[r] {
-                    self.paint_row(&cr, &layout, grid.row(r), r as f64 * ch, hl, colours);
+                    self.paint_row(&cr, &layout, grid.row(r), (r - skip) as f64 * ch, hl, colours);
                     grid.dirty[r] = false;
                 }
             }
@@ -358,17 +374,17 @@ mod tests {
             for (r, t) in ["aaaa", "bbbb", "cccc", "dddd", "eeee"].iter().enumerate() {
                 screen.apply(&[line(r as u64, t)]);
             }
-            painter.update(&mut screen);
+            painter.update(&mut screen, usize::MAX);
             // Down one row (an odd one lands between device pixels unless rows are snapped),
             // then Neovim fills the row that came in.
             screen.apply(&[ev("grid_scroll", vec![2.into(), 0.into(), 5.into(), 0.into(), 6.into(), 1.into(), 0.into()]), line(4, "ffff")]);
-            painter.update(&mut screen);
+            painter.update(&mut screen, usize::MAX);
             let shifted = pixels(&mut painter);
             for g in screen.grids.values_mut() {
                 g.dirty.fill(true);
             }
             let mut fresh = Painter::new(&context, font.clone(), 1.5, scale);
-            fresh.update(&mut screen);
+            fresh.update(&mut screen, usize::MAX);
             assert!(shifted == pixels(&mut fresh), "shifted pixels differ from a repaint at {scale}x");
         }
     }

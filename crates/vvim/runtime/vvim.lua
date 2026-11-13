@@ -219,7 +219,7 @@ vim.api.nvim_create_autocmd("DirChanged", {
 })
 
 -- A new workspace left without a folder (Esc on the folder popup, then away) closes,
--- unless it holds something: a file, a terminal or unsaved text.
+-- unless it holds something: a file, a terminal, unsaved text or VVIM's browser.
 vim.api.nvim_create_autocmd("TabLeave", {
   group = group,
   callback = function()
@@ -228,7 +228,7 @@ vim.api.nvim_create_autocmd("TabLeave", {
       return
     end
     vim.schedule(function()
-      if not vim.api.nvim_tabpage_is_valid(tab) or tab == vim.api.nvim_get_current_tabpage() or not vim.t[tab].vvim_nofolder then
+      if not vim.api.nvim_tabpage_is_valid(tab) or tab == vim.api.nvim_get_current_tabpage() or not vim.t[tab].vvim_nofolder or vim.t[tab].vvim_browser then
         return
       end
       for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
@@ -467,6 +467,93 @@ vim.api.nvim_create_autocmd("BufReadCmd", {
     require("vvim.notebook").read(ev.buf, vim.api.nvim_buf_get_name(ev.buf), bridge_source)
   end,
 })
+
+-- PDFs: the buffer is the text (pdftotext, page by page), so /, n, j and k are Neovim's;
+-- VVIM draws the pages over the window, following the cursor's page and the search.
+local pdfs = {}
+-- The search's matched texts (Neovim's own regex), which VVIM finds on the pages; spaces
+-- squeezed, as pdftotext -layout pads them. Each is searched on every drawn page, so
+-- shortcut: a search with more than 30 distinct matches (/\w\+) lights nothing; light by poppler's text layout if that's wanted.
+local function pdf_found(buf, doc)
+  local pattern = vim.v.hlsearch == 1 and vim.fn.getreg("/") or ""
+  if doc.pattern ~= pattern then
+    doc.pattern, doc.found = pattern, {}
+    local ok, hits = pcall(vim.fn.matchbufline, buf, pattern, 1, "$")
+    local seen = {}
+    for _, hit in ipairs(pattern ~= "" and ok and hits or {}) do
+      local text = vim.trim(hit.text:gsub("%s+", " "))
+      if text ~= "" and not seen[text] then
+        seen[text] = true
+        table.insert(doc.found, text)
+      end
+    end
+    if #doc.found > 30 then
+      doc.found = {}
+    end
+  end
+  return doc.found
+end
+local function pdf_report()
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_win_get_buf(win)
+  local doc = pdfs[buf]
+  if not doc then
+    return
+  end
+  local line = vim.api.nvim_win_get_cursor(win)[1] - 1
+  local page = 1
+  while doc.starts[page + 1] and doc.starts[page + 1] <= line do
+    page = page + 1
+  end
+  local first, after = doc.starts[page], doc.starts[page + 1] or vim.api.nvim_buf_line_count(buf)
+  local frac = after - first > 1 and (line - first) / (after - first - 1) or 0
+  -- shortcut: :nohlsearch sends nothing, so matches stay lit until the cursor moves; report on an OptionSet-like hook if that bothers.
+  notify("pdf", win, { path = doc.path, page = page - 1, frac = frac, found = pdf_found(buf, doc) })
+end
+-- A click on a page: the cursor to that place in its text.
+-- shortcut: the text's lines are spread evenly down the page, so the line is near the click, not exact; use poppler's text layout if it matters.
+function M.pdf_goto(win, page, frac)
+  local buf = vim.api.nvim_win_get_buf(win)
+  local doc = pdfs[buf]
+  if not doc or not doc.starts[page + 1] then
+    return
+  end
+  local first, after = doc.starts[page + 1], doc.starts[page + 2] or vim.api.nvim_buf_line_count(buf)
+  vim.api.nvim_set_current_win(win)
+  vim.api.nvim_win_set_cursor(win, { first + 1 + math.floor(frac * math.max(after - first - 1, 0) + 0.5), 0 })
+end
+vim.api.nvim_create_autocmd("BufReadCmd", {
+  group = group,
+  pattern = "*.pdf",
+  callback = function(ev)
+    local path = vim.fn.fnamemodify(ev.match, ":p")
+    local text = vim.fn.system({ "pdftotext", "-layout", path, "-" })
+    if vim.v.shell_error ~= 0 then
+      vim.notify("vvim: pdftotext can't read " .. path .. " (install poppler)", vim.log.levels.ERROR)
+      return
+    end
+    local lines, starts = {}, { 0 }
+    for line in (text:gsub("\f$", "") .. "\n"):gmatch("(.-)\n") do
+      local clean, feeds = line:gsub("\f", "")
+      for _ = 1, feeds do
+        table.insert(starts, #lines)
+      end
+      table.insert(lines, clean)
+    end
+    local bo = vim.bo[ev.buf]
+    bo.modifiable = true
+    vim.api.nvim_buf_set_lines(ev.buf, 0, -1, false, lines)
+    bo.modifiable, bo.readonly, bo.buftype, bo.modified = false, true, "nowrite", false
+    pdfs[ev.buf] = { path = path, starts = starts }
+    if not text:find("%S") then
+      vim.notify("vvim: this PDF has no text (scanned pages): / finds nothing in it; ocrmypdf can add a text layer", vim.log.levels.WARN)
+    end
+    bo.filetype = "pdf"
+  end,
+})
+vim.api.nvim_create_autocmd({ "CursorMoved", "BufWinEnter", "WinEnter" }, { group = group, pattern = "*.pdf", callback = pdf_report })
+vim.api.nvim_create_autocmd("CmdlineLeave", { group = group, callback = function() vim.schedule(pdf_report) end })
+vim.api.nvim_create_autocmd("BufWipeout", { group = group, pattern = "*.pdf", callback = function(ev) pdfs[ev.buf] = nil end })
 
 vim.api.nvim_create_autocmd({
   "VimEnter", "BufEnter", "WinEnter", "WinNew", "WinClosed", "BufModifiedSet", "BufWritePost", "BufFilePost", "FileType",

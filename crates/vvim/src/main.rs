@@ -8,6 +8,7 @@ mod browser;
 mod chrome;
 mod debug;
 mod keys;
+mod pdf;
 mod popup;
 mod pytest;
 mod testing;
@@ -123,6 +124,8 @@ struct App {
     plugins: Vec<&'static settings::Def>,
     /// Notebook plots per window (`win` → text column offset, plots), and loaded PNGs.
     plots: HashMap<i64, (f64, Vec<Plot>)>,
+    /// PDF windows' pages (`pdf.rs`).
+    pdfs: pdf::Pdfs,
     pngs: HashMap<String, Option<gtk4::cairo::ImageSurface>>,
     /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
     cell_sent: (f64, f64),
@@ -152,6 +155,10 @@ struct App {
     /// The mouse button held on a grid, for drags and the release.
     held: Option<(&'static str, u64)>,
     tile_drag: Option<TileDrag>,
+    /// The statusline's empty middle as last drawn: the command line's place when it is there.
+    cmd_slot: std::cell::Cell<Option<Rect>>,
+    /// The workspace (tabpage) browser mode belongs to; other workspaces show their tiles.
+    browser_tab: Option<i64>,
     /// Pointer shape last set (a resize arrow over a gap), so motion only changes it once.
     pointer_shape: Option<&'static str>,
     state_file: PathBuf,
@@ -257,7 +264,30 @@ impl App {
     }
 
     fn message_h(&self) -> f64 {
-        if self.settings.flag("message_line") && !self.zen() { self.painter.cell.1 } else { 0.0 }
+        if self.settings.flag("message_line") && !self.zen() && !self.message_in_bar() { self.painter.cell.1 } else { 0.0 }
+    }
+
+    /// Neovim's message line drawn in the middle of VVIM's statusline (one bottom bar).
+    fn message_in_bar(&self) -> bool {
+        self.settings.flag("statusline.commandline") && self.statusline() == "vvim"
+    }
+
+    /// Where `grid` goes so its last row (the command line) sits in the statusline's middle,
+    /// moved left so the cursor stays in view while a long command is typed. Grid 1 and a
+    /// one-row message grid move there; a taller message grid (long messages) stays above it.
+    fn bar_origin(&self, grid: u64) -> Option<(f64, f64)> {
+        let slot = self.cmd_slot.get().filter(|_| self.message_in_bar())?;
+        let outer = self.screen.grids.get(&1)?.h;
+        // The row of `grid` on the command line: grid 1's last; the message grid's first, when it starts there.
+        let row = match self.screen.msg {
+            _ if grid == 1 => outer.saturating_sub(1),
+            Some((msg, at)) if msg == grid && at + 1 >= outer => 0,
+            _ => return None,
+        };
+        let (cw, ch) = self.painter.cell;
+        let (at, _, col) = self.screen.cursor;
+        let shift = if at == grid { ((col as f64 + 2.0) * cw - slot.w).max(0.0) } else { 0.0 };
+        Some((slot.x - shift, slot.y + (slot.h - ch) / 2.0 - row as f64 * ch))
     }
 
     /// Zen mode hides the bars, name tags and tree.
@@ -370,6 +400,16 @@ impl App {
 
     /// Lays tiles out and asks each window grid to take its tile's size in cells.
     fn relayout(&mut self) {
+        // Browser mode shows only on its own workspace; its tabs stay as they are elsewhere.
+        let here = self.browser_tab.is_some() && self.browser_tab == self.workspaces.get(self.current).map(|w| w.tab);
+        if here != self.browser.on {
+            if here {
+                self.browser.show(&self.settings);
+            } else {
+                self.browser.hide();
+                self.area.grab_focus();
+            }
+        }
         let (area, gap) = (self.tiles_area(), self.gap());
         let current = self.current;
         self.workspaces[current].layout.fit(area, gap);
@@ -422,6 +462,7 @@ impl App {
         if !new.flag("plugins.browser") {
             self.browser.hide();
             self.browser.unload();
+            self.set_browser_tab(None);
         }
         let themes_dir = self.vvim_lua.with_file_name("themes");
         let roles = themes::load(new.text("theme"), &themes_dir).unwrap_or_else(|e| {
@@ -451,7 +492,7 @@ impl App {
         let kind = layout_kind(new.text("layout"));
         self.settings = new;
         let statusline = self.statusline().to_string();
-        let message_line = self.settings.flag("message_line") && !self.zen();
+        let message_line = (self.settings.flag("message_line") || self.message_in_bar()) && !self.zen();
         let omarchy = self.settings.flag("theme.omarchy").then(omarchy_colours).flatten();
         let (fg, bg) = omarchy.unwrap_or((self.settings.color("colors.fg"), self.settings.color("colors.bg")));
         self.screen.set_fallback(fg, bg);
@@ -542,7 +583,7 @@ impl App {
                 Change::Flush => {
                     let animations = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
                     self.painter.glide_ms = if animations { self.settings.num("motion.smooth_scroll") } else { 0.0 };
-                    self.painter.update(&mut self.screen);
+                    self.repaint();
                     self.area.queue_draw();
                     self.keep_gliding();
                 }
@@ -599,7 +640,7 @@ impl App {
             let file = self.state_file.with_file_name("recent");
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let text = popup::add_recent(&std::fs::read_to_string(&file).unwrap_or_default(), Path::new(&cwd), now);
-            if let Err(e) = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&file, text)) {
+            if let Err(e) = save_file(&file, text) {
                 eprintln!("vvim: cannot save {}: {e}", file.display());
             }
         }
@@ -646,14 +687,16 @@ impl App {
             }
             "transparent" => {
                 self.screen.set_transparent(data.first().and_then(Value::as_bool).unwrap_or(false));
-                self.painter.update(&mut self.screen);
+                self.repaint();
                 self.area.queue_draw();
             }
             "plugins" => {
                 let list = data.first().and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
                 self.plugins = list.iter().filter_map(|p| Some(settings::plugin_def(field(p, "name")?.as_str()?, field(p, "ours").and_then(Value::as_bool) == Some(true)))).collect();
                 // The first-start window can open before lazy.nvim reports.
-                if let Some(popup::Popup::Settings(page)) = &mut self.popup {
+                if let Some(popup::Popup::Settings(page)) = &mut self.popup
+                    && !page.web
+                {
                     page.plugins = self.plugins.clone();
                     self.area.queue_draw();
                 }
@@ -662,6 +705,16 @@ impl App {
                 if let Some(path) = data.first().and_then(Value::as_str) {
                     let lines = data.get(1).and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().filter_map(|l| l.as_u64().map(|n| n as u32)).collect();
                     self.debug_breakpoints(path, lines);
+                }
+            }
+            "pdf" => {
+                let win = data.first().and_then(screen::handle_number).unwrap_or(0);
+                if let Some(v) = data.get(1) {
+                    let num = |k: &str| field(v, k).and_then(|n| n.as_f64().or_else(|| n.as_i64().map(|i| i as f64))).unwrap_or(0.0);
+                    let text = |k: &str| field(v, k).and_then(Value::as_str).unwrap_or("").to_string();
+                    let found = field(v, "found").and_then(Value::as_array).map_or(&[][..], Vec::as_slice).iter().filter_map(|t| t.as_str().map(String::from)).collect();
+                    self.pdfs.views.insert(win, pdf::View { path: text("path"), page: num("page") as usize, frac: num("frac"), found });
+                    self.area.queue_draw();
                 }
             }
             "images" => {
@@ -751,6 +804,7 @@ impl App {
                     Value::Array(vec![]),
                 ],
             ),
+            "code_bigger" | "code_smaller" if self.focused_win().is_some_and(|w| self.pdfs.zoom(w, if action == "code_bigger" { 1.25 } else { 0.8 })) => self.area.queue_draw(),
             "code_bigger" | "code_smaller" => {
                 let mut s = self.settings.clone();
                 let step = if action == "code_bigger" { 1.0 } else { -1.0 };
@@ -770,7 +824,7 @@ impl App {
                 let mut s = self.settings.clone();
                 match s.set_state("theme.omarchy", Val::Bool(on)) {
                     Some(text) => {
-                        if let Err(e) = self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+                        if let Err(e) = save_file(&self.state_file, text) {
                             self.notice = Some(format!("vvim: cannot save {}: {e}", self.state_file.display()));
                         }
                         self.rpc.call("nvim_exec_lua", vec![format!("local ok, d = pcall(require, 'vvim.distro') if ok then d.follow_omarchy({on}) end").into(), Value::Array(vec![])]);
@@ -782,7 +836,24 @@ impl App {
             }
             "files" => {
                 let root = if self.cwd.is_empty() { std::env::current_dir().unwrap_or_default() } else { PathBuf::from(&self.cwd) };
-                let git = if self.tree.root == root { self.tree.git.clone() } else { tree::git_status(&root) };
+                // Another folder's marks come from a thread: git status takes seconds in big repos.
+                let git = if self.tree.root == root { self.tree.git.clone() } else { HashMap::new() };
+                if self.tree.root != root {
+                    let root = root.clone();
+                    std::thread::spawn(move || {
+                        let marks = tree::git_status(&root);
+                        glib::idle_add_once(move || {
+                            with(|a| {
+                                if let Some(popup::Popup::Files(f)) = &mut a.popup
+                                    && f.root == root
+                                {
+                                    f.git = marks;
+                                    a.area.queue_draw();
+                                }
+                            });
+                        });
+                    });
+                }
                 self.popup = Some(popup::Popup::Files(popup::Files::new(&root, git)));
                 self.area.queue_draw();
             }
@@ -809,6 +880,35 @@ impl App {
                 } else {
                     self.notice = Some("zen is set in vvim.lua, locked here".into());
                 }
+            }
+            // Browser mode: the page's selection, or the search bar while it is typed in.
+            "copy" if self.browser.on => match &self.browser.address {
+                Some(text) => {
+                    WidgetExt::display(&self.window).clipboard().set_text(text);
+                    self.notice = Some("copied the address".into());
+                }
+                None => self.browser.edit("Copy"),
+            },
+            "paste" if self.browser.on && self.browser.address.is_some() => WidgetExt::display(&self.window).clipboard().read_text_async(None::<&gio::Cancellable>, |r| {
+                if let Ok(Some(text)) = r {
+                    with(|a| {
+                        let caret = a.browser.address_caret;
+                        if let Some(address) = &mut a.browser.address {
+                            let at = if address.is_char_boundary(caret) { caret } else { address.len() };
+                            let line = text.lines().next().unwrap_or_default();
+                            address.insert_str(at, line);
+                            a.browser.address_caret = at + line.len();
+                            a.browser.address_selected = false;
+                        }
+                        a.area.queue_draw();
+                    });
+                }
+            }),
+            "paste" if self.browser.on => self.browser.edit("Paste"),
+            "copy" if let Some(text) = self.focused_win().and_then(|w| self.pdfs.selected_text(w)) => {
+                WidgetExt::display(&self.window).clipboard().set_text(&text);
+                self.notice = Some(format!("copied {} lines", text.lines().count().max(1)));
+                self.area.queue_draw();
             }
             "copy" => {
                 let lua = "local m = vim.fn.mode() if m ~= 'v' and m ~= 'V' and m ~= '\\22' then return vim.NIL end \
@@ -903,18 +1003,28 @@ impl App {
                 let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
                 let page = match action {
                     "setup" => popup::SettingsPage::setup(themes, self.plugins.clone()),
-                    _ if self.browser.on => popup::SettingsPage::web(themes, self.plugins.clone()),
+                    _ if self.browser.on => popup::SettingsPage::web(themes, self.browser.script_names().iter().map(|n| settings::script_def(n)).collect()),
                     _ => popup::SettingsPage::new(themes, self.plugins.clone()),
                 };
                 self.popup = Some(popup::Popup::Settings(page));
                 self.area.queue_draw();
             }
             "browser" => self.toggle_browser(),
+            "web_site_adblock" if self.browser.on => self.site_adblock(),
+            "web_private" if self.browser.on => {
+                let private = !self.settings.flag("browser.private");
+                if self.save_state("browser.private", Val::Bool(private)) {
+                    self.apply_settings(self.settings.clone());
+                    self.notice = Some(if private { "private mode: nothing is kept on disk" } else { "normal mode: cookies, history and tabs are kept" }.into());
+                } else {
+                    self.notice = Some("browser.private is set in vvim.lua".into());
+                }
+            }
             a if a.starts_with("web_") && self.browser.on => {
                 let (b, s) = (&mut self.browser, &self.settings);
                 let n = b.tabs.len().max(1);
                 match a {
-                    "web_address" => b.address = Some(String::new()),
+                    "web_address" => b.edit_address(),
                     "web_new_tab" => b.new_tab(s),
                     "web_close_tab" => b.close(s, b.current),
                     "web_next_tab" => b.select(s, (b.current + 1) % n),
@@ -993,13 +1103,28 @@ impl App {
         let name = keys::name(key);
         let action = self.settings.action(&mods, &name).filter(|a| a.starts_with("web_") || mods.contains("alt")).map(str::to_string);
         // The browser's keys win over the search bar's editing (Ctrl+W closes the tab, as in browsers).
+        let selected = action.is_none() && self.browser.address_selected;
         if let Some(text) = self.browser.address.as_mut().filter(|_| action.is_none()) {
             let done = match key {
                 gdk::Key::Return | gdk::Key::KP_Enter => Some(true),
                 gdk::Key::Escape => Some(false),
                 _ => None,
             };
-            let typed = done.is_none() && popup::edit_query(text, key, state);
+            let plain = !mods.contains("ctrl") && !mods.contains("alt");
+            let caret = &mut self.browser.address_caret;
+            let replaces = selected && plain && (matches!(key, gdk::Key::BackSpace | gdk::Key::Delete) || key.to_unicode().is_some_and(|c| !c.is_control()));
+            if replaces {
+                text.clear();
+                *caret = 0;
+            }
+            // With the address selected, ← and Home start at its beginning, → and End at its end.
+            let typed = done.is_none()
+                && if selected && !replaces && matches!(key, gdk::Key::Left | gdk::Key::Home | gdk::Key::Right | gdk::Key::End) {
+                    *caret = if matches!(key, gdk::Key::Left | gdk::Key::Home) { 0 } else { text.len() };
+                    true
+                } else {
+                    popup::edit_at(text, caret, key, state) || replaces
+                };
             if let Some(go) = done {
                 let text = self.browser.address.take().unwrap_or_default();
                 if go {
@@ -1009,6 +1134,7 @@ impl App {
                 }
             }
             if done.is_some() || typed {
+                self.browser.address_selected = false;
                 self.area.queue_draw();
                 return true;
             }
@@ -1024,6 +1150,7 @@ impl App {
     fn toggle_browser(&mut self) {
         if self.browser.on {
             self.browser.hide();
+            self.set_browser_tab(None);
         } else if !self.settings.flag("plugins.browser") {
             self.notice = Some("the browser is a plugin: turn it on in Settings › plugins › browser".into());
         } else if !self.browser.show(&self.settings) {
@@ -1032,10 +1159,27 @@ impl App {
             // shortcut: Arch's path; other distros only miss this hint.
             self.notice = Some("videos (YouTube) need codecs: sudo pacman -S gst-plugins-bad gst-libav".into());
         }
-        if !self.browser.on {
+        if self.browser.on {
+            // shortcut: one browser for all workspaces; Alt+W on another workspace moves it there.
+            self.set_browser_tab(Some(self.ws().tab));
+        } else {
             self.area.grab_focus();
         }
         self.relayout();
+    }
+
+    /// Browser mode moves to tabpage `tab` (or off); the tabpage is marked so a new
+    /// workspace holding the browser isn't closed as empty when left (`vvim.lua` TabLeave).
+    fn set_browser_tab(&mut self, tab: Option<i64>) {
+        if self.browser_tab == tab {
+            return;
+        }
+        // 0 for none: a nil argument reaches Lua as vim.NIL, which is truthy.
+        let lua = "local old, new = ... \
+            if old > 0 and vim.api.nvim_tabpage_is_valid(old) then pcall(vim.api.nvim_tabpage_del_var, old, 'vvim_browser') end \
+            if new > 0 and vim.api.nvim_tabpage_is_valid(new) then vim.api.nvim_tabpage_set_var(new, 'vvim_browser', true) end";
+        self.lua(lua, vec![self.browser_tab.unwrap_or(0).into(), tab.unwrap_or(0).into()]);
+        self.browser_tab = tab;
     }
 
     /// WebKitGTK, in a terminal tile (sudo asks there); Alt+W works once it is done.
@@ -1084,6 +1228,16 @@ impl App {
         if self.win_info(grid).is_some_and(|i| i.buftype == "terminal") { self.settings.num("tiles.terminal_padding") } else { 0.0 }
     }
 
+    fn repaint(&mut self) {
+        let rows = self.outer_rows();
+        self.painter.update(&mut self.screen, rows);
+    }
+
+    /// Grid 1's rows VVIM shows: the command line and, under `laststatus = 3`, the statusline above it.
+    fn outer_rows(&self) -> usize {
+        (self.rows.0.max(1) + 1) as usize
+    }
+
     fn blit(&self, cr: &gtk4::cairo::Context, grid: u64, x: f64, y: f64) {
         self.painter.paint(cr, grid, x, y);
     }
@@ -1097,7 +1251,7 @@ impl App {
         for g in self.screen.grids.values_mut() {
             g.dirty.fill(true);
         }
-        self.painter.update(&mut self.screen);
+        self.repaint();
         self.resize_outer();
         self.relayout();
         self.area.queue_draw();
@@ -1176,6 +1330,9 @@ impl App {
         let rects: HashMap<u64, Rect> = self.rects().into_iter().collect();
         let focused = self.focused_grid();
         let mut welcome = Vec::new();
+        // PDF tiles: pages, not the text Neovim's cursor is in.
+        let mut pages = Vec::new();
+        self.pdfs.frame();
         let tiles_area = self.tiles_area();
         let title_h = self.title_h();
         let order: Vec<u64> = self.ws().layout.ids().iter().filter_map(|id| self.ws().tiles.get(id).copied()).collect();
@@ -1193,6 +1350,10 @@ impl App {
             if info.empty && s.flag("welcome.show") {
                 chrome::welcome(cr, s, *r, self.cursor_on);
                 welcome.push(grid);
+            } else if let Some(win) = self.screen.wins.get(&grid).and_then(screen::handle_number).filter(|_| info.filetype == "pdf" && s.flag("pdf.render"))
+                && self.pdfs.draw(cr, *r, win, self.painter.scale, (s.color("colors.select"), s.color("colors.focus")), s.flag("pdf.dark"))
+            {
+                pages.push(grid);
             } else if let Some((x, y)) = self.origin(grid, &rects) {
                 self.blit(cr, grid, x, y);
                 if let Some((textoff, plots)) = self.screen.wins.get(&grid).and_then(screen::handle_number).and_then(|w| self.plots.get(&w)) {
@@ -1247,10 +1408,25 @@ impl App {
         let line_y = h - self.message_h();
         match self.statusline() {
             "nvim" if laststatus == 3 => outer_row(cmdheight + 1, line_y - ch),
-            "vvim" => chrome::statusline(cr, s, &self.status(), line_y - self.status_h(), w),
+            "vvim" => {
+                let (from, to) = chrome::statusline(cr, s, &self.status(), line_y - self.status_h(), w);
+                self.cmd_slot.set(Some(Rect { x: from, y: line_y - self.status_h(), w: (to - from).max(0.0), h: self.status_h() }));
+            }
             _ => {}
         }
-        if (s.flag("message_line") && !self.zen()) || commandline {
+        let msg_in_bar = self.screen.msg.and_then(|(grid, _)| self.bar_origin(grid).map(|o| (grid, o)));
+        if let Some(slot) = self.cmd_slot.get().filter(|_| self.message_in_bar())
+            && let Some((x, y)) = self.bar_origin(1)
+        {
+            let _ = cr.save();
+            cr.rectangle(slot.x, slot.y + (slot.h - ch) / 2.0, slot.w, ch);
+            cr.clip();
+            self.blit(cr, 1, x, y);
+            if let Some((grid, (x, y))) = msg_in_bar {
+                self.blit(cr, grid, x, y);
+            }
+            let _ = cr.restore();
+        } else if (s.flag("message_line") && !self.zen()) || commandline {
             render::rgb(cr, self.screen.bg);
             cr.rectangle(0.0, h - ch, w, ch);
             let _ = cr.fill();
@@ -1260,7 +1436,7 @@ impl App {
                 outer_row(1, h - ch);
             }
         }
-        if let Some((grid, _)) = self.screen.msg
+        if let Some((grid, _)) = self.screen.msg.filter(|_| msg_in_bar.is_none())
             && let Some((x, y)) = self.origin(grid, &rects)
         {
             self.blit(cr, grid, x, y);
@@ -1270,16 +1446,21 @@ impl App {
             _ => None,
         };
         if let Some(notice) = summary.as_ref().or(self.notice.as_ref()).filter(|_| !commandline) {
+            // On the message line, or in the statusline's middle when the command line is there.
+            let line = match self.cmd_slot.get().filter(|_| self.message_in_bar()) {
+                Some(slot) => Rect { x: slot.x, y: slot.y + (slot.h - ch) / 2.0, w: slot.w, h: ch },
+                None => Rect { x: 0.0, y: h - ch, w, h: ch },
+            };
             render::rgb(cr, self.screen.bg);
-            cr.rectangle(0.0, h - ch, w, ch);
+            cr.rectangle(line.x, line.y, line.w, line.h);
             let _ = cr.fill();
             let layout = pangocairo::functions::create_layout(cr);
             layout.set_font_description(Some(&self.painter.font));
             layout.set_text(&notice.split_whitespace().collect::<Vec<_>>().join(" "));
-            layout.set_width(((w - 16.0) * pango::SCALE as f64) as i32);
+            layout.set_width(((line.w - 16.0).max(0.0) * pango::SCALE as f64) as i32);
             layout.set_ellipsize(pango::EllipsizeMode::End);
             render::rgb(cr, s.color("colors.modified"));
-            cr.move_to(8.0, h - ch + (ch - layout.pixel_size().1 as f64) / 2.0);
+            cr.move_to(line.x + 8.0, line.y + (ch - layout.pixel_size().1 as f64) / 2.0);
             pangocairo::functions::show_layout(cr, &layout);
         }
 
@@ -1294,6 +1475,9 @@ impl App {
             let address = (self.browser.on && s.flag("browser.address_bar")).then(|| chrome::Address {
                 text: self.browser.address.as_deref().unwrap_or_else(|| tab.map_or("", |t| t.uri.as_str())),
                 editing: self.browser.address.is_some(),
+                selected: self.browser.address_selected,
+                caret: self.browser.address_caret,
+                private: s.flag("browser.private") && s.flag("browser.private_mark"),
                 progress: tab.map_or(0.0, |t| t.progress),
             });
             hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown(), address }, w));
@@ -1324,8 +1508,9 @@ impl App {
         let (grid, ..) = self.screen.cursor;
         let blinked_off = (s.flag("cursor.blink") && !self.cursor_on) || self.tree_focus || self.popup.is_some();
         if !welcome.contains(&grid)
+            && !pages.contains(&grid)
             && !blinked_off
-            && let Some((x, y)) = self.origin(grid, &rects)
+            && let Some((x, y)) = self.bar_origin(grid).or_else(|| self.origin(grid, &rects))
         {
             let _ = cr.save();
             if let Some(r) = rects.get(&grid) {
@@ -1465,6 +1650,9 @@ fn run_script(mut steps: std::collections::VecDeque<String>) {
                     match a.tile_drag.take() {
                         Some(TileDrag::Border { tile, vertical }) => a.drag_border(tile, vertical, x2, y2),
                         Some(TileDrag::Move { tile }) => a.drop_tile(tile, x2, y2),
+                        None if a.pdfs.motion(x2, y2) => {
+                            a.pdf_release();
+                        }
                         None => eprintln!("vvim: drag at {x1},{y1} hit no gap or tile"),
                     }
                     a.held = None;
@@ -1477,12 +1665,19 @@ fn run_script(mut steps: std::collections::VecDeque<String>) {
             if let [x, y] = xy[..] {
                 with(|a| {
                     a.press(button, x, y, gdk::ModifierType::empty());
-                    if let Some((b, _)) = a.held.take()
+                    if a.pdf_release() {
+                    } else if let Some((b, _)) = a.held.take()
                         && let Some(at) = a.cell_at(x, y)
                     {
                         a.mouse(b, "release", gdk::ModifierType::empty(), at);
                     }
                 });
+            }
+        }
+        // `wheel:x,y,notches` (negative: up).
+        "wheel" => {
+            if let [x, y, dy] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
+                with(|a| a.wheel(x, y, dy, gdk::ModifierType::empty()));
             }
         }
         "quit" => {
@@ -1573,7 +1768,7 @@ impl App {
         if let popup::RebindStep::Done(combo) = step {
             match self.settings.rebind(r.action, &combo) {
                 Some(text) => {
-                    self.notice = Some(match self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+                    self.notice = Some(match save_file(&self.state_file, text) {
                         Ok(()) => "keys saved to state.lua".into(),
                         Err(e) => format!("vvim: cannot save {}: {e}", self.state_file.display()),
                     });
@@ -1721,7 +1916,52 @@ impl App {
         self.area.queue_draw();
     }
 
+    /// A page's permission request as a menu at the top of the tiles; another popup open: it waits.
+    fn ask_permission(&mut self) {
+        let Some((kind, site)) = self.browser.asking() else { return };
+        if self.popup.is_some() {
+            return;
+        }
+        let what = match kind {
+            "camera" => "camera and microphone",
+            k => k,
+        };
+        let items = vec![
+            (format!("allow {what} once · {site}"), "perm_once", false),
+            (format!("always allow {what} on {site}"), "perm_always", false),
+            ("-".to_string(), "-", false),
+            (format!("deny {what} once"), "perm_deny", true),
+            (format!("never allow {what} on {site}"), "perm_never", true),
+        ];
+        let r = self.tiles_area();
+        self.popup = Some(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
+        self.area.queue_draw();
+    }
+
+    fn answer_permission(&mut self, id: &str) {
+        let allow = matches!(id, "perm_once" | "perm_always");
+        if matches!(id, "perm_always" | "perm_never")
+            && let Some((kind, site)) = self.browser.asking()
+        {
+            let kept = browser::remember(self.settings.text("browser.site_permissions"), &site, kind, allow);
+            if self.save_state("browser.site_permissions", Val::Text(kept)) {
+                self.apply_settings(self.settings.clone());
+            } else {
+                self.notice = Some("browser.site_permissions is set in vvim.lua: answered once".into());
+            }
+        }
+        self.browser.answer(allow);
+        self.ask_permission();
+    }
+
     fn close_popup(&mut self) {
+        // Esc on a permission question is a no.
+        let question = matches!(&self.popup, Some(popup::Popup::Menu(m)) if m.items.first().is_some_and(|i| i.1.starts_with("perm_")));
+        if question {
+            self.popup = None;
+            self.answer_permission("perm_deny");
+            return;
+        }
         if let Some(popup::Popup::Themes(t)) = &self.popup {
             let original = t.original.clone();
             if self.settings.text("theme") != original {
@@ -1737,6 +1977,7 @@ impl App {
             self.last_run = Some(r);
         }
         self.area.queue_draw();
+        self.ask_permission();
     }
 
     fn outcome(&mut self, o: popup::Outcome) {
@@ -1820,7 +2061,9 @@ impl App {
                         (None, 0)
                     }
                 };
-                if id == "launch" {
+                if id.starts_with("perm_") {
+                    self.answer_permission(id);
+                } else if id == "launch" {
                     self.launch_chosen(selected);
                 } else {
                     self.menu_pick(id, path);
@@ -2185,9 +2428,23 @@ impl App {
 
     /// Writes one choice to state.lua (unless vvim.lua locks it).
     /// Sets and saves a setting; false when it is locked or not a valid value.
+    /// Ctrl+Shift+B: ad blocking off (or back on) for the current tab's site, which reloads.
+    fn site_adblock(&mut self) {
+        let Some(site) = self.browser.site() else { return };
+        let value = self.settings.toggle_listed("browser.adblock_off", &site);
+        if !self.save_state("browser.adblock_off", value) {
+            self.notice = Some("browser.adblock_off is set in vvim.lua".into());
+            return;
+        }
+        self.apply_settings(self.settings.clone());
+        let on = self.settings.listed_on("browser.adblock_off", &site);
+        self.notice = Some(format!("ad blocking {} on {site}", if on { "on" } else { "off" }));
+        self.browser.reload();
+    }
+
     fn save_state(&mut self, key: &str, value: Val) -> bool {
         let Some(text) = self.settings.set_state(key, value) else { return false };
-        if let Err(e) = self.state_file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&self.state_file, text)) {
+        if let Err(e) = save_file(&self.state_file, text) {
             self.notice = Some(format!("vvim: cannot save {}: {e}", self.state_file.display()));
         }
         true
@@ -2352,11 +2609,68 @@ impl App {
             && let Some(tile) = self.tile_at(x, y)
         {
             self.tile_drag = Some(TileDrag::Move { tile });
+        } else if button == "left" && self.pdf_at(x, y).is_some() && self.pdfs.press(x, y) {
+            self.tree_focus = false;
+            self.area.queue_draw();
         } else if let Some(at) = self.cell_at(x, y) {
             self.tree_focus = false;
             self.held = Some((button, at.0));
             self.mouse(button, "press", state, at);
         }
+    }
+
+    /// The mouse wheel at `(x, y)`, `dy` notches down (negative: up).
+    fn wheel(&mut self, x: f64, y: f64, dy: f64, state: gdk::ModifierType) {
+        if self.popup.is_some() {
+            // A popup takes the wheel as Down/Up, so the tiles under it stay put.
+            let key = if dy > 0.0 { gdk::Key::Down } else { gdk::Key::Up };
+            for _ in 0..(dy.abs().round() as usize).max(1) {
+                self.popup_key(key, gdk::ModifierType::empty());
+            }
+        } else if let Some(r) = self.tree_area().filter(|r| x < r.x + r.w && y >= r.y) {
+            let rows = tree::visible_rows(&self.settings, r);
+            let max = self.tree.rows.len().saturating_sub(rows);
+            self.tree.top = self.tree.top.saturating_add_signed(dy.round() as isize * 3).min(max);
+            self.area.queue_draw();
+        } else if self.debug_area().is_some_and(|r| x >= r.x && y >= r.y) {
+            let over = match chrome::hit_at(&self.hits, x, y) {
+                Some(chrome::Hit::Debug(h)) => Some(h),
+                _ => None,
+            };
+            self.debug_wheel(over, dy.round() as isize * 3);
+        } else if let Some((win, ..)) = self.pdf_at(x, y) {
+            self.pdfs.wheel(win, dy * 4.0 * self.painter.cell.1, state.contains(gdk::ModifierType::SHIFT_MASK));
+            self.area.queue_draw();
+        } else if let Some(at) = self.cell_at(x, y) {
+            for _ in 0..(dy.abs().round() as usize).max(1) {
+                self.mouse("wheel", if dy > 0.0 { "down" } else { "up" }, state, at);
+            }
+        }
+    }
+
+    /// The left button let go over a PDF press: a click moves the cursor, a drag selects
+    /// (into the primary selection, for middle-click paste). `false`: no PDF press was on.
+    fn pdf_release(&mut self) -> bool {
+        let Some(done) = self.pdfs.release() else { return false };
+        match done {
+            pdf::Released::Click(win, page, frac) => self.lua("require('vvim').pdf_goto(...)", vec![win.into(), (page as u64).into(), frac.into()]),
+            pdf::Released::Selected(text) => {
+                WidgetExt::display(&self.window).primary_clipboard().set_text(&text);
+                self.notice = Some("selected: Alt+C copies it".into());
+            }
+        }
+        self.area.queue_draw();
+        true
+    }
+
+    /// The focused Neovim window's handle.
+    fn focused_win(&self) -> Option<i64> {
+        self.focused_grid().and_then(|g| self.screen.wins.get(&g)).and_then(screen::handle_number)
+    }
+
+    /// The PDF page under `(x, y)`, unless a floating window is on top of it.
+    fn pdf_at(&self, x: f64, y: f64) -> Option<(i64, usize, f64)> {
+        self.pdfs.at(x, y).filter(|_| !self.cell_at(x, y).is_some_and(|(grid, ..)| self.screen.floats.contains_key(&grid)))
     }
 
     /// The grid cell under window point `(x, y)`: floats first (top-most), then tiles.
@@ -2520,7 +2834,7 @@ impl App {
                     browser::Hit::Tab(i) => b.select(s, i),
                     browser::Hit::Close(i) => b.close(s, i),
                     browser::Hit::New => b.new_tab(s),
-                    browser::Hit::Address => b.address = Some(String::new()),
+                    browser::Hit::Address => b.edit_address(),
                     browser::Hit::Back => b.back(),
                     browser::Hit::Forward => b.forward(),
                     browser::Hit::Reload => b.reload(),
@@ -2595,6 +2909,7 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                 if let TileDrag::Move { tile } = drag {
                     a.drop_tile(tile, x, y);
                 }
+            } else if a.pdf_release() {
             } else if let Some((button, _)) = a.held.take()
                 && let Some(at) = a.cell_at(x, y)
             {
@@ -2621,6 +2936,9 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                 a.pointer_shape = shape;
                 a.area.set_cursor_from_name(shape);
             }
+            if a.pdfs.motion(x, y) {
+                a.area.queue_draw();
+            }
             if let Some((button, grid)) = a.held
                 && let Some(at) = a.cell_at(x, y).filter(|at| at.0 == grid)
             {
@@ -2632,31 +2950,7 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE);
     scroll.connect_scroll(|s, _, dy| {
         let state = s.current_event_state();
-        with(|a| {
-            let (x, y) = a.pointer;
-            if a.popup.is_some() {
-                // A popup takes the wheel as Down/Up, so the tiles under it stay put.
-                let key = if dy > 0.0 { gdk::Key::Down } else { gdk::Key::Up };
-                for _ in 0..(dy.abs().round() as usize).max(1) {
-                    a.popup_key(key, gdk::ModifierType::empty());
-                }
-            } else if let Some(r) = a.tree_area().filter(|r| x < r.x + r.w && y >= r.y) {
-                let rows = tree::visible_rows(&a.settings, r);
-                let max = a.tree.rows.len().saturating_sub(rows);
-                a.tree.top = a.tree.top.saturating_add_signed(dy.round() as isize * 3).min(max);
-                a.area.queue_draw();
-            } else if a.debug_area().is_some_and(|r| x >= r.x && y >= r.y) {
-                let over = match chrome::hit_at(&a.hits, x, y) {
-                    Some(chrome::Hit::Debug(h)) => Some(h),
-                    _ => None,
-                };
-                a.debug_wheel(over, dy.round() as isize * 3);
-            } else if let Some(at) = a.cell_at(x, y) {
-                for _ in 0..(dy.abs().round() as usize).max(1) {
-                    a.mouse("wheel", if dy > 0.0 { "down" } else { "up" }, state, at);
-                }
-            }
-        });
+        with(|a| a.wheel(a.pointer.0, a.pointer.1, dy, state));
         glib::Propagation::Stop
     });
     area.add_controller(scroll);
@@ -2718,6 +3012,18 @@ fn hyprland_opaque(on: bool) {
     });
 }
 
+/// Writes `text` to `path` whole or not at all: a temporary file renamed over it, so a crash
+/// mid-write never leaves a cut-off settings file. A symlinked file (dotfiles) stays a link.
+pub(crate) fn save_file(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_file_name(format!("{}.tmp", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
 /// `name copy.ext`, then `name copy 2.ext`… beside `path`.
 fn duplicate_path(path: &Path) -> PathBuf {
     let stem = path.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
@@ -2762,9 +3068,9 @@ fn omarchy_colours() -> Option<(u32, u32)> {
 fn browser_event(e: browser::Event) {
     with(|a| {
         match a.browser.event(&a.settings, e) {
-            Some(browser::Event::Open(uri)) => a.browser.open(&a.settings, &uri),
             Some(browser::Event::Download(file)) => a.notice = Some(format!("downloading to {file}")),
             Some(browser::Event::Notice(text)) => a.notice = Some(text),
+            Some(browser::Event::Ask) => a.ask_permission(),
             _ => {}
         }
         a.area.queue_draw();
@@ -2848,6 +3154,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
         rows: (1, 0),
         plugins: Vec::new(),
         plots: HashMap::new(),
+        pdfs: pdf::Pdfs::default(),
         pngs: HashMap::new(),
         cell_sent: (0.0, 0.0),
         rel_sent: None,
@@ -2866,13 +3173,15 @@ fn build(app: &gtk4::Application, args: &[String]) {
         pointer: (0.0, 0.0),
         held: None,
         tile_drag: None,
+        cmd_slot: std::cell::Cell::new(None),
+        browser_tab: None,
         pointer_shape: None,
         state_file: state_file.clone(),
         vvim_lua: config.clone(),
         _omarchy_watch: watch_omarchy(),
         opaque_told: None,
         tree: tree::Tree::default(),
-        browser: browser::Browser::new(web, state_file.with_file_name("tabs"), xdg("XDG_DATA_HOME", ".local/share").join("vvim/web"), xdg("XDG_CACHE_HOME", ".cache").join("vvim/web"), browser_event),
+        browser: browser::Browser::new(web, xdg("XDG_CONFIG_HOME", ".config").join("vvim/web"), state_file.with_file_name("tabs"), xdg("XDG_DATA_HOME", ".local/share").join("vvim/web"), xdg("XDG_CACHE_HOME", ".cache").join("vvim/web"), browser_event),
         tree_open: None,
         tree_focus: false,
         tree_scanned: Instant::now(),
@@ -3000,6 +3309,22 @@ fn main() -> glib::ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn save_file_replaces_whole_and_keeps_links() {
+        let dir = std::env::temp_dir().join(format!("vvim-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let real = dir.join("dotfiles/state.lua");
+        super::save_file(&real, "one").unwrap();
+        let link = dir.join("state/state.lua");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        super::save_file(&link, "two").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "two");
+        assert!(!dir.join("dotfiles/state.lua.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Saving writes the user's file, so it is checked in a real Neovim (skipped without one).
     #[test]
     fn notebooks_round_trip_through_neovim() {

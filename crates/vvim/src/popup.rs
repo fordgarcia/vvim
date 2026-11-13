@@ -247,21 +247,53 @@ fn search(cr: &Context, s: &Settings, r: Rect, query: &str, prompt_colour: u32) 
 }
 
 /// Typing into a query: printable keys, Backspace, Ctrl+U (clear), Ctrl+W or Ctrl+Backspace (word).
+/// Arrows, Home, End and Delete are left to the popup (its list).
 pub fn edit_query(query: &mut String, key: gdk::Key, state: gdk::ModifierType) -> bool {
+    if matches!(key, gdk::Key::Left | gdk::Key::Right | gdk::Key::Home | gdk::Key::End | gdk::Key::Delete) {
+        return false;
+    }
+    let mut caret = query.len();
+    edit_at(query, &mut caret, key, state)
+}
+
+/// `edit_query` at a caret (a byte index): also ←/→, Home/End and Delete.
+pub fn edit_at(text: &mut String, caret: &mut usize, key: gdk::Key, state: gdk::ModifierType) -> bool {
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+    if !text.is_char_boundary(*caret) {
+        *caret = text.len();
+    }
+    let before = |t: &String, c: usize| t[..c].chars().next_back().map_or(c, |ch| c - ch.len_utf8());
+    let after = |t: &String, c: usize| t[c..].chars().next().map_or(c, |ch| c + ch.len_utf8());
     match key {
+        gdk::Key::Left => *caret = before(text, *caret),
+        gdk::Key::Right => *caret = after(text, *caret),
+        gdk::Key::Home => *caret = 0,
+        gdk::Key::End => *caret = text.len(),
         gdk::Key::BackSpace if !ctrl => {
-            query.pop();
+            let from = before(text, *caret);
+            text.replace_range(from..*caret, "");
+            *caret = from;
         }
-        gdk::Key::u if ctrl => query.clear(),
+        gdk::Key::Delete => {
+            let to = after(text, *caret);
+            text.replace_range(*caret..to, "");
+        }
+        gdk::Key::u if ctrl => {
+            text.replace_range(..*caret, "");
+            *caret = 0;
+        }
         gdk::Key::w | gdk::Key::BackSpace if ctrl => {
-            let trimmed = query.trim_end().len();
-            let cut = query[..trimmed].rfind([' ', '/', '.']).map_or(0, |i| i + 1);
-            query.truncate(cut);
+            let trimmed = text[..*caret].trim_end().len();
+            let cut = text[..trimmed].rfind([' ', '/', '.']).map_or(0, |i| i + 1);
+            text.replace_range(cut..*caret, "");
+            *caret = cut;
         }
         _ if ctrl || state.contains(gdk::ModifierType::ALT_MASK) => return false,
         _ => match key.to_unicode().filter(|c| !c.is_control()) {
-            Some(c) => query.push(c),
+            Some(c) => {
+                text.insert(*caret, c);
+                *caret += c.len_utf8();
+            }
             None => return false,
         },
     }
@@ -398,6 +430,8 @@ fn describe(action: &str) -> (&'static str, String) {
         "web_zoom_in" => ("browser", "zoom in"),
         "web_zoom_out" => ("browser", "zoom out"),
         "web_zoom_reset" => ("browser", "zoom back to the page zoom setting"),
+        "web_site_adblock" => ("browser", "ad blocking off / on for this site"),
+        "web_private" => ("browser", "private / normal mode"),
         "toggle_omarchy" => ("view", "follow Omarchy's theme"),
         "code_bigger" => ("view", "code size up"),
         "code_smaller" => ("view", "code size down"),
@@ -421,6 +455,12 @@ fn key_label(mods: &str, key: &str) -> String {
         "return" => "Return".into(),
         "equal" => "=".into(),
         "minus" => "-".into(),
+        // GDK's name for Shift+Tab.
+        "tab" | "iso_left_tab" => "Tab".into(),
+        "bracketleft" => "[".into(),
+        "bracketright" => "]".into(),
+        "plus" | "kp_add" => "+".into(),
+        "kp_subtract" => "-".into(),
         k if k.chars().count() == 1 => k.to_uppercase(),
         k => k.to_string(),
     };
@@ -542,7 +582,7 @@ pub struct Files {
     matches: Vec<(usize, Vec<usize>)>,
     pub selected: usize,
     top: usize,
-    git: HashMap<PathBuf, char>,
+    pub git: HashMap<PathBuf, char>,
     /// Selected file's lines (up to a limit), line count and size.
     preview: Option<(PathBuf, Vec<String>, usize, u64)>,
     /// What Enter does: open here (Alt+P, Alt+F) or in a new tile (Alt+E).
@@ -1161,14 +1201,14 @@ impl SettingsPage {
 
     /// A plugin row's value is in `plugins.off`, so that row locks with it.
     fn locked(s: &Settings, d: &crate::settings::Def) -> bool {
-        s.locked.contains(d.key) || d.key.starts_with("plugin:") && s.locked.contains("plugins.off") || d.key.strip_prefix("bind.").is_some_and(|a| s.bind_locked.contains(a))
+        s.locked.contains(d.key) || crate::settings::off_list(d.key).is_some_and(|(list, _)| s.locked.contains(list)) || d.key.strip_prefix("bind.").is_some_and(|a| s.bind_locked.contains(a))
     }
 
     fn on(&self, s: &Settings, d: &crate::settings::Def) -> bool {
         if let Some(repo) = d.key.strip_prefix("github:") {
             return self.added.contains(repo);
         }
-        d.key.strip_prefix("plugin:").map_or_else(|| s.flag(d.key), |name| s.plugin_on(name))
+        crate::settings::off_list(d.key).map_or_else(|| s.flag(d.key), |(list, name)| s.listed_on(list, name))
     }
 
     fn change(&self, s: &Settings, d: &crate::settings::Def, delta: f64) -> Outcome {
@@ -1176,8 +1216,8 @@ impl SettingsPage {
         if Self::locked(s, d) || d.key.starts_with("bind.") {
             return Outcome::Keep;
         }
-        if let Some(name) = d.key.strip_prefix("plugin:") {
-            return Outcome::Set("plugins.off", s.toggle_plugin(name));
+        if let Some((list, name)) = crate::settings::off_list(d.key) {
+            return Outcome::Set(list, s.toggle_listed(list, name));
         }
         if d.key.starts_with("github:") {
             return Outcome::Set(d.key, Val::Bool(!self.on(s, d)));
@@ -2134,6 +2174,25 @@ impl Themes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_caret_edits_in_the_middle() {
+        let none = gdk::ModifierType::empty();
+        let (mut t, mut c) = ("exmple.com/é".to_string(), 0);
+        for k in [gdk::Key::Right, gdk::Key::Right] {
+            edit_at(&mut t, &mut c, k, none);
+        }
+        edit_at(&mut t, &mut c, gdk::Key::a, none);
+        assert_eq!((t.as_str(), c), ("example.com/é", 3));
+        edit_at(&mut t, &mut c, gdk::Key::End, none);
+        edit_at(&mut t, &mut c, gdk::Key::BackSpace, none);
+        assert_eq!((t.as_str(), c), ("example.com/", 12));
+        edit_at(&mut t, &mut c, gdk::Key::Home, none);
+        edit_at(&mut t, &mut c, gdk::Key::Delete, none);
+        assert_eq!(t, "xample.com/");
+        let mut q = "abc".to_string();
+        assert!(!edit_query(&mut q, gdk::Key::Left, none));
+    }
 
     #[test]
     fn menus_skip_separators() {

@@ -4,7 +4,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=vvim
-pkgver=0.7.0alpha28
+pkgver=0.8.0alpha14
 pkgrel=1
 pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
 arch=('x86_64' 'aarch64')
@@ -23,7 +23,8 @@ optdepends=('ttf-jetbrains-mono: the designed font (falls back to the default mo
             'omarchy: the palette button follows its theme'
             'webkitgtk-6.0: the browser plugin (Alt+Shift+M); Settings › plugins › browser installs it'
             'gst-plugins-bad: video and sound in the browser'
-            'gst-libav: video in the browser (YouTube)')
+            'gst-libav: video in the browser (YouTube)'
+            'poppler-glib: PDFs shown as pages (/ finds words)')
 options=('!debug' '!lto')
 
 _root="$(realpath "$startdir/../..")"

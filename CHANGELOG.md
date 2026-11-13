@@ -1,5 +1,102 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.14 (2026-11-12): one bottom bar by default; new workspaces keep the browser
+
+- **Changed: the command line is in the statusline by default** (one bottom bar). For two bars as before, turn off Settings › bars › "command line in the statusline". A setting you already saved keeps its value.
+- **Fixed: a new workspace with the browser open closed when you left it**, as if it were empty. Workspaces without a folder still close when left, but not while the browser is open on them.
+
+## VVIM 0.8.0-alpha.13 (2026-11-12): command line in the statusline
+
+- **New: one bottom bar, if you like** (Settings › bars › "command line in the statusline", off by default). Commands you type, Neovim's messages and VVIM's notices show in the middle of the statusline, and the line under it goes away. A long command slides left so the cursor stays in view. Messages longer than one line (and "Press ENTER") still open above the bar, as in Neovim. Off: two bars, as before. Works with VVIM's own statusline (not with "nvim" or "off").
+
+## VVIM 0.8.0-alpha.12 (2026-11-12): select, zoom and a scrollbar in PDFs; browser per workspace
+
+- **New: select text in a PDF by dragging with the left button**, across pages too. Alt+C copies it; it is also in the middle-click selection. Dragging past the top or bottom edge scrolls.
+- **New: Alt+= and Alt+- zoom a PDF** (from a quarter to three times the tile's width) while it is the focused window; elsewhere they still change the code size. Shift+wheel moves a zoomed page sideways.
+- **New: a scrollbar on PDF tiles.** Drag its thumb, or click the bar to jump there.
+- **Changed: browser mode belongs to the workspace you opened it on.** Other workspaces show their own tiles; going back shows the browser again with its tabs. Alt+W on another workspace moves the browser there.
+
+## VVIM 0.8.0-alpha.11 (2026-11-12): safer saves, no freeze on Alt+P
+
+- **Fixed: a crash while saving could wipe your settings.** `state.lua`, the recent folders list and the browser's saved tabs are now written to a temporary file first and then swapped in, so they are either the old version or the new one, never half-written. If one of them is a symlink (a dotfiles setup), it stays a symlink.
+- **Fixed: Alt+P could freeze VVIM for seconds in a very large git repository** in another folder. The file list opens at once; the git marks appear a moment later.
+
+## VVIM 0.8.0-alpha.10 (2026-11-12): PDF wheel, clicks and dark pages; sign-in pop-ups
+
+- **New: the mouse wheel scrolls a PDF's pages** without moving the cursor; `j`, `k`, `n` bring the view back to it. A green mark in the left margin shows where the cursor is.
+- **New: a click on a page puts the cursor there** (near the line you clicked), e.g. to copy with `y`.
+- **New: dark PDF pages** (Settings › editor › dark PDF pages): light text on dark paper. Pictures come out as negatives.
+- **New: regex searches light their matches on the pages** (`/Hand.ing`, `/ijs_\w\+`), not only plain words. A search with more than 30 different matches (like `/\w\+`) moves the cursor but lights nothing, so scrolling stays fast.
+- **New: a PDF with no text (scanned pages) says so** when it opens: `/` can't find words in it. `ocrmypdf` can add a text layer.
+- **Fixed: sign-in pop-ups and school tools in the browser.** A window a page opens is still a tab, but it now stays linked to the page that opened it, so "Sign in with Google/Microsoft" pop-ups and tools in Canvas and similar sites can send their answer back. When the pop-up closes itself, its tab closes and you are back on the page that opened it. That page stays loaded while its pop-up is open, even with "loaded tabs" at 1.
+
+## VVIM 0.8.0-alpha.9 (2026-11-12): copy and paste in the browser
+
+- **Fixed: Alt+C and Alt+V did nothing useful in browser mode** (they copied from Neovim). They now copy the page's selection and paste into the page, or copy / paste the address while you type in the search bar. Ctrl+C, Ctrl+V and Ctrl+A keep working as in any browser.
+
+## VVIM 0.8.0-alpha.8 (2026-11-12): unloaded tabs keep their history
+
+- **Fixed: a tab that unloaded** (beyond "loaded tabs", or idle) **lost its Back and Forward history.** It now comes back where it was, with its history. Text typed into a form and not sent is still lost.
+- The settings help for "loaded tabs" says so.
+
+## VVIM 0.8.0-alpha.7 (2026-11-12): private and normal mode, browser keybinds, search bar cursor
+
+- **New: Ctrl+Shift+P** switches between private mode (nothing kept on disk, as LibreWolf) and normal mode (logins, site data and your tabs are kept between starts). Open pages reload in the new mode. Also in browser settings › privacy › private mode.
+- **New: "private" mark** beside the search bar while private mode is on (browser settings › look › private mark).
+- **New: browser settings › keybinds**: the browser's keys, changed the same way as in the main settings.
+- **New: a cursor in the search bar**: ←/→, Home and End move it; typing, Backspace, Delete and Ctrl+W work where it is. With the address selected (Ctrl+L), ← or Home starts at its beginning, → or End at its end.
+- Key names read better in the keybinds lists (Ctrl+Shift+Tab, Ctrl+[).
+
+## VVIM 0.8.0-alpha.6 (2026-11-12): permission prompts
+
+- **New: pages ask before using your camera, location or notifications.** A menu offers: allow once, always allow on this site, deny once, never allow on this site. Esc (or a click outside) denies.
+- **New: "ask me" switch** (browser settings › permissions, on by default). Off: no prompts, and the camera / location / notifications switches answer, as before (all off: denied).
+- **New: "answers per site"**: what you chose with "always" / "never", e.g. `meet.example.com camera=allow`. Edit it there, or empty it to forget them all.
+
+## VVIM 0.8.0-alpha.5 (2026-11-12): PDF viewer
+
+- **New: PDFs open as their pages.** Open a `.pdf` like any file (Alt+F, the tree, `:e`). Vim's keys move through it: `j`/`k`, `gg`/`G`, `Ctrl+D`/`Ctrl+U`, and `/word` in the bottom bar finds a word, jumps to its page and highlights it there; `n`/`N` go to the next and previous match. Needs `poppler-glib` (already installed with most PDF readers). Settings › editor › PDF pages turns it off to read the PDF as plain text.
+- The PDF's text is a read-only buffer, so you can also copy from it (`y`).
+
+## VVIM 0.8.0-alpha.4 (2026-11-12): ad blocking per site
+
+- **New: Ctrl+Shift+B** turns ad blocking off for the current site (or back on), and reloads it. The sites are kept in browser settings › privacy › "ads allowed on" (`browser.adblock_off`). Rebindable in Settings › keybinds.
+- **Removed: the "link pings" setting** from alpha.30: WebKit no longer has that switch (its setting does nothing), so it was a row with no effect.
+
+## VVIM 0.8.0-alpha.3 (2026-11-12): ads on the first page
+
+- **Fixed: the first pages after starting the browser showed ads.** Ad blocking takes a moment to get ready, and pages loaded before it was ready weren't filtered. Pages now wait for it, for at most 5 seconds (the very first start, which downloads the lists, can take longer: those first pages aren't filtered).
+- **Fixed: every VVIM update left a 45 MB copy of the compiled filter lists** in `~/.cache/vvim/web/filters`. Old copies are now deleted.
+- Still not blocked: ads that need uBlock Origin's scripts (YouTube and Twitch video ads, some anti-adblock walls). Network ads and ad boxes are.
+
+## VVIM 0.8.0-alpha.2 (2026-11-12): user scripts and styles
+
+- **New: user scripts and styles** in the browser. Put Greasemonkey-style `*.user.js` files and `*.css` files in `~/.config/vvim/web/`. Scripts follow their header's `@match`, `@include`, `@exclude`, `@run-at` and `@noframes`; styles apply to every site, or to the `@match` lines in a `==UserStyle==` header. Each file gets an on/off switch in browser settings › scripts, the same way plugins do (`browser.scripts_off` in `vvim.lua`). Reload a page to apply.
+- Not yet: scripts that use Greasemonkey's `GM_*` functions, and Stylus's `@-moz-document` site blocks.
+- **Changed:** privacy switches that work through page scripts (GPC, fingerprinting, canvas, link cleaning) now apply when you reload a page, not only in new tabs.
+
+## VVIM 0.8.0-alpha.1 (2026-11-12): less memory
+
+0.8.0 is the browser's release: 0.7.0 was the editor. It is final once the browser has been checked on a real desktop.
+
+- **New: loaded tabs** (browser › memory, default 2): only your most recent tabs keep their page in memory; older ones reload when you open them. Each loaded tab is a WebKit process of 60 MB or more.
+- **New: page memory limit** (default 1024 MB): WebKit frees a page's caches early, and stops a page that reaches twice the limit (you get a notice; Ctrl+R reloads it).
+- **New: back/forward cache** (off): pages you leave no longer stay in memory; Back reloads them.
+- **Resist fingerprinting** now also sets the UTC time zone for pages.
+- **Less memory in the editor:** Neovim's outer grid keeps only the rows VVIM shows, and windows on other workspaces drop their pictures until you come back (about 8 MB each on a 1080p screen).
+
+## VVIM 0.7.0-alpha.30 (2026-11-12): LibreWolf's privacy defaults in the browser
+
+- **New: resist fingerprinting** (on, as in LibreWolf): pages see the most common WebKit browser (Safari on a Mac), 2 CPU cores and a screen the size of the window. Your time zone, language and fonts still show.
+- **New: canvas readback** (off, as in LibreWolf): pages that read back what they drew get a blank image, so drawings can't fingerprint you. Turn it on if a site's image editor or upload cropper gives blank results.
+- **New: WebGL** (off, as in LibreWolf): some 3D maps and games need it.
+- **New: DNS prefetching and link pings** settings (both off, as before).
+- All five are in browser settings › privacy and in `vvim.lua`. Fingerprinting and canvas apply to new tabs.
+
+## VVIM 0.7.0-alpha.29 (2026-11-12): Ctrl+L keeps the address
+
+- **Fixed: Ctrl+L (or a click on the search bar) emptied it.** It now fills in the page's address, selected, as browsers do: typing replaces it, and ←, →, Home or End keep it so you can edit the end (Backspace, Ctrl+W).
+
 ## VVIM 0.7.0-alpha.28 (2026-11-12): hide the browser's tabs
 
 - **Fixed: Alt+B (and the top bar's tree button) didn't hide the tab list in browser mode.** It now shows and hides the tabs; the page takes the room. The file tree keeps its own shown/hidden state for when you leave browser mode.

@@ -50,14 +50,14 @@ pub const SECTIONS: &[&str] = &["appearance", "editor", "layout", "tree", "bars"
 pub const SETUP_SECTIONS: &[&str] = &["look", "parts", "plugins", "share"];
 
 /// The browser's own settings page (Alt+, in browser mode); `web_section` fills it.
-pub const WEB_SECTIONS: &[&str] = &["general", "search", "privacy", "permissions", "look"];
+pub const WEB_SECTIONS: &[&str] = &["general", "search", "privacy", "permissions", "scripts", "memory", "look", "keybinds"];
 
 /// Search engines that don't profile you; `browser::target` has their addresses.
 pub const ENGINES: &[&str] = &["duckduckgo", "brave", "startpage", "mojeek"];
 
 const SETUP_LOOK: &[&str] = &["theme", "theme.omarchy", "layout", "code.font", "code.size", "code.bold", "code.italic", "ui.size", "editor.vim_keys", "cursor.blink", "window.opaque"];
 const SETUP_PARTS: &[&str] = &[
-    "topbar.show", "topbar.wordmark", "topbar.clock", "topbar.tools", "topbar.tree_toggle", "tree.open", "statusline.source", "tiles.name_tags", "welcome.show", "welcome.quotes", "message_line", "cmdline.popup", "zen",
+    "topbar.show", "topbar.wordmark", "topbar.clock", "topbar.tools", "topbar.tree_toggle", "tree.open", "statusline.source", "tiles.name_tags", "welcome.show", "welcome.quotes", "message_line", "statusline.commandline", "cmdline.popup", "zen",
 ];
 
 pub fn setup_section(key: &str) -> Option<&'static str> {
@@ -72,11 +72,19 @@ pub fn setup_section(key: &str) -> Option<&'static str> {
 }
 
 pub fn web_section(key: &str) -> Option<&'static str> {
+    if key.starts_with("script:") {
+        return Some("scripts");
+    }
+    if let Some(action) = key.strip_prefix("bind.") {
+        return (action == "browser" || action.starts_with("web_")).then_some("keybinds");
+    }
     Some(match key.strip_prefix("browser.")? {
         "search" => "search",
-        "private" | "adblock" | "blocklists" | "third_party_cookies" | "tracking_prevention" | "https_only" | "strip_tracking" | "gpc" | "webrtc" | "javascript" => "privacy",
-        "camera" | "location" | "notifications" | "popups" | "autoplay" => "permissions",
-        "address_bar" | "zoom" | "font_size" | "smooth_scroll" => "look",
+        "private" | "adblock" | "adblock_off" | "blocklists" | "third_party_cookies" | "tracking_prevention" | "https_only" | "strip_tracking" | "gpc" | "webrtc" | "javascript" | "resist_fingerprinting" | "canvas_readback" | "webgl" | "prefetch" => "privacy",
+        "permission_prompts" | "camera" | "location" | "notifications" | "site_permissions" | "popups" | "autoplay" => "permissions",
+        "address_bar" | "private_mark" | "zoom" | "font_size" | "smooth_scroll" => "look",
+        "live_tabs" | "memory_limit" | "page_cache" => "memory",
+        "scripts_off" => "scripts",
         _ => "general",
     })
 }
@@ -88,7 +96,7 @@ pub fn section(key: &str) -> &'static str {
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" => "motion",
-        k if k.starts_with("editor.") || k.starts_with("notebook.") => "editor",
+        k if k.starts_with("editor.") || k.starts_with("notebook.") || k.starts_with("pdf.") => "editor",
         k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") || k.starts_with("github:") => "plugins",
         k if k.starts_with("share.") => "share",
@@ -169,26 +177,40 @@ pub const DEFS: &[Def] = &[
     def("plugins.browser", Kind::Bool, "false", "browser", "web pages in VVIM (Alt+Shift+M), tabs in the tree's place; turning it on installs WebKitGTK (webkitgtk-6.0) and video codecs in a terminal tile when it is missing"),
     def("plugins.lazy_load", Kind::Bool, "true", "lazy-load", "heavy parts start on first use and stop when idle: the browser's pages, notebook kernels (their variables go with them)"),
     def("plugins.idle_minutes", num(5.0, 120.0), "30", "idle minutes", "lazy-load stops a part unused this long"),
+    def("browser.live_tabs", num(1.0, 20.0), "2", "loaded tabs", "pages kept in memory; older tabs unload and reload when you open them, with their history (unsent form text is lost)"),
+    def("browser.memory_limit", num(256.0, 8192.0), "1024", "page memory limit", "MB per page: WebKit frees caches above a third, harder above half, and stops a page at twice this; reloads open pages"),
+    def("browser.page_cache", Kind::Bool, "false", "back/forward cache", "keeps pages you left in memory so Back is instant; off saves memory, Back reloads"),
+    def("pdf.render", Kind::Bool, "true", "PDF pages", "PDFs show as their pages (poppler); / searches (regex too), j/k and n/N move the cursor, the wheel scrolls, a click puts the cursor there, a drag selects text (Alt+C copies), Alt+= / Alt+- zoom, Shift+wheel pans; off: as their text"),
+    def("pdf.dark", Kind::Bool, "false", "dark PDF pages", "pages drawn inverted: light text on dark paper (pictures too)"),
     def("browser.restore", Kind::Bool, "true", "restore tabs", "reopen the last tabs (never in private mode)"),
     def("browser.home", Kind::Text, "", "new tab page", "an address; empty: a blank page with the search bar ready"),
     def("browser.downloads", Kind::Text, "~/Downloads", "downloads", "folder downloads are saved to"),
     def("browser.dev_tools", Kind::Bool, "false", "developer tools", "right-click › Inspect Element"),
     def("browser.search", Kind::Choice(ENGINES), "duckduckgo", "search engine", "what the search bar asks when you type words, not an address"),
-    def("browser.private", Kind::Bool, "true", "private mode", "nothing written to disk: cookies, history and cache end with VVIM (LibreWolf's default)"),
+    def("browser.private", Kind::Bool, "true", "private mode", "nothing written to disk: cookies, history and cache end with VVIM (LibreWolf's default); off: normal mode keeps logins and tabs; Ctrl+Shift+P switches, reloading open pages"),
     def("browser.third_party_cookies", Kind::Bool, "false", "third-party cookies", "cookies for sites other than the one you visit"),
     def("browser.tracking_prevention", Kind::Bool, "true", "tracking prevention", "WebKit's Intelligent Tracking Prevention: cross-site trackers lose their cookies"),
     def("browser.https_only", Kind::Bool, "true", "HTTPS upgrade", "http:// addresses load over https://, falling back when a site has none"),
     def("browser.strip_tracking", Kind::Bool, "true", "strip tracking", "removes utm_*, fbclid, gclid… from addresses before they load"),
     def("browser.adblock", Kind::Bool, "true", "block ads and trackers", "Brave's filter engine on the lists below; their requests never load and their boxes hide"),
+    def("browser.adblock_off", Kind::Text, "", "ads allowed on", "sites where ad blocking is off, comma separated; Ctrl+Shift+B switches the current site"),
     def("browser.blocklists", Kind::Text, "https://easylist.to/easylist/easylist.txt, https://easylist.to/easylist/easyprivacy.txt, https://ublockorigin.github.io/uAssets/filters/filters.txt, https://ublockorigin.github.io/uAssets/filters/privacy.txt", "filter lists", "uBlock / EasyList lists, comma separated: https:// addresses (refreshed every 4 days) or files"),
     def("browser.gpc", Kind::Bool, "true", "Global Privacy Control", "tells sites not to sell or share your data; new tabs"),
+    def("browser.resist_fingerprinting", Kind::Bool, "true", "resist fingerprinting", "LibreWolf's default: pages see Safari on a Mac, 2 CPU cores, a screen the size of the window and the UTC time zone; new tabs"),
+    def("browser.canvas_readback", Kind::Bool, "false", "canvas readback", "pages read back what they draw; off, as LibreWolf: they get a blank image, so drawings can't fingerprint you; new tabs"),
+    def("browser.webgl", Kind::Bool, "false", "WebGL", "3D in pages (some maps and games); off, as LibreWolf: it can't fingerprint your graphics card"),
+    def("browser.prefetch", Kind::Bool, "false", "DNS prefetching", "looks up the sites of a page's links before you click"),
     def("browser.webrtc", Kind::Bool, "false", "WebRTC", "calls in pages; off keeps your local IP address from leaking"),
     def("browser.javascript", Kind::Bool, "true", "JavaScript", ""),
-    def("browser.camera", Kind::Bool, "false", "camera and microphone", "pages that ask get them; off: refused"),
-    def("browser.location", Kind::Bool, "false", "location", "pages that ask get it; off: refused"),
-    def("browser.notifications", Kind::Bool, "false", "notifications", "pages that ask may notify; off: refused"),
+    def("browser.permission_prompts", Kind::Bool, "true", "ask me", "a page asking for camera, location or notifications asks you: once, or always for its site; off: the switches below answer"),
+    def("browser.camera", Kind::Bool, "false", "camera and microphone", "when not asked: pages get them; off: refused"),
+    def("browser.location", Kind::Bool, "false", "location", "when not asked: pages get it; off: refused"),
+    def("browser.notifications", Kind::Bool, "false", "notifications", "when not asked: pages may notify; off: refused"),
+    def("browser.site_permissions", Kind::Text, "", "answers per site", "kept answers, `site kind=allow|deny`, comma separated; empty forgets them all"),
     def("browser.popups", Kind::Bool, "false", "pop-ups", "pages open windows (as tabs) without a click"),
     def("browser.autoplay", Kind::Bool, "false", "autoplay", "video and sound start without a click"),
+    def("browser.scripts_off", Kind::Text, "", "scripts off", "user scripts and styles skipped, comma separated (the rows below toggle them); they live in ~/.config/vvim/web/: *.user.js (Greasemonkey header: @match, @include, @exclude, @run-at) and *.css (@match in a ==UserStyle== header); reload a page to apply"),
+    def("browser.private_mark", Kind::Bool, "true", "private mark", "\"private\" beside the search bar in private mode"),
     def("browser.address_bar", Kind::Bool, "true", "search bar", "address and search in the top bar"),
     def("browser.zoom", num(0.3, 3.0), "1", "page zoom", ""),
     def("browser.font_size", num(8.0, 32.0), "16", "page text", "px, for pages that don't set it"),
@@ -198,6 +220,7 @@ pub const DEFS: &[Def] = &[
     def("share.import_vscode", Kind::Text, "~/.vscode/extensions", "import from VS Code", "its colour themes (as vscode-<name>), snippets, and extensions matched to language servers and Neovim plugins; VSCodium's and Cursor's too; Enter, Enter imports"),
     def("share.export_rice", Kind::Text, "~/vvim-rice", "export my rice", "your settings, themes and plugins into this folder, to import elsewhere; Enter, Enter exports"),
     def("message_line", Kind::Bool, "true", "message line", "under the statusline; when off, it shows only while you type a command"),
+    def("statusline.commandline", Kind::Bool, "true", "command line in the statusline", "commands and messages show in the middle of VVIM's statusline, so there is one bottom bar; off: the message line under it"),
     def("colors.bg", Kind::Color, "#0b0d0b", "background", "tiles, when the colour scheme leaves it transparent"),
     def("colors.fg", Kind::Color, "#dcd7c3", "text", "when the colour scheme sets none"),
     def("colors.gap", Kind::Color, "#262b25", "gap colour", "between tiles"),
@@ -317,6 +340,8 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("ctrl", "tab", "web_next_tab"),
     ("ctrl+shift", "iso_left_tab", "web_prev_tab"),
     ("ctrl", "r", "web_reload"),
+    ("ctrl+shift", "b", "web_site_adblock"),
+    ("ctrl+shift", "p", "web_private"),
     ("ctrl", "bracketleft", "web_back"),
     ("ctrl", "bracketright", "web_forward"),
     ("ctrl", "equal", "web_zoom_in"),
@@ -346,7 +371,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "none",
+    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -402,6 +427,25 @@ pub fn plugin_def(name: &str, ours: bool) -> &'static Def {
     let key: &'static str = Box::leak(format!("plugin:{name}").into_boxed_str());
     let help = if ours { "vvim · VVIM's default set" } else { "lazy.nvim · your spec in lua/plugins/" };
     Box::leak(Box::new(def(key, Kind::Bool, "true", &key[7..], help)))
+}
+
+/// A settings-page row for one user script or style in `~/.config/vvim/web/`; its value lives in `browser.scripts_off`.
+pub fn script_def(name: &str) -> &'static Def {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<String, &'static Def>> = Default::default();
+    }
+    SEEN.with_borrow_mut(|seen| {
+        *seen.entry(name.to_string()).or_insert_with(|| {
+            let key: &'static str = Box::leak(format!("script:{name}").into_boxed_str());
+            let help = if name.ends_with(".css") { "user style" } else { "user script" };
+            Box::leak(Box::new(def(key, Kind::Bool, "true", &key[7..], help)))
+        })
+    })
+}
+
+/// A row whose on/off lives in a list setting: (that setting, the row's name).
+pub fn off_list(key: &str) -> Option<(&'static str, &str)> {
+    key.strip_prefix("plugin:").map(|n| ("plugins.off", n)).or_else(|| key.strip_prefix("script:").map(|n| ("browser.scripts_off", n)))
 }
 
 /// A plugin-search row for a GitHub repo (`owner/name`); on = its spec file is in lua/plugins/.
@@ -585,14 +629,15 @@ impl Settings {
         }
     }
 
-    pub fn plugin_on(&self, name: &str) -> bool {
-        !self.text("plugins.off").split(',').any(|n| n.trim() == name)
+    /// `name` isn't in the off list `list` (`plugins.off`, `browser.scripts_off`).
+    pub fn listed_on(&self, list: &str, name: &str) -> bool {
+        !self.text(list).split(',').any(|n| n.trim() == name)
     }
 
-    /// `plugins.off` with `name` switched.
-    pub fn toggle_plugin(&self, name: &str) -> Val {
-        let mut off: Vec<&str> = self.text("plugins.off").split(',').map(str::trim).filter(|n| !n.is_empty() && *n != name).collect();
-        if self.plugin_on(name) {
+    /// The off list `list` with `name` switched.
+    pub fn toggle_listed(&self, list: &str, name: &str) -> Val {
+        let mut off: Vec<&str> = self.text(list).split(',').map(str::trim).filter(|n| !n.is_empty() && *n != name).collect();
+        if self.listed_on(list, name) {
             off.push(name);
         }
         Val::Text(off.join(","))
@@ -796,9 +841,9 @@ mod tests {
     fn plugins_toggle_in_and_out_of_the_off_list() {
         let read = map(vec![("state", map(vec![("plugins", map(vec![("off", "noice.nvim, gitsigns.nvim".into())]))]))]);
         let (s, _) = Settings::load(&read);
-        assert!(!s.plugin_on("gitsigns.nvim") && s.plugin_on("which-key.nvim"));
-        assert_eq!(s.toggle_plugin("gitsigns.nvim"), Val::Text("noice.nvim".into()));
-        assert_eq!(s.toggle_plugin("which-key.nvim"), Val::Text("noice.nvim,gitsigns.nvim,which-key.nvim".into()));
+        assert!(!s.listed_on("plugins.off", "gitsigns.nvim") && s.listed_on("plugins.off", "which-key.nvim"));
+        assert_eq!(s.toggle_listed("plugins.off", "gitsigns.nvim"), Val::Text("noice.nvim".into()));
+        assert_eq!(s.toggle_listed("plugins.off", "which-key.nvim"), Val::Text("noice.nvim,gitsigns.nvim,which-key.nvim".into()));
     }
 
     #[test]

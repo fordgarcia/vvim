@@ -78,6 +78,11 @@ pub struct TopBar<'a> {
 pub struct Address<'a> {
     pub text: &'a str,
     pub editing: bool,
+    pub selected: bool,
+    /// The caret's byte index in `text` while editing.
+    pub caret: usize,
+    /// Private mode's mark beside the field (`browser.private_mark`).
+    pub private: bool,
     /// The page loading, 0…1.
     pub progress: f64,
 }
@@ -175,9 +180,17 @@ fn address(cr: &Context, s: &Settings, layout: &pango::Layout, font: &pango::Fon
         hits.push((Rect { x, y: 0.0, w, h }, Hit::Web(hit)));
         x += w;
     }
-    let field = Rect { x: x + 6.0, y: 5.0, w: x1 - x - 6.0, h: h - 10.0 };
+    let mut field = Rect { x: x + 6.0, y: 5.0, w: x1 - x - 6.0, h: h - 10.0 };
     if field.w < 60.0 {
         return hits;
+    }
+    if a.private {
+        let tw = width(layout, font, "private") + 16.0;
+        field.w -= tw + 6.0;
+        rgb(cr, s.color("colors.select"));
+        cr.rectangle(field.x + field.w + 6.0, field.y, tw, field.h);
+        let _ = cr.fill();
+        label(cr, layout, font, "private", s.color("colors.fg"), field.x + field.w + 14.0, (field.y, field.h));
     }
     rgb(cr, s.color("colors.bg"));
     cr.rectangle(field.x, field.y, field.w, field.h);
@@ -197,12 +210,18 @@ fn address(cr: &Context, s: &Settings, layout: &pango::Layout, font: &pango::Fon
     let _ = cr.save();
     cr.rectangle(field.x, field.y, field.w - 8.0, field.h);
     cr.clip();
-    // While typing, the end (the caret) stays in view.
+    // While typing, the caret stays in view.
     let tw = width(layout, font, text);
-    let tx = if a.editing { (field.x + 8.0).min(field.x + field.w - 12.0 - tw) } else { field.x + 8.0 };
+    let cw = if a.text.is_empty() { 0.0 } else { width(layout, font, a.text.get(..a.caret).unwrap_or(a.text)) };
+    let tx = if a.editing { (field.x + 8.0).min(field.x + field.w - 12.0 - cw) } else { field.x + 8.0 };
+    if a.editing && a.selected && !a.text.is_empty() {
+        rgb(cr, s.color("colors.select"));
+        cr.rectangle(tx - 2.0, field.y + 5.0, tw + 4.0, field.h - 10.0);
+        let _ = cr.fill();
+    }
     label(cr, layout, font, text, colour, tx, (field.y, field.h));
     if a.editing {
-        let cx = if a.text.is_empty() { field.x + 8.0 } else { tx + tw + 1.0 };
+        let cx = if a.text.is_empty() { field.x + 8.0 } else { tx + cw + 1.0 };
         rgb(cr, s.color("colors.fg"));
         cr.rectangle(cx, field.y + 6.0, 1.5, field.h - 12.0);
         let _ = cr.fill();
@@ -305,7 +324,8 @@ pub fn mode_label(mode: &str) -> (&'static str, &'static str) {
 
 /// Design 004 §7: chained slanted segments (mode, branch, project), the file, and on
 /// the right diagnostics, git changes, language servers, file type and the position block.
-pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) {
+/// Draws VVIM's statusline; returns its empty middle, from x to x (for the command line).
+pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f64, f64) {
     let h = s.num("statusline.height");
     rgb(cr, s.color("colors.bar"));
     cr.rectangle(0.0, y, w, h);
@@ -346,7 +366,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) {
     x += SLANT + pad;
     x += label(cr, &layout, &font, &st.file, s.color("colors.bar_text"), x, (y, h));
     if st.modified {
-        label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, (y, h));
+        x += 8.0 + label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, (y, h));
     }
 
     let mut right = w;
@@ -390,6 +410,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) {
         put(&format!("⚠ {}", st.warnings), s.color("colors.warning"), pad);
         put(&format!("✗ {}", st.errors), s.color("colors.error"), 8.0);
     }
+    (x + 2.0 * pad, right - 2.0 * pad)
 }
 
 fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
