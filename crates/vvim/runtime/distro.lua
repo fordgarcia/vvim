@@ -177,7 +177,13 @@ local plugins = {
     "saghen/blink.cmp",
     version = "1.*",
     event = "InsertEnter",
-    opts = { keymap = { preset = "enter" }, completion = { documentation = { auto_show = true } }, signature = { enabled = true } },
+    opts = {
+      keymap = { preset = "enter" },
+      completion = { documentation = { auto_show = true } },
+      signature = { enabled = true },
+      -- "kernel": a notebook's Jupyter kernel (vvim.lua), only in notebooks.
+      sources = { default = { "lsp", "path", "snippets", "buffer", "kernel" }, providers = { kernel = { name = "Kernel", module = "vvim.kernel_cmp", score_offset = 5 } } },
+    },
   },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
   { "folke/which-key.nvim", event = "VeryLazy", opts = { preset = "helix" } },
@@ -216,7 +222,7 @@ local function plugin_name(s)
 end
 
 --- Applies Omarchy's current theme now (VVIM calls this when Omarchy switches theme or
---- the palette button turns following on). Like Omarchy's own hot reload: the theme
+--- following is turned on). Like Omarchy's own hot reload: the theme
 --- plugin's modules are reloaded so its setup() takes the new colours. `file`: another
 --- theme's neovim.lua (a theme picked in VVIM) instead of the current one.
 function M.apply_omarchy(file)

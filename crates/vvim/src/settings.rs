@@ -15,6 +15,14 @@ pub enum Kind {
     Choice(&'static [&'static str]),
     /// `#rrggbb`.
     Color,
+    /// A font family installed here (`mono`: the dropdown lists monospace ones).
+    Font { mono: bool },
+    /// A folder; the settings page opens the file manager to pick it.
+    Folder,
+    /// A file or a folder (or a URL, for rices).
+    Path,
+    /// Comma-separated names; the settings page ticks them in a list.
+    List,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -54,6 +62,19 @@ pub const SETUP_SECTIONS: &[&str] = &["look", "parts", "plugins", "share"];
 
 /// The browser's own settings page (Alt+, in browser mode); `web_section` fills it.
 pub const WEB_SECTIONS: &[&str] = &["general", "search", "privacy", "permissions", "scripts", "memory", "look", "keybinds"];
+
+/// Filter lists offered in the settings (`browser.blocklists`): (address, name).
+pub const KNOWN_BLOCKLISTS: &[(&str, &str)] = &[
+    ("https://easylist.to/easylist/easylist.txt", "EasyList (ads)"),
+    ("https://easylist.to/easylist/easyprivacy.txt", "EasyPrivacy (trackers)"),
+    ("https://ublockorigin.github.io/uAssets/filters/filters.txt", "uBlock filters"),
+    ("https://ublockorigin.github.io/uAssets/filters/privacy.txt", "uBlock privacy"),
+    ("https://ublockorigin.github.io/uAssets/filters/badware.txt", "uBlock badware risks"),
+    ("https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt", "uBlock quick fixes"),
+    ("https://ublockorigin.github.io/uAssets/filters/annoyances-cookies.txt", "uBlock cookie notices"),
+    ("https://secure.fanboy.co.nz/fanboy-annoyance.txt", "Fanboy's annoyances"),
+    ("https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=1&mimetype=plaintext", "Peter Lowe's list"),
+];
 
 /// Search engines that don't profile you; `browser::target` has their addresses.
 pub const ENGINES: &[&str] = &["duckduckgo", "brave", "startpage", "mojeek"];
@@ -111,14 +132,14 @@ pub fn section(key: &str) -> &'static str {
 pub const DEFS: &[Def] = &[
     def("theme", Kind::Text, "bbs", "theme", "bbs (design 004), base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
     def("window.opaque", Kind::Bool, "true", "opaque window", "turn off the compositor's transparency and blur (Hyprland/Omarchy) so the theme's background shows"),
-    def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = design 004 (palette button toggles)"),
-    def("code.font", Kind::Text, "JetBrains Mono", "code font", "font family of the tiles' text"),
+    def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = design 004"),
+    def("code.font", Kind::Font { mono: true }, "JetBrains Mono", "code font", "font family of the tiles' text"),
     def("code.size", num(6.0, 48.0), "14", "code size", "px; Alt+= / Alt+- change it"),
     def("code.line_height", num(1.0, 3.0), "1.7", "line height", "times the code size"),
     def("code.bold", Kind::Bool, "true", "bold code", "keywords, functions… in bold where the colour scheme asks for it; off: never"),
     def("code.italic", Kind::Bool, "true", "italic code", "comments… in italics where the colour scheme asks for it; off: never"),
     def("editor.gutter_match", Kind::Bool, "true", "matching gutter", "line numbers and signs on the editor's background, whatever the colour scheme sets"),
-    def("ui.font", Kind::Text, "JetBrains Mono", "interface font", "bars and popups"),
+    def("ui.font", Kind::Font { mono: false }, "JetBrains Mono", "interface font", "bars and popups"),
     def("ui.size", num(8.0, 32.0), "14", "interface size", "px; the parts below set 0 to use it"),
     def("topbar.font_size", num(0.0, 32.0), "0", "top bar text", "px; 0 = interface size"),
     def("topbar.icon_size", num(8.0, 40.0), "16", "top bar icons", "px"),
@@ -140,7 +161,8 @@ pub const DEFS: &[Def] = &[
     def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
     def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),
     def("notebook.python", Kind::Text, "", "notebook Python", "runs the kernel (needs jupyter_client + ipykernel); empty: the Python Alt+R uses (chosen for the folder, $VIRTUAL_ENV, the nearest virtualenv, python3), the first with Jupyter"),
-    def("notebook.plots", Kind::Bool, "true", "plots", "draw image outputs (matplotlib) under their cell"),
+    def("notebook.plots", Kind::Bool, "true", "plots and images", "draw image outputs (matplotlib) under their cell, and images in Markdown cells (files beside the notebook, pasted PNGs)"),
+    def("notebook.boxes", Kind::Bool, "true", "cell boxes", "a border round each code cell, lit on the current one; off: a line between cells"),
     def("notebook.plot_rows", num(4.0, 60.0), "16", "plot height", "most text rows a plot takes"),
     def("notebook.plot_theme", Kind::Bool, "true", "themed plots", "matplotlib in the theme's colours on a clear background; restart the kernel to apply"),
     def("notebook.output_lines", num(1.0, 500.0), "40", "output lines", "most lines shown per output; the rest is counted"),
@@ -150,6 +172,7 @@ pub const DEFS: &[Def] = &[
     def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
     def("tiles.terminal_padding", num(0.0, 40.0), "12", "terminal padding", "px left and right of a terminal's text"),
     def("tiles.peek", num(0.0, 200.0), "48", "peek", "px of the next column (niri) or row (vertical) showing at the window's edge; 0 = none"),
+    def("tiles.peek_tags", Kind::Bool, "false", "peek tags", "tiles scrolled out of view (niri, vertical) show as a strip at the edge with their name and +N more; a click goes there"),
     def("tiles.title_bar", Kind::Bool, "true", "title bars", "vertical layout: each tile's file, N of M and × on top"),
     def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
@@ -181,8 +204,13 @@ pub const DEFS: &[Def] = &[
     def("statusline.lsp", Kind::Bool, "true", "LSP", "language servers attached"),
     def("statusline.filetype", Kind::Bool, "true", "file type", ""),
     def("statusline.notebook", Kind::Bool, "true", "notebook kernel", "kernel and its state (idle, busy) in a notebook"),
+    def("statusline.python", Kind::Bool, "true", "Python", "the project's Python on Python files and notebooks; click it (or Alt+Shift+E) for the environment menu"),
+    def("statusline.visualizer", Kind::Bool, "false", "audio visualizer", "the bottom bar's top edge moves with the sound playing (needs pactl and parec)"),
+    def("statusline.visualizer_height", num(2.0, 64.0), "8", "visualizer height", "px of the bar's top row the bars rise in (2–64)"),
+    def("statusline.visualizer_bars", num(4.0, 256.0), "64", "visualizer bars", "how many; they share the bar's width, so fewer are wider"),
+    def("statusline.visualizer_background", Kind::Bool, "true", "visualizer background", "a dimmed bar behind the bars; off: the editor's background"),
     def("cmdline.popup", Kind::Bool, "false", "command-line popup", "the : and / line as a popup in the middle, as LazyVim (noice.nvim); restart VVIM to apply"),
-    def("plugins.off", Kind::Text, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
+    def("plugins.off", Kind::List, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
     def("plugins.lsp_install", Kind::Bool, "true", "install language servers", "on a language's first file, its server (completion, lint, hover docs) installs through Mason; others: :Mason"),
     def("plugins.browser", Kind::Bool, "false", "browser", "web pages in VVIM (Alt+Shift+M), tabs in the tree's place; turning it on installs WebKitGTK (webkitgtk-6.0) and video codecs in a terminal tile when it is missing"),
     def("plugins.lazy_load", Kind::Bool, "true", "lazy-load", "heavy parts start on first use and stop when idle: the browser's pages, notebook kernels (their variables go with them)"),
@@ -194,7 +222,7 @@ pub const DEFS: &[Def] = &[
     def("pdf.dark", Kind::Bool, "false", "dark PDF pages", "pages drawn inverted: light text on dark paper (pictures too)"),
     def("browser.restore", Kind::Bool, "true", "restore tabs", "reopen the last tabs (never in private mode)"),
     def("browser.home", Kind::Text, "", "new tab page", "an address; empty: a blank page with the search bar ready"),
-    def("browser.downloads", Kind::Text, "~/Downloads", "downloads", "folder downloads are saved to"),
+    def("browser.downloads", Kind::Folder, "~/Downloads", "downloads", "folder downloads are saved to"),
     def("browser.dev_tools", Kind::Bool, "false", "developer tools", "right-click › Inspect Element"),
     def("browser.search", Kind::Choice(ENGINES), "duckduckgo", "search engine", "what the search bar asks when you type words, not an address"),
     def("browser.private", Kind::Bool, "true", "private mode", "nothing written to disk: cookies, history and cache end with VVIM (LibreWolf's default); off: normal mode keeps logins and tabs; Ctrl+Shift+P switches, reloading open pages"),
@@ -203,8 +231,8 @@ pub const DEFS: &[Def] = &[
     def("browser.https_only", Kind::Bool, "true", "HTTPS upgrade", "http:// addresses load over https://, falling back when a site has none"),
     def("browser.strip_tracking", Kind::Bool, "true", "strip tracking", "removes utm_*, fbclid, gclid… from addresses before they load"),
     def("browser.adblock", Kind::Bool, "true", "block ads and trackers", "Brave's filter engine on the lists below; their requests never load and their boxes hide"),
-    def("browser.adblock_off", Kind::Text, "", "ads allowed on", "sites where ad blocking is off, comma separated; Ctrl+Shift+B switches the current site"),
-    def("browser.blocklists", Kind::Text, "https://easylist.to/easylist/easylist.txt, https://easylist.to/easylist/easyprivacy.txt, https://ublockorigin.github.io/uAssets/filters/filters.txt, https://ublockorigin.github.io/uAssets/filters/privacy.txt", "filter lists", "uBlock / EasyList lists, comma separated: https:// addresses (refreshed every 4 days) or files"),
+    def("browser.adblock_off", Kind::List, "", "ads allowed on", "sites where ad blocking is off, comma separated; Ctrl+Shift+B switches the current site"),
+    def("browser.blocklists", Kind::List, "https://easylist.to/easylist/easylist.txt, https://easylist.to/easylist/easyprivacy.txt, https://ublockorigin.github.io/uAssets/filters/filters.txt, https://ublockorigin.github.io/uAssets/filters/privacy.txt", "filter lists", "uBlock / EasyList lists, comma separated: https:// addresses (refreshed every 4 days) or files"),
     def("browser.gpc", Kind::Bool, "true", "Global Privacy Control", "tells sites not to sell or share your data; new tabs"),
     def("browser.resist_fingerprinting", Kind::Bool, "true", "resist fingerprinting", "LibreWolf's default: pages see Safari on a Mac, 2 CPU cores, a screen the size of the window and the UTC time zone; new tabs"),
     def("browser.canvas_readback", Kind::Bool, "false", "canvas readback", "pages read back what they draw; off, as LibreWolf: they get a blank image, so drawings can't fingerprint you; new tabs"),
@@ -216,19 +244,19 @@ pub const DEFS: &[Def] = &[
     def("browser.camera", Kind::Bool, "false", "camera and microphone", "when not asked: pages get them; off: refused"),
     def("browser.location", Kind::Bool, "false", "location", "when not asked: pages get it; off: refused"),
     def("browser.notifications", Kind::Bool, "false", "notifications", "when not asked: pages may notify; off: refused"),
-    def("browser.site_permissions", Kind::Text, "", "answers per site", "kept answers, `site kind=allow|deny`, comma separated; empty forgets them all"),
+    def("browser.site_permissions", Kind::List, "", "answers per site", "kept answers, `site kind=allow|deny`, comma separated; empty forgets them all"),
     def("browser.popups", Kind::Bool, "false", "pop-ups", "pages open windows (as tabs) without a click"),
     def("browser.autoplay", Kind::Bool, "false", "autoplay", "video and sound start without a click"),
-    def("browser.scripts_off", Kind::Text, "", "scripts off", "user scripts and styles skipped, comma separated (the rows below toggle them); they live in ~/.config/vvim/web/: *.user.js (Greasemonkey header: @match, @include, @exclude, @run-at) and *.css (@match in a ==UserStyle== header); reload a page to apply"),
+    def("browser.scripts_off", Kind::List, "", "scripts off", "user scripts and styles skipped, comma separated (the rows below toggle them); they live in ~/.config/vvim/web/: *.user.js (Greasemonkey header: @match, @include, @exclude, @run-at) and *.css (@match in a ==UserStyle== header); reload a page to apply"),
     def("browser.private_mark", Kind::Bool, "true", "private mark", "\"private\" beside the search bar in private mode"),
     def("browser.address_bar", Kind::Bool, "true", "search bar", "address and search in the top bar"),
     def("browser.zoom", num(0.3, 3.0), "1", "page zoom", ""),
     def("browser.font_size", num(8.0, 32.0), "16", "page text", "px, for pages that don't set it"),
     def("browser.smooth_scroll", Kind::Bool, "true", "smooth scrolling", ""),
-    def("share.import_rice", Kind::Text, "", "import a rice", "a folder or git URL with settings.lua, themes/*.txt, plugins/*.lua; Enter, type it, Enter imports (your own files are kept)"),
-    def("share.import_theme", Kind::Text, "", "import a theme", "a palette .txt, an Omarchy colors.toml or theme folder; Enter, type the path, Enter imports and uses it"),
-    def("share.import_vscode", Kind::Text, "~/.vscode/extensions", "import from VS Code", "its colour themes (as vscode-<name>), snippets, and extensions matched to language servers and Neovim plugins; VSCodium's and Cursor's too; Enter, Enter imports"),
-    def("share.export_rice", Kind::Text, "~/vvim-rice", "export my rice", "your settings, themes and plugins into this folder, to import elsewhere; Enter, Enter exports"),
+    def("share.import_rice", Kind::Folder, "", "import a rice", "a folder or git URL with settings.lua, themes/*.txt, plugins/*.lua; pick it, or type a git URL (your own files are kept)"),
+    def("share.import_theme", Kind::Path, "", "import a theme", "a palette .txt, an Omarchy colors.toml or theme folder; picking it imports and uses it"),
+    def("share.import_vscode", Kind::Folder, "~/.vscode/extensions", "import from VS Code", "its colour themes (as vscode-<name>), snippets, and extensions matched to language servers and Neovim plugins; VSCodium's and Cursor's too; picking the folder imports"),
+    def("share.export_rice", Kind::Folder, "~/vvim-rice", "export my rice", "your settings, themes and plugins into this folder, to import elsewhere; picking the folder exports"),
     def("message_line", Kind::Bool, "true", "message line", "under the statusline; when off, it shows only while you type a command"),
     def("statusline.commandline", Kind::Bool, "true", "command line in the statusline", "commands and messages show in the middle of VVIM's statusline, so there is one bottom bar; off: the message line under it"),
     def("colors.bg", Kind::Color, "#0b0d0b", "background", "tiles, when the colour scheme leaves it transparent"),
@@ -306,6 +334,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "w", "close"),
     ("alt+shift", "w", "close_workspace"),
     ("alt", "e", "open_file"),
+    ("alt+shift", "e", "python"),
     ("alt", "f", "files"),
     ("alt", "s", "split"),
     ("alt", "z", "wrap"),
@@ -382,7 +411,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "keystrokes", "next_layout", "themes",
-    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "none",
+    "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "python", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -414,7 +443,7 @@ impl Default for Settings {
 
 fn parse(d: &Def, text: &str) -> Option<Val> {
     match d.kind {
-        Kind::Text => Some(Val::Text(text.into())),
+        Kind::Text | Kind::Font { .. } | Kind::Folder | Kind::Path | Kind::List => Some(Val::Text(text.into())),
         Kind::Number { min, max } => text.parse::<f64>().ok().filter(|n| (min..=max).contains(n)).map(Val::Num),
         Kind::Bool => text.parse().ok().map(Val::Bool),
         Kind::Choice(options) => {
@@ -771,6 +800,10 @@ fn kind_name(kind: Kind) -> String {
         Kind::Bool => "true/false".into(),
         Kind::Choice(o) => format!("choice ({})", o.join(", ")),
         Kind::Color => "#rrggbb colour".into(),
+        Kind::Font { .. } => "font family".into(),
+        Kind::Folder => "folder".into(),
+        Kind::Path => "file or folder".into(),
+        Kind::List => "comma-separated list".into(),
     }
 }
 

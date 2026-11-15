@@ -44,3 +44,59 @@ assert(table.concat(cells(path)[4].source) == "a\n", "a final newline was lost")
 
 assert(nb.carriage("10%\r50%\r100%\ndone") == "100%\ndone")
 assert(nb.carriage("a\r") == "a\r")
+
+-- pandas' HTML: header row, index cells muted, numbers right-aligned under a rule.
+local rows = nb.html_table([[<div><style scoped>.x{}</style><table border="1" class="dataframe">
+<thead><tr style="text-align: right;"><th></th><th>t</th><th>name</th></tr></thead>
+<tbody><tr><th>0</th><td>0.5</td><td>a &amp; b</td></tr><tr><th>1</th><td>12.25</td><td>c</td></tr></tbody></table>
+<p>2 rows × 2 columns</p></div>]])
+assert(#rows == 3 and rows[1].head and rows[2].index and rows[2][3] == "a & b", vim.inspect(rows))
+local shown = vim.tbl_map(function(l)
+  return table.concat(vim.tbl_map(function(c)
+    return c[1]
+  end, l))
+end, nb.table_lines(rows, 1))
+assert(vim.deep_equal(shown, { "     t   name", "─────────────", "0  0.5  a & b", "… 1 more rows" }), vim.inspect(shown))
+assert(nb.html_table("<p>no table</p>") == nil)
+-- A limit reads only the shown rows and counts the rest (huge DataFrames stay fast).
+local big = "<table><thead><tr><th></th><th>v</th></tr></thead><tbody>" .. string.rep("<tr><th>i</th><td>1</td></tr>", 5) .. "</tbody></table>"
+local some = nb.html_table(big, 2)
+assert(#some == 3 and some.more == 3, vim.inspect(some))
+local last = nb.table_lines(some, 2)
+assert(last[#last][1][1] == "… 3 more rows", vim.inspect(last))
+
+-- Markdown: what each line hides and replaces once rendered.
+local function rendered(line)
+  local out, marks = {}, nb.markdown_marks(line)
+  table.sort(marks, function(a, b)
+    return a[1] < b[1]
+  end)
+  local i = 0
+  for _, m in ipairs(marks) do
+    if m[3] then
+      table.insert(out, line:sub(i + 1, m[1]))
+      table.insert(out, m[3])
+      i = m[2]
+    end
+  end
+  table.insert(out, line:sub(i + 1))
+  return table.concat(out)
+end
+assert(rendered("- **bold** and *it* and `x*y*`, **20 m**, *no air*") == "• bold and it and x*y*, 20 m, no air", rendered("- **bold** and *it* and `x*y*`, **20 m**, *no air*"))
+assert(rendered("see [docs](https://x.org) now") == "see docs now")
+assert(rendered("y = $20 - \\frac{1}{2} g t^2$, $\\alpha_{10} \\le \\pi$") == "y = 20 - 1/2 g t², α₁₀ ≤ π", rendered("y = $20 - \\frac{1}{2} g t^2$, $\\alpha_{10} \\le \\pi$"))
+assert(rendered("snake_case_name stays") == "snake_case_name stays")
+
+-- A MultiIndex: a header spanning two columns, an index level spanning two rows.
+local multi = nb.html_table([[<table><thead><tr><th></th><th></th><th colspan="2" halign="left">a</th></tr>
+<tr><th></th><th></th><th>x</th><th>y</th></tr></thead><tbody>
+<tr><th rowspan="2" valign="top">k</th><th>1</th><td>1</td><td>2</td></tr>
+<tr><th>2</th><td>3</td><td>4</td></tr></tbody></table>]])
+assert(vim.deep_equal({ unpack(multi[1]) }, { "", "", "a", "" }), vim.inspect(multi[1]))
+assert(vim.deep_equal({ unpack(multi[4]) }, { "", "2", "3", "4" }), vim.inspect(multi[4]))
+
+-- More TeX: roots, matrices, blackboard letters, function names.
+assert(rendered("$\\sqrt{x+1} \\cdot \\sqrt{2}$") == "√(x+1) · √2", rendered("$\\sqrt{x+1} \\cdot \\sqrt{2}$"))
+assert(rendered("$A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$") == "A = ( a   b ; c   d )", rendered("$A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$"))
+assert(rendered("$x \\in \\mathbb{R}, \\sin(\\theta)$") == "x ∈ ℝ, sin(θ)", rendered("$x \\in \\mathbb{R}, \\sin(\\theta)$"))
+assert(rendered("$\\frac{\\pi}{2}$") == "π/2", rendered("$\\frac{\\pi}{2}$"))

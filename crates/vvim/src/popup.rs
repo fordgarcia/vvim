@@ -48,10 +48,125 @@ pub enum Outcome {
     TestAgain,
     /// Settings page, keybinds section: change this action's keys.
     Rebind(&'static str),
+    /// Settings page: open the file manager or the colour picker for this setting.
+    Browse(&'static str, Pick),
+}
+
+/// What the file manager or colour picker picks for a setting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pick {
+    File,
+    Folder,
+    Color,
+}
+
+/// A dropdown row: a value, or a button that opens a picker.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Opt {
+    Value(String),
+    Browse(Pick),
+}
+
+/// A setting's dropdown under its control. Typing filters it; `free` rows also offer the
+/// typed text itself (an address, a path, a font not listed); `multi` rows tick names in a
+/// comma-separated list and stay open.
+pub struct Dropdown {
+    key: &'static str,
+    options: Vec<(Opt, String)>,
+    multi: bool,
+    free: bool,
+    pub query: String,
+    selected: usize,
+    top: usize,
+    /// Fonts: each name drawn in its own family.
+    fonts: bool,
+}
+
+impl Dropdown {
+    /// The rows shown: the typed text first (when it isn't an option), then the matches.
+    fn shown(&self) -> Vec<(Opt, String)> {
+        let q = self.query.trim();
+        let mut out = Vec::new();
+        if self.free && !q.is_empty() && !self.options.iter().any(|(o, _)| *o == Opt::Value(q.into())) {
+            out.push((Opt::Value(q.into()), format!("{} \"{q}\"", if self.multi { "add" } else { "use" })));
+        }
+        let mut found: Vec<(i64, &(Opt, String))> = self
+            .options
+            .iter()
+            .filter_map(|o| {
+                let hay = match &o.0 {
+                    Opt::Value(v) if *v != o.1 => format!("{} {v}", o.1),
+                    _ => o.1.clone(),
+                };
+                fuzzy(q, &hay).map(|(score, _)| (score, o))
+            })
+            .collect();
+        found.sort_by_key(|(score, _)| -score);
+        out.extend(found.into_iter().map(|(_, o)| o.clone()));
+        out
+    }
+
+    /// A key; the bool closes the dropdown.
+    fn key(&mut self, s: &Settings, key: gdk::Key, state: gdk::ModifierType) -> (Outcome, bool) {
+        let len = self.shown().len();
+        match key {
+            gdk::Key::Escape => return (Outcome::Keep, true),
+            gdk::Key::Return | gdk::Key::KP_Enter => return self.choose(s, self.selected),
+            _ if list_move(&mut self.selected, len, key, state) => {}
+            _ if edit_query(&mut self.query, key, state) => {
+                self.selected = 0;
+                self.top = 0;
+            }
+            _ => {}
+        }
+        (Outcome::Keep, false)
+    }
+
+    fn choose(&mut self, s: &Settings, i: usize) -> (Outcome, bool) {
+        self.selected = i;
+        match self.shown().into_iter().nth(i).map(|(o, _)| o) {
+            Some(Opt::Value(v)) if self.multi => {
+                if !self.options.iter().any(|(o, _)| *o == Opt::Value(v.clone())) {
+                    self.options.push((Opt::Value(v.clone()), v.clone()));
+                }
+                self.query.clear();
+                self.selected = self.shown().iter().position(|(o, _)| *o == Opt::Value(v.clone())).unwrap_or(0);
+                (Outcome::Set(self.key, s.toggle_listed(self.key, &v)), false)
+            }
+            Some(Opt::Value(v)) => (Outcome::Set(self.key, crate::settings::Val::Text(v)), true),
+            Some(Opt::Browse(p)) => (Outcome::Browse(self.key, p), true),
+            None => (Outcome::Keep, false),
+        }
+    }
+}
+
+/// Installed font families, sorted; `mono`: monospace ones only. Loaded once: checking each
+/// family (hundreds) takes a moment.
+// shortcut: fonts installed while VVIM runs show after a restart; reload on fontconfig changes if asked.
+fn font_families(mono: bool) -> &'static [String] {
+    static LISTS: [std::sync::OnceLock<Vec<String>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    LISTS[mono as usize].get_or_init(|| load_font_families(mono))
+}
+
+fn load_font_families(mono: bool) -> Vec<String> {
+    use pango::prelude::*;
+    let map = pangocairo::FontMap::default();
+    let context = map.create_context();
+    // Families that can't draw Latin letters (emoji, symbols) aren't offered.
+    let latin = |name: &str| {
+        let mut desc = pango::FontDescription::new();
+        desc.set_family(name);
+        context.load_font(&desc).is_some_and(|font| "aM0".chars().all(|c| font.has_char(c)))
+    };
+    let mut names: Vec<String> = map.list_families().iter().filter(|f| !mono || f.is_monospace()).map(|f| f.name().to_string()).filter(|n| latin(n)).collect();
+    names.sort_by_key(|n| n.to_lowercase());
+    names.dedup();
+    names
 }
 
 pub enum Popup {
     Keys(Keys),
+    Variables(Variables),
     Files(Files),
     Folder(Folder),
     Settings(SettingsPage),
@@ -581,6 +696,99 @@ impl Keys {
     }
 }
 
+/// A notebook's variables (CELL mode v), as its kernel lists them: name, type, size,
+/// value. Typing filters; Enter (or a click) shows one in full in a new cell.
+pub struct Variables {
+    /// The notebook's buffer.
+    pub buf: i64,
+    pub query: String,
+    selected: usize,
+    top: usize,
+    rows: Vec<[String; 4]>,
+}
+
+impl Variables {
+    pub fn new(buf: i64, rows: Vec<[String; 4]>) -> Variables {
+        Variables { buf, query: String::new(), selected: 0, top: 0, rows }
+    }
+
+    fn shown(&self) -> Vec<&[String; 4]> {
+        let q = self.query.to_lowercase();
+        self.rows.iter().filter(|r| r[0].to_lowercase().contains(&q) || r[1].to_lowercase().contains(&q)).collect()
+    }
+
+    /// The name Enter or a click picked.
+    pub fn picked(&self) -> Option<String> {
+        self.shown().get(self.selected).map(|r| r[0].clone())
+    }
+
+    pub fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
+        let len = self.shown().len();
+        match key {
+            gdk::Key::Return | gdk::Key::KP_Enter => return Outcome::Pick("variable"),
+            _ if list_move(&mut self.selected, len, key, state) => {}
+            _ if edit_query(&mut self.query, key, state) => {
+                self.selected = 0;
+                self.top = 0;
+            }
+            _ => {}
+        }
+        Outcome::Keep
+    }
+
+    pub fn click(&mut self, i: usize) -> Outcome {
+        self.selected = i;
+        Outcome::Pick("variable")
+    }
+
+    pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, usize)> {
+        let accent = s.color("colors.focus");
+        let head = Header { tag: "variables", tag_colour: accent, extra: &[], context: "the notebook's kernel, now", key: "v" };
+        let body = shell(cr, s, dim, r, &head, &[("Enter", "show in full in a new cell"), ("Esc", "close")]);
+        search(cr, s, Rect { h: 48.0, ..body }, &self.query, accent);
+        let list = Rect { y: body.y + 72.0, h: body.h - 72.0, ..body };
+        let row_h = 30.0;
+        let fit = ((list.h - 32.0) / row_h).max(1.0) as usize;
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + fit {
+            self.top = self.selected + 1 - fit;
+        }
+        let shown = self.shown();
+        boxed(cr, s, list, "variables", Some(&format!("{} variables", shown.len())));
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        scrollbar(cr, s, Rect { x: list.x + list.w - 6.0, y: list.y + 14.0, w: 3.0, h: list.h - 28.0 }, self.top, fit, shown.len());
+        if shown.is_empty() {
+            text(cr, &layout, &f, if self.rows.is_empty() { "no variables yet: run a cell" } else { "nothing matches" }, s.color("colors.name_tag"), list.x + 20.0, (list.y + 16.0, row_h));
+        }
+        // Columns: name, type, size, then the value takes the rest.
+        let cols = [list.w * 0.2, list.w * 0.14, list.w * 0.1];
+        let mut hits = Vec::new();
+        for (i, row) in shown.iter().enumerate().skip(self.top).take(fit) {
+            let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.top) as f64 * row_h, w: list.w - 20.0, h: row_h };
+            if i == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            let band = (rr.y, rr.h);
+            let mut x = rr.x + 14.0;
+            for (k, w) in cols.iter().enumerate() {
+                let (face, colour) = if k == 0 { (&bold, s.color("colors.fg")) } else { (&f, s.color("colors.name_tag")) };
+                clipped(cr, &layout, face, &row[k], colour, x, band, w - 14.0);
+                x += w;
+            }
+            clipped(cr, &layout, &code_font(s), &row[3], s.color("colors.bar_text"), x, band, rr.x + rr.w - 12.0 - x);
+            hits.push((rr, i));
+        }
+        hits
+    }
+}
+
 /// The file picker (Alt+P).
 pub struct Files {
     pub root: PathBuf,
@@ -1093,8 +1301,10 @@ pub struct SettingsPage {
     sec_fit: usize,
     /// Where the sections list was drawn: the wheel over it scrolls it, not the rows.
     pub sections_box: Option<Rect>,
-    /// A text or colour row being typed into.
-    pub editing: Option<String>,
+    /// The selected row's dropdown, while open: keys go to it.
+    pub drop: Option<Dropdown>,
+    /// The workspace's folder: where the notebook Python row looks for virtualenvs.
+    pub folder: PathBuf,
     /// The first-start window: its own sections (`settings::SETUP_SECTIONS`).
     pub setup: bool,
     /// The browser's settings (`settings::WEB_SECTIONS`), opened in browser mode.
@@ -1157,7 +1367,7 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, editing: None, setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, drop: None, folder: std::env::current_dir().unwrap_or_default(), setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
     }
 
     pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
@@ -1252,7 +1462,86 @@ impl SettingsPage {
                 let next = (i + if delta < 0.0 { -1 } else { 1 }).rem_euclid(options.len() as isize);
                 Outcome::Set(d.key, Val::Text(options[next as usize].into()))
             }
-            Kind::Text | Kind::Color => Outcome::Keep,
+            _ => Outcome::Keep,
+        }
+    }
+
+    /// The dropdown for a row; `None` for rows without one (switches, sliders, colours).
+    fn dropdown(&self, s: &Settings, d: &crate::settings::Def) -> Option<Dropdown> {
+        use crate::settings::Kind;
+        if matches!(d.kind, Kind::Bool | Kind::Number { .. } | Kind::Color) {
+            return None;
+        }
+        let value = |v: &str, label: &str| (Opt::Value(v.into()), label.to_string());
+        let current = s.text(d.key).to_string();
+        let (mut multi, mut free, mut fonts) = (false, true, false);
+        let mut options: Vec<(Opt, String)> = match d.kind {
+            _ if d.key == "theme" => {
+                free = false;
+                self.themes.iter().map(|t| value(t, t)).collect()
+            }
+            Kind::Choice(o) => {
+                free = false;
+                o.iter().map(|v| value(v, v)).collect()
+            }
+            Kind::Font { mono } => {
+                fonts = true;
+                font_families(mono).iter().map(|f| value(f, f)).collect()
+            }
+            Kind::Folder => vec![(Opt::Browse(Pick::Folder), "choose a folder…".into())],
+            Kind::Path => vec![(Opt::Browse(Pick::File), "choose a file…".into()), (Opt::Browse(Pick::Folder), "choose a folder…".into())],
+            Kind::List => {
+                multi = true;
+                let mut names: Vec<(Opt, String)> = match d.key {
+                    "browser.blocklists" => crate::settings::KNOWN_BLOCKLISTS.iter().map(|(url, name)| value(url, name)).collect(),
+                    _ => self.plugins.iter().filter_map(|p| crate::settings::off_list(p.key).filter(|(list, _)| *list == d.key)).map(|(_, n)| value(n, n)).collect(),
+                };
+                for listed in current.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    if !names.iter().any(|(o, _)| *o == Opt::Value(listed.into())) {
+                        names.push(value(listed, listed));
+                    }
+                }
+                names
+            }
+            _ => Vec::new(),
+        };
+        match d.key {
+            "notebook.python" => {
+                options.push(value("", "auto: the Python Alt+R uses, the first with Jupyter"));
+                options.extend(vvim_core::python::candidates(&self.folder, None).iter().map(|p| value(&p.to_string_lossy(), &p.to_string_lossy())));
+            }
+            "browser.home" => options.push(value("", "blank page, search bar ready")),
+            "share.import_vscode" => {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                options.extend(crate::vscode::EXTENSION_DIRS.iter().filter(|dir| home.join(dir).is_dir()).map(|dir| value(&format!("~/{dir}"), &format!("~/{dir}"))));
+            }
+            _ => {}
+        }
+        // A free row with nothing to offer (the welcome hint) opens with its text, to edit it.
+        let query = if d.kind == Kind::Text && options.is_empty() { current.clone() } else { String::new() };
+        if !multi {
+            for v in [current.as_str(), d.default] {
+                if !v.is_empty() && !options.iter().any(|(o, _)| *o == Opt::Value(v.into())) {
+                    options.push(value(v, v));
+                }
+            }
+        }
+        let mut drop = Dropdown { key: d.key, options, multi, free, query, selected: 0, top: 0, fonts };
+        drop.selected = drop.shown().iter().position(|(o, _)| *o == Opt::Value(current.clone())).unwrap_or(0);
+        Some(drop)
+    }
+
+    /// Opens a row's picker: its dropdown, the colour picker, or a step for the rest.
+    fn open(&mut self, s: &Settings, d: &'static crate::settings::Def) -> Outcome {
+        if d.kind == crate::settings::Kind::Color {
+            return Outcome::Browse(d.key, Pick::Color);
+        }
+        match self.dropdown(s, d) {
+            Some(drop) => {
+                self.drop = Some(drop);
+                Outcome::Keep
+            }
+            None => self.change(s, d, 1.0),
         }
     }
 
@@ -1272,22 +1561,14 @@ impl SettingsPage {
     }
 
     pub fn key(&mut self, s: &Settings, key: gdk::Key, state: gdk::ModifierType) -> Outcome {
-        use crate::settings::{Kind, Val};
-        let rows = self.rows();
-        if let Some(text) = &mut self.editing {
-            match key {
-                gdk::Key::Escape => self.editing = None,
-                gdk::Key::Return | gdk::Key::KP_Enter => {
-                    let value = Val::Text(text.trim().to_string());
-                    self.editing = None;
-                    return rows.get(self.selected).map_or(Outcome::Keep, |d| Outcome::Set(d.key, value));
-                }
-                _ => {
-                    edit_query(text, key, state);
-                }
+        if let Some(drop) = &mut self.drop {
+            let (outcome, close) = drop.key(s, key, state);
+            if close {
+                self.drop = None;
             }
-            return Outcome::Keep;
+            return outcome;
         }
+        let rows = self.rows();
         if self.plugin_focus && !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
             match key {
                 gdk::Key::Up => {
@@ -1336,8 +1617,7 @@ impl SettingsPage {
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if self.query.is_empty() || key != gdk::Key::space => match row {
                 Some(d) if Self::locked(s, d) => {}
                 Some(d) if d.key.starts_with("bind.") => return Outcome::Rebind(&d.key[5..]),
-                Some(d) if matches!(d.kind, Kind::Text | Kind::Color) && !(d.key == "theme" && !self.themes.is_empty()) => self.editing = Some(Self::current(s, d)),
-                Some(d) => return self.change(s, d, 1.0),
+                Some(d) => return self.open(s, d),
                 None => {}
             },
             _ if list_move(&mut self.selected, rows.len(), key, state) => {}
@@ -1368,9 +1648,21 @@ impl SettingsPage {
     /// sliders and the `◀ ▶` arrows).
     pub fn click(&mut self, s: &Settings, hit: SettingsHit, (at, w): (f64, f64)) -> Outcome {
         use crate::settings::{Kind, Val};
-        self.editing = None;
+        if let Some(drop) = &mut self.drop {
+            let (outcome, close) = match hit {
+                SettingsHit::Option(i) => drop.choose(s, i),
+                SettingsHit::Dropdown => (Outcome::Keep, false),
+                // A click elsewhere only closes it.
+                _ => (Outcome::Keep, true),
+            };
+            if close {
+                self.drop = None;
+            }
+            return outcome;
+        }
         self.plugin_focus = hit == SettingsHit::PluginSearch;
         match hit {
+            SettingsHit::Option(_) | SettingsHit::Dropdown => Outcome::Keep,
             SettingsHit::PluginSearch => Outcome::Keep,
             SettingsHit::Section(i) => {
                 self.section = i;
@@ -1395,13 +1687,10 @@ impl SettingsPage {
                         let v = snap(min + (at / w).clamp(0.0, 1.0) * (max - min), st);
                         Outcome::Set(d.key, Val::Num(v.clamp(min, max)))
                     }
-                    // `◀ value ▶`: the left arrow goes back, the rest forward.
-                    _ if self.steps(d) => self.change(s, d, if at < ARROW_W { -1.0 } else { 1.0 }),
-                    Kind::Text | Kind::Color => {
-                        self.editing = Some(Self::current(s, d));
-                        Outcome::Keep
-                    }
-                    _ => self.change(s, d, 1.0),
+                    // `◀ value ▶`: the arrows step, the value opens the dropdown.
+                    _ if self.steps(d) && at < ARROW_W => self.change(s, d, -1.0),
+                    _ if self.steps(d) && at > w - ARROW_W => self.change(s, d, 1.0),
+                    _ => self.open(s, d),
                 }
             }
         }
@@ -1483,6 +1772,7 @@ impl SettingsPage {
         let _ = cr.save();
         cr.rectangle(right.x, right.y + 1.0, right.w, right.h - 12.0);
         cr.clip();
+        let mut anchor = None;
         for (i, d) in rows.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: right.x + 8.0, y: right.y + 14.0 + (i - self.top) as f64 * row_h, w: right.w - 16.0, h: row_h };
             let locked = Self::locked(s, d);
@@ -1569,25 +1859,138 @@ impl SettingsPage {
                         }
                         Rect { y: band.0, h: band.1, ..c }
                     }
-                    Kind::Text | Kind::Color | Kind::Choice(_) => {
-                        let editing = i == self.selected && self.editing.is_some();
-                        let value = if editing { format!("[ {}█ ]", self.editing.as_deref().unwrap_or("")) } else { format!("[ {} ]", Self::current(s, d)) };
-                        let c = pill(cr, &value, s.color("colors.select"), s.color("colors.fg"));
-                        if d.kind == Kind::Color {
-                            rgb(cr, s.color(d.key));
-                            cr.rectangle(c.x - 30.0, c.y + 8.0, 20.0, c.h - 16.0);
-                            let _ = cr.fill();
-                        }
+                    Kind::Color => {
+                        let c = pill(cr, &format!("[ {} ]", Self::current(s, d)), s.color("colors.select"), s.color("colors.fg"));
+                        rgb(cr, s.color(d.key));
+                        cr.rectangle(c.x - 30.0, c.y + 8.0, 20.0, c.h - 16.0);
+                        let _ = cr.fill();
                         c
                     }
+                    _ => pill(cr, &format!("{}  ▾", Self::shown_value(s, d)), s.color("colors.select"), s.color("colors.fg")),
                 }
             };
             let _ = cr.pop_group_to_source();
             let _ = cr.paint_with_alpha(if locked { 0.6 } else { 1.0 });
             hits.push((rr, SettingsHit::Row(i)));
             hits.push((control, SettingsHit::Control(i)));
+            if i == self.selected {
+                anchor = Some(control);
+            }
         }
         let _ = cr.restore();
+        if let (Some(drop), Some(anchor)) = (&mut self.drop, anchor) {
+            hits.extend(drop.draw(cr, s, anchor, body, right.w - 16.0));
+        }
+        hits
+    }
+
+    /// A row's value as its control shows it: names for empty values and lists, long ones cut.
+    fn shown_value(s: &Settings, d: &crate::settings::Def) -> String {
+        let v = Self::current(s, d);
+        let listed: Vec<&str> = v.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+        let name = |n: &str| crate::settings::KNOWN_BLOCKLISTS.iter().find(|(url, _)| *url == n).map_or(n.to_string(), |(_, name)| name.to_string());
+        let shown = match (d.kind, listed.len()) {
+            (crate::settings::Kind::List, 0) => "none".into(),
+            (crate::settings::Kind::List, 1) => name(listed[0]),
+            (crate::settings::Kind::List, n) => format!("{} +{}", name(listed[0]), n - 1),
+            _ if v.is_empty() => match (d.key, d.kind) {
+                ("notebook.python", _) => "auto",
+                ("browser.home", _) => "blank page",
+                (_, crate::settings::Kind::Folder | crate::settings::Kind::Path) => "choose…",
+                _ => "none",
+            }
+            .into(),
+            _ => v,
+        };
+        let chars = shown.chars().count();
+        if chars > 40 { format!("…{}", shown.chars().skip(chars - 39).collect::<String>()) } else { shown }
+    }
+}
+
+impl Dropdown {
+    /// Under (or over) the control `anchor`, inside `body`, at most `max_w` wide.
+    fn draw(&mut self, cr: &Context, s: &Settings, anchor: Rect, body: Rect, max_w: f64) -> Vec<(Rect, SettingsHit)> {
+        let rows = self.shown();
+        let (row_h, head_h) = (30.0, 40.0);
+        let fit = rows.len().clamp(1, 10);
+        let (w, h) = ((max_w * 0.6).max(anchor.w).min(max_w), head_h + fit as f64 * row_h + 8.0);
+        let below = anchor.y + anchor.h + 4.0;
+        let y = if below + h <= body.y + body.h { below } else { (anchor.y - 4.0 - h).max(body.y) };
+        let r = Rect { x: anchor.x + anchor.w - w, y, w, h };
+        rgb(cr, s.color("colors.popup_bg"));
+        cr.rectangle(r.x, r.y, r.w, r.h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.focus"));
+        cr.set_line_width(1.0);
+        cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+        let _ = cr.stroke();
+
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let accent = s.color("colors.tools");
+        let band = (r.y + 4.0, head_h - 8.0);
+        let pw = text(cr, &layout, &bold, ">", accent, r.x + 14.0, band);
+        let qx = r.x + 28.0 + pw;
+        if self.query.is_empty() {
+            let hint = if self.free { "type to filter, or your own" } else { "type to filter" };
+            text(cr, &layout, &f, hint, s.color("colors.name_tag"), qx, band);
+        } else {
+            let qw = text(cr, &layout, &f, &self.query, s.color("colors.fg"), qx, band);
+            rgb(cr, s.color("colors.fg"));
+            cr.rectangle(qx + qw + 1.0, band.0 + band.1 / 2.0 - 9.0, 9.0, 18.0);
+            let _ = cr.fill();
+        }
+        let mut hits = vec![(r, SettingsHit::Dropdown)];
+        if self.selected < self.top {
+            self.top = self.selected;
+        } else if self.selected >= self.top + fit {
+            self.top = self.selected + 1 - fit;
+        }
+        let list = Rect { x: r.x, y: r.y + head_h, w: r.w, h: fit as f64 * row_h };
+        scrollbar(cr, s, Rect { x: r.x + r.w - 6.0, y: list.y, w: 3.0, h: list.h }, self.top, fit, rows.len());
+        let current = s.text(self.key);
+        for (i, (opt, label)) in rows.iter().enumerate().skip(self.top).take(fit) {
+            let rr = Rect { x: r.x + 4.0, y: list.y + (i - self.top) as f64 * row_h, w: r.w - 12.0, h: row_h };
+            if i == self.selected {
+                rgb(cr, s.color("colors.select"));
+                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                let _ = cr.fill();
+                rgb(cr, accent);
+                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
+                let _ = cr.fill();
+            }
+            let band = (rr.y, rr.h);
+            let (mark, chosen) = match opt {
+                Opt::Value(v) if self.multi => (if s.listed_on(self.key, v) { "[ ] " } else { "[■] " }, false),
+                Opt::Value(v) => ("", *v == current),
+                Opt::Browse(_) => ("", false),
+            };
+            let mut x = rr.x + 14.0;
+            if !mark.is_empty() {
+                x += text(cr, &layout, &f, mark, accent, x, band);
+            }
+            let own;
+            let lf = match opt {
+                Opt::Value(v) if self.fonts && *v == *label => {
+                    own = {
+                        let mut own = f.clone();
+                        own.set_family(v);
+                        own
+                    };
+                    &own
+                }
+                Opt::Browse(_) => &bold,
+                _ => &f,
+            };
+            let lw = clipped(cr, &layout, lf, label, if chosen { accent } else { s.color("colors.fg") }, x, band, rr.w - (x - rr.x) - 12.0);
+            if let Opt::Value(v) = opt
+                && !label.contains(v.as_str())
+            {
+                let dx = x + lw + 14.0;
+                clipped(cr, &layout, &f, v, s.color("colors.name_tag"), dx, band, rr.x + rr.w - 12.0 - dx);
+            }
+            hits.push((rr, SettingsHit::Option(i)));
+        }
         hits
     }
 }
@@ -1595,6 +1998,9 @@ impl SettingsPage {
 /// What a click on the settings page landed on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsHit {
+    /// A row of the open dropdown, and the rest of its box.
+    Option(usize),
+    Dropdown,
     /// The plugins section's search box.
     PluginSearch,
     Section(usize),
@@ -1633,6 +2039,8 @@ pub struct Run {
     pub cwd: PathBuf,
     /// Text and whether it came from stderr.
     pub lines: Vec<(String, bool)>,
+    /// Older lines let go of (`Run::push`), so a flood of output can't fill the memory.
+    pub dropped: usize,
     pub exit: Option<i32>,
     pub started: Instant,
     pub took: Option<Duration>,
@@ -1654,7 +2062,22 @@ pub fn millis(d: Duration) -> String {
     format!("{:.3} ms", d.as_secs_f64() * 1000.0)
 }
 
+/// Lines a run keeps; older ones are counted, not kept.
+// shortcut: a fixed cap, not a setting; make it one if someone needs more scrollback.
+const RUN_KEEP: usize = 100_000;
+
 impl Run {
+    pub fn push(&mut self, line: String, err: bool) {
+        self.lines.push((line, err));
+        // Trimmed in batches so each line stays O(1) on average.
+        if self.lines.len() > RUN_KEEP + RUN_KEEP / 4 {
+            let gone = self.lines.len() - RUN_KEEP;
+            self.lines.drain(..gone);
+            self.dropped += gone;
+            self.top = self.top.saturating_sub(gone);
+        }
+    }
+
     pub fn output(&self) -> String {
         self.lines.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>().join("\n")
     }
@@ -1709,7 +2132,9 @@ impl Run {
         let code = code_font(s);
         let out = Rect { h: body.h - 92.0, ..body };
         let errs = self.lines.iter().filter(|l| l.1).count();
-        let count = if errs > 0 { format!("{} lines · {errs} to stderr", self.lines.len()) } else { format!("{} lines", self.lines.len()) };
+        let all = self.lines.len() + self.dropped;
+        let kept = if self.dropped > 0 { format!(" (last {} kept)", self.lines.len()) } else { String::new() };
+        let count = if errs > 0 { format!("{all} lines{kept} · {errs} to stderr") } else { format!("{all} lines{kept}") };
         boxed(cr, s, out, "output", Some(&count));
         let line_h = 24.0;
         let rows = ((out.h - 30.0) / line_h).max(1.0) as usize;
@@ -2209,6 +2634,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_run_keeps_its_newest_lines_and_counts_the_rest() {
+        let mut r = Run { id: 0, file: String::new(), command: String::new(), cwd: PathBuf::new(), lines: Vec::new(), dropped: 0, exit: None, started: Instant::now(), took: None, top: 0, follow: true };
+        for i in 0..RUN_KEEP * 2 {
+            r.push(i.to_string(), false);
+        }
+        assert!(r.lines.len() <= RUN_KEEP + RUN_KEEP / 4);
+        assert_eq!(r.lines.len() + r.dropped, RUN_KEEP * 2);
+        assert_eq!(r.lines.last().unwrap().0, (RUN_KEEP * 2 - 1).to_string());
+    }
+
+    #[test]
     fn the_caret_edits_in_the_middle() {
         let none = gdk::ModifierType::empty();
         let (mut t, mut c) = ("exmple.com/é".to_string(), 0);
@@ -2374,6 +2810,34 @@ mod tests {
         assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("kanagawa-dragon".into())));
         setup.query = "tree".into();
         assert!(setup.rows().iter().all(|d| crate::settings::setup_section(d.key).is_some()), "search stays in the setup's rows");
+    }
+
+    #[test]
+    fn dropdown_offers_typed_text_and_ticks_lists() {
+        let s = Settings::default();
+        let value = |v: &str| (Opt::Value(v.into()), v.to_string());
+        let mut drop = Dropdown { key: "plugins.off", options: vec![value("blink.cmp"), value("gitsigns.nvim")], multi: true, free: true, query: "git".into(), selected: 0, top: 0, fonts: false };
+        let shown: Vec<String> = drop.shown().into_iter().map(|(_, l)| l).collect();
+        assert_eq!(shown, ["add \"git\"", "gitsigns.nvim"]);
+        assert_eq!(drop.choose(&s, 1), (Outcome::Set("plugins.off", crate::settings::Val::Text("gitsigns.nvim".into())), false));
+        assert!(drop.query.is_empty(), "a tick clears the filter");
+        assert_eq!(drop.shown()[drop.selected].1, "gitsigns.nvim", "the highlight stays on the ticked name");
+        drop.query = "new.nvim".into();
+        drop.choose(&s, 0);
+        assert!(drop.shown().iter().any(|(_, l)| l == "new.nvim"), "an added name stays listed");
+        drop.query = "gitsigns.nvim".into();
+        assert_eq!(drop.shown().len(), 1, "an exact option isn't offered twice");
+    }
+
+    #[test]
+    fn variables_filter_and_pick() {
+        let row = |n: &str, t: &str| [n.to_string(), t.to_string(), String::new(), String::new()];
+        let mut v = Variables::new(3, vec![row("df", "DataFrame"), row("g", "float"), row("t", "ndarray")]);
+        for k in [gdk::Key::f, gdk::Key::l] {
+            v.key(k, gdk::ModifierType::empty());
+        }
+        assert_eq!(v.picked().as_deref(), Some("g"), "type names match too");
+        assert_eq!(v.key(gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Pick("variable"));
     }
 
     #[test]

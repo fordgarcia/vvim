@@ -4,6 +4,7 @@
 //! Arguments go to Neovim unchanged (`vvim file.py`, `vvim --clean`).
 
 mod blocklist;
+mod audio;
 mod browser;
 mod chrome;
 mod debug;
@@ -116,6 +117,7 @@ struct App {
     asked: HashMap<u64, (usize, usize)>,
     window: gtk4::ApplicationWindow,
     area: gtk4::DrawingArea,
+    visualizer: std::rc::Rc<audio::Visualizer>,
     size: (f64, f64),
     attached: bool,
     /// Neovim's `cmdheight` and `laststatus`: which bottom rows of grid 1 are what.
@@ -137,6 +139,12 @@ struct App {
     launch_pick: HashMap<i64, String>,
     /// The config names the Alt+L menu lists, in its order.
     launch_shown: Vec<String>,
+    /// The notebook (its buffer) and kernel names the kernel menu lists, in its order.
+    kernel_shown: Option<(Value, Vec<String>)>,
+    /// The environment menu's project and the Pythons it lists, in order.
+    python_shown: Option<(PathBuf, Vec<PathBuf>)>,
+    /// The statusline's Python label for a file, so drawing never walks the disk.
+    python_label: std::cell::RefCell<Option<(String, String)>>,
     /// The glide timer runs (`keep_gliding`).
     gliding: bool,
     /// `editor.relative_numbers` as last pushed to Neovim.
@@ -249,6 +257,20 @@ fn error_text(e: &Value) -> String {
     line.find("Vim:").map_or(line, |i| &line[i + 4..]).to_string()
 }
 
+/// A notebook image (plots are PNG; Markdown cells may show JPEG, GIF…) as a cairo surface.
+fn image_surface(path: &Path) -> Option<gtk4::cairo::ImageSurface> {
+    if let Some(png) = std::fs::File::open(path).ok().and_then(|mut f| gtk4::cairo::ImageSurface::create_from_png(&mut f).ok()) {
+        return Some(png);
+    }
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_file(path).ok()?;
+    let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, pixbuf.width(), pixbuf.height()).ok()?;
+    let cr = gtk4::cairo::Context::new(&surface).ok()?;
+    cr.set_source_pixbuf(&pixbuf, 0.0, 0.0);
+    cr.paint().ok()?;
+    drop(cr);
+    Some(surface)
+}
+
 fn field<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
     map.as_map()?.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v)
 }
@@ -309,10 +331,17 @@ impl App {
 
     fn status_h(&self) -> f64 {
         match self.statusline() {
-            "vvim" => self.settings.num("statusline.height"),
+            "vvim" => self.settings.num("statusline.height") + self.wave_h(),
             "nvim" => self.painter.cell.1,
             _ => 0.0,
         }
+    }
+
+    /// The visualizer's room above VVIM's statusline, kept while it is on so the tiles
+    /// don't resize each time sound starts or stops.
+    fn wave_h(&self) -> f64 {
+        let on = self.statusline() == "vvim" && self.settings.flag("statusline.visualizer");
+        if on { self.settings.num("statusline.visualizer_height") } else { 0.0 }
     }
 
     fn top_h(&self) -> f64 {
@@ -502,6 +531,9 @@ impl App {
         let kind = layout_kind(new.text("layout"));
         self.settings = new;
         let statusline = self.statusline().to_string();
+        // Mirrored from the middle: each band shows twice.
+        self.visualizer.set_bands((self.settings.num("statusline.visualizer_bars") as usize).div_ceil(2));
+        self.visualizer.set_enabled(statusline == "vvim" && self.settings.flag("statusline.visualizer"));
         let message_line = (self.settings.flag("message_line") || self.message_in_bar()) && !self.zen();
         let omarchy = self.settings.flag("theme.omarchy").then(omarchy_colours).flatten();
         let (fg, bg) = omarchy.unwrap_or((self.settings.color("colors.fg"), self.settings.color("colors.bg")));
@@ -760,6 +792,30 @@ impl App {
                     });
                 });
             }
+            // A notebook's kernel picker: `[name, display name, current]` per installed kernel.
+            "kernels" => {
+                let (Some(buf), Some(list)) = (data.first().cloned(), data.get(1).and_then(Value::as_array)) else { return };
+                let kernels: Vec<(String, String, bool)> = list
+                    .iter()
+                    .filter_map(|k| {
+                        let k = k.as_array()?;
+                        Some((k.first()?.as_str()?.to_string(), k.get(1)?.as_str()?.to_string(), k.get(2).and_then(Value::as_bool) == Some(true)))
+                    })
+                    .collect();
+                let items = kernels.iter().map(|(name, display, on)| (format!("{}{display} · {name}", if *on { "● " } else { "   " }), "kernel", false)).collect();
+                self.kernel_shown = Some((buf, kernels.into_iter().map(|k| k.0).collect()));
+                let r = self.tiles_area();
+                self.popup = Some(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
+                self.area.queue_draw();
+            }
+            // A notebook's variables: `[name, type, size, value]` rows.
+            "variables" => {
+                let (Some(buf), Some(list)) = (data.first().and_then(Value::as_i64), data.get(1).and_then(Value::as_array)) else { return };
+                let cell = |row: &[Value], k: usize| row.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                let rows = list.iter().filter_map(Value::as_array).map(|r| [cell(r, 0), cell(r, 1), cell(r, 2), cell(r, 3)]).collect();
+                self.popup = Some(popup::Popup::Variables(popup::Variables::new(buf, rows)));
+                self.area.queue_draw();
+            }
             "rows" => {
                 if let Some(r) = data.first() {
                     let n = |k: &str| field(r, k).and_then(Value::as_u64).unwrap_or(0);
@@ -974,6 +1030,7 @@ impl App {
                 self.notice = Some(format!("layout: {next}"));
                 self.apply_settings(self.settings.clone());
             }
+            "python" => self.python_menu(),
             "themes" => {
                 let dir = self.vvim_lua.with_file_name("themes");
                 let all = themes::all(&dir).into_iter().filter_map(|n| themes::load(&n, &dir).ok().map(|r| (n, themes::strip(&r)))).collect();
@@ -1030,6 +1087,8 @@ impl App {
                     _ if self.browser.on => popup::SettingsPage::web(themes, self.browser.script_names().iter().map(|n| settings::script_def(n)).collect()),
                     _ => popup::SettingsPage::new(themes, self.plugins.clone()),
                 };
+                let mut page = page;
+                page.folder = self.tree.root.clone();
                 self.popup = Some(popup::Popup::Settings(page));
                 self.area.queue_draw();
             }
@@ -1332,7 +1391,7 @@ impl App {
         };
         let project = Path::new(&self.cwd).file_name().and_then(|n| n.to_str()).unwrap_or("");
         let mode = match self.popup {
-            Some(popup::Popup::Files(_) | popup::Popup::Keys(_) | popup::Popup::Folder(_)) => "picker",
+            Some(popup::Popup::Files(_) | popup::Popup::Keys(_) | popup::Popup::Folder(_) | popup::Popup::Variables(_)) => "picker",
             Some(popup::Popup::Settings(_) | popup::Popup::Rebind(_)) => "settings",
             _ if self.browser.on => "browser",
             _ if self.screen.mode == "normal" && b.nb.as_ref().is_some_and(|nb| nb.cell_mode) => "cell",
@@ -1350,6 +1409,7 @@ impl App {
             lsp: &b.lsp,
             filetype: &b.filetype,
             kernel: b.nb.as_ref().map(|nb| (nb.kernel.as_str(), nb.state.as_str())),
+            python: (b.filetype == "python" || b.nb.is_some()).then(|| self.python_label(&b.name)),
             position,
         }
     }
@@ -1401,7 +1461,7 @@ impl App {
                 if let Some((textoff, plots)) = self.screen.wins.get(&grid).and_then(screen::handle_number).and_then(|w| self.plots.get(&w)) {
                     let (cw, ch) = self.painter.cell;
                     for p in plots {
-                        let png = self.pngs.entry(p.path.clone()).or_insert_with(|| std::fs::File::open(&p.path).ok().and_then(|mut f| gtk4::cairo::ImageSurface::create_from_png(&mut f).ok()));
+                        let png = self.pngs.entry(p.path.clone()).or_insert_with(|| image_surface(Path::new(&p.path)));
                         if let Some(png) = png {
                             let (iw, ih) = (png.width() as f64, png.height() as f64);
                             let left = x + textoff * cw;
@@ -1425,6 +1485,9 @@ impl App {
                 chrome::name_tag(cr, s, *r, &Self::tag(&info), info.modified, focused == Some(grid));
             }
             let _ = cr.restore();
+        }
+        if s.flag("tiles.peek_tags") && !self.zen() {
+            tile_hits.extend(self.peeks(cr, &rects, focused));
         }
         let focus_line = s.num("tiles.focus_line");
         if focus_line > 0.0
@@ -1451,8 +1514,15 @@ impl App {
         match self.statusline() {
             "nvim" if laststatus == 3 => outer_row(cmdheight + 1, line_y - ch),
             "vvim" => {
-                let (from, to) = chrome::statusline(cr, s, &self.status(), line_y - self.status_h(), w);
-                self.cmd_slot.set(Some(Rect { x: from, y: line_y - self.status_h(), w: (to - from).max(0.0), h: self.status_h() }));
+                let bar_h = s.num("statusline.height");
+                let wave = self.wave_h();
+                let (from, to, python) = chrome::statusline(cr, s, &self.status(), line_y - bar_h, w, wave);
+                tile_hits.extend(python.map(|r| (r, chrome::Hit::Python)));
+                let slot = Rect { x: from, y: line_y - bar_h, w: (to - from).max(0.0), h: bar_h };
+                self.cmd_slot.set(Some(slot));
+                if wave > 0.0 {
+                    chrome::wave(cr, s, slot.y, w, wave, self.visualizer.shown());
+                }
             }
             _ => {}
         }
@@ -1522,7 +1592,7 @@ impl App {
                 private: s.flag("browser.private") && s.flag("browser.private_mark"),
                 progress: tab.map_or(0.0, |t| t.progress),
             });
-            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, omarchy: s.flag("theme.omarchy"), tree_open: self.tree_shown(), address }, w));
+            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: names, current, clock, tree_open: self.tree_shown(), address }, w));
         }
         if let Some(r) = self.tree_area().filter(|_| self.browser.on) {
             hits.extend(browser::draw_tabs(cr, s, &self.browser, r).into_iter().map(|(r, h)| (r, chrome::Hit::Web(h))));
@@ -1751,6 +1821,7 @@ impl App {
                 Vec::new()
             }
             Some(popup::Popup::Files(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
+            Some(popup::Popup::Variables(v)) => v.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Folder(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
             Some(popup::Popup::Settings(p)) => p.draw(cr, &s, dim, frame).into_iter().map(|(r, h)| (r, PopupHit::Setting(h))).collect(),
             Some(popup::Popup::Run(r)) => r.draw(cr, &s, dim, frame).into_iter().map(|(r, b)| (r, PopupHit::Run(b))).collect(),
@@ -1773,8 +1844,8 @@ impl App {
             self.rebind_step(step);
             return true;
         }
-        // Esc while typing a setting's value cancels the typing, not the page.
-        let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.editing.is_some());
+        // Esc in a setting's dropdown closes the dropdown, not the page.
+        let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.drop.is_some());
         if key == gdk::Key::Escape && !typing {
             self.close_popup();
             return true;
@@ -1802,6 +1873,7 @@ impl App {
         }
         let outcome = match &mut self.popup {
             Some(popup::Popup::Keys(k)) => k.key(key, state),
+            Some(popup::Popup::Variables(v)) => v.key(key, state),
             Some(popup::Popup::Files(f)) => f.key(key, state),
             Some(popup::Popup::Folder(f)) => f.key(key, state),
             Some(popup::Popup::Settings(p)) => p.key(&self.settings, key, state),
@@ -2090,7 +2162,7 @@ impl App {
             popup::Outcome::Set(key, Val::Bool(on)) if key.starts_with("github:") => self.toggle_search_plugin(&key[7..], on),
             popup::Outcome::Set(key, value) => {
                 if key == "theme.omarchy" {
-                    // The palette button's path also tells the distro to follow Omarchy.
+                    // The toggle_omarchy action also tells the distro to follow Omarchy.
                     if value != Val::Bool(self.settings.flag(key)) {
                         self.action("toggle_omarchy");
                     }
@@ -2105,6 +2177,7 @@ impl App {
                     self.notice = Some(format!("{key}: not a valid value"));
                 }
             }
+            popup::Outcome::Browse(key, pick) => self.browse(key, pick),
             popup::Outcome::Rebind(action) => {
                 if let Some(popup::Popup::Settings(page)) = self.popup.take() {
                     self.popup = Some(popup::Popup::Rebind(popup::Rebind::new(page, action)));
@@ -2138,6 +2211,18 @@ impl App {
                     self.answer_permission(id);
                 } else if id == "launch" {
                     self.launch_chosen(selected);
+                } else if id == "variable" {
+                    if let Some(popup::Popup::Variables(v)) = self.popup.take()
+                        && let Some(name) = v.picked()
+                    {
+                        self.lua("require('vvim.notebook').inspect(...)", vec![v.buf.into(), name.into()]);
+                    }
+                } else if id.starts_with("py_") {
+                    self.python_pick(id, selected);
+                } else if id == "kernel" {
+                    if let Some((buf, name)) = self.kernel_shown.take().and_then(|(buf, names)| Some((buf, names.get(selected)?.clone()))) {
+                        self.lua("require('vvim.notebook').set_kernel(...)", vec![buf, name.into()]);
+                    }
                 } else {
                     self.menu_pick(id, path);
                 }
@@ -2169,6 +2254,121 @@ impl App {
 
     /// Alt+R: saves the focused file, plans its run (`vvim_core::run`: Python, Node,
     /// shell, C, C++, Rust, Go, Java…) and shows the output popup while it runs.
+    /// The folder a Python choice is for: the focused file's project, else the workspace's.
+    fn python_project(&self) -> PathBuf {
+        let info = self.focused_grid().and_then(|g| self.win_info(g));
+        let cwd = Path::new(&self.cwd);
+        match info.filter(|i| !i.name.is_empty() && i.buftype.is_empty()) {
+            Some(i) => vvim_core::python::project(Path::new(&i.name), Some(cwd)),
+            None => cwd.to_path_buf(),
+        }
+    }
+
+    /// The Python that runs `file` (chosen, else the first found), named for the statusline.
+    fn python_label(&self, file: &str) -> String {
+        if let Some((f, label)) = self.python_label.borrow().as_ref()
+            && f == file
+        {
+            return label.clone();
+        }
+        let cwd = Path::new(&self.cwd);
+        let project = vvim_core::python::project(Path::new(file), Some(cwd));
+        let label = vvim_core::python::candidates(&project, Some(cwd)).first().map_or_else(|| "python3".into(), |p| python_name(p, cwd));
+        *self.python_label.borrow_mut() = Some((file.to_string(), label.clone()));
+        label
+    }
+
+    /// The environment menu (Alt+Shift+E, or a click on the statusline's Python): the
+    /// project's Pythons, the active one marked, then what to set up with them.
+    fn python_menu(&mut self) {
+        let project = self.python_project();
+        let cwd = PathBuf::from(&self.cwd);
+        // The same interpreter can come twice (chosen by path, and as `python3`). Only the
+        // folder is resolved: a virtualenv's python is a link to the base one.
+        let mut seen = Vec::new();
+        let pythons: Vec<PathBuf> = vvim_core::python::candidates(&project, Some(&cwd))
+            .into_iter()
+            .filter(|p| {
+                let real = if p.is_absolute() { Some(p.clone()) } else { vvim_core::python::which(&p.to_string_lossy()) }.and_then(|r| Some(r.parent()?.canonicalize().ok()?.join(r.file_name()?)));
+                real.is_none_or(|r| !seen.contains(&r) && {
+                    seen.push(r);
+                    true
+                })
+            })
+            .collect();
+        let chosen = vvim_core::python::chosen(&project);
+        let active = pythons.first();
+        let mut items: Vec<(String, &'static str, bool)> = pythons
+            .iter()
+            .map(|p| {
+                // shortcut: asks each Python its version on the main thread (~20 ms each); move it to a thread if the menu opens slowly.
+                let version = vvim_core::python::version(p).unwrap_or_else(|| "not found".into());
+                (format!("{}{} · {version}", if Some(p) == active { "● " } else { "   " }, python_name(p, &cwd)), "py_pick", false)
+            })
+            .collect();
+        items.push(("-".into(), "-", false));
+        if chosen.is_some() {
+            items.push(("automatic (the nearest virtualenv)".into(), "py_auto", false));
+        }
+        if !project.join(".venv").is_dir() {
+            items.push((format!("create .venv in {}", python_name(&project, &cwd)), "py_create", false));
+        }
+        if project.join("requirements.txt").is_file() || project.join("pyproject.toml").is_file() {
+            items.push(("install the requirements".into(), "py_requirements", false));
+        }
+        items.push(("install a package…".into(), "py_package", false));
+        items.push(("install Jupyter (for notebooks)".into(), "py_jupyter", false));
+        self.python_shown = Some((project, pythons));
+        let r = self.tiles_area();
+        self.popup = Some(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
+        self.area.queue_draw();
+    }
+
+    fn python_pick(&mut self, id: &str, selected: usize) {
+        let Some((project, pythons)) = self.python_shown.take() else { return };
+        let active = pythons.first().cloned().unwrap_or_else(|| "python3".into());
+        let uv = vvim_core::run::on_path("uv");
+        let quoted = vvim_core::python::quote(&active.to_string_lossy());
+        let pip = if uv { format!("uv pip install --python {quoted}") } else { format!("{quoted} -m pip install") };
+        // The distro's Python refuses pip (PEP 668): its modules come from pacman.
+        let system = vvim_core::python::venv_of(&active).is_none() && !uv && vvim_core::python::which(&active.to_string_lossy()).unwrap_or(active.clone()).starts_with("/usr");
+        let command = match id {
+            "py_pick" | "py_auto" => {
+                // A bare `python3` is saved as its full path: choices must name a file.
+                let python = (id == "py_pick").then(|| pythons.get(selected)).flatten().map(|p| if p.is_absolute() { p.clone() } else { vvim_core::python::which(&p.to_string_lossy()).unwrap_or_else(|| p.clone()) });
+                if let Err(e) = vvim_core::python::choose(&project, python.as_deref()) {
+                    self.notice = Some(format!("python: {e}"));
+                }
+                *self.python_label.borrow_mut() = None;
+                None
+            }
+            "py_create" => vvim_core::python::setup_command(&project, None, uv, &[]),
+            _ if system => {
+                self.notice = Some("the system Python takes packages from pacman, not pip: create a .venv first".into());
+                None
+            }
+            "py_requirements" => vvim_core::python::setup_command(&project, Some(&active), uv, &[]),
+            "py_jupyter" => Some(format!("{pip} ipykernel jupyter_client")),
+            "py_package" => {
+                self.lua(
+                    "local dir, pip = ... vim.ui.input({ prompt = 'install: ' }, function(p) \
+                       if p and p ~= '' then vim.cmd('botright split') vim.fn.jobstart(pip .. ' ' .. p, { term = true, cwd = dir }) vim.cmd('startinsert') end end)",
+                    vec![project.to_string_lossy().into_owned().into(), pip.into()],
+                );
+                None
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
+            *self.python_label.borrow_mut() = None;
+            self.lua(
+                "local dir, cmd = ... vim.cmd('botright split') vim.fn.jobstart(cmd, { term = true, cwd = dir }) vim.cmd('startinsert')",
+                vec![project.to_string_lossy().into_owned().into(), command.into()],
+            );
+        }
+        self.area.queue_draw();
+    }
+
     fn start_run(&mut self) {
         let info = self.focused_grid().and_then(|g| self.win_info(g)).cloned().unwrap_or_default();
         let file = (!info.name.is_empty() && info.buftype.is_empty()).then(|| PathBuf::from(&info.name));
@@ -2208,6 +2408,7 @@ impl App {
             command,
             cwd: plan.cwd.clone(),
             lines: Vec::new(),
+            dropped: 0,
             exit: None,
             started: Instant::now(),
             took: None,
@@ -2280,9 +2481,9 @@ impl App {
             _ => return,
         };
         match event {
-            RunEvent::Line(line, err) => run.lines.push((line, err)),
+            RunEvent::Line(line, err) => run.push(line, err),
             RunEvent::Failed(e) => {
-                run.lines.push((e, true));
+                run.push(e, true);
                 run.exit = Some(-1);
                 run.took = Some(run.started.elapsed());
             }
@@ -2383,6 +2584,47 @@ impl App {
             _ => {}
         }
         self.area.queue_draw();
+    }
+
+    /// The file manager (folder or file) or colour picker for a setting; what is picked is set
+    /// as if chosen on the settings page (`~/…` under home).
+    fn browse(&mut self, key: &'static str, pick: popup::Pick) {
+        fn picked(key: &'static str, value: String) {
+            with(|a| {
+                a.outcome(popup::Outcome::Set(key, Val::Text(value)));
+                a.area.queue_draw();
+            });
+        }
+        let title = settings::DEFS.iter().find(|d| d.key == key).map_or(key, |d| d.label);
+        if pick == popup::Pick::Color {
+            let c = self.settings.color(key);
+            let channel = |shift: u32| ((c >> shift) & 0xff) as f32 / 255.0;
+            let initial = gdk::RGBA::new(channel(16), channel(8), channel(0), 1.0);
+            let dialog = gtk4::ColorDialog::builder().title(title).modal(true).with_alpha(false).build();
+            dialog.choose_rgba(Some(&self.window), Some(&initial), gio::Cancellable::NONE, move |chosen| {
+                if let Ok(c) = chosen {
+                    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                    picked(key, format!("#{:02x}{:02x}{:02x}", byte(c.red()), byte(c.green()), byte(c.blue())));
+                }
+            });
+            return;
+        }
+        let dialog = gtk4::FileDialog::builder().title(title).modal(true).build();
+        let start = rice::expand(self.settings.text(key));
+        if let Some(dir) = [start.as_path(), start.parent().unwrap_or(Path::new("/"))].into_iter().find(|d| d.is_dir()) {
+            dialog.set_initial_folder(Some(&gio::File::for_path(dir)));
+        }
+        let done = move |file: Result<gio::File, glib::Error>| {
+            if let Some(path) = file.ok().and_then(|f| f.path()) {
+                let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+                picked(key, path.strip_prefix(&home).map_or_else(|_| path.display().to_string(), |rest| format!("~/{}", rest.display())));
+            }
+        };
+        if pick == popup::Pick::Folder {
+            dialog.select_folder(Some(&self.window), gio::Cancellable::NONE, done);
+        } else {
+            dialog.open(Some(&self.window), gio::Cancellable::NONE, done);
+        }
     }
 
     /// The settings page's share rows: import a rice or a theme, export the user's rice.
@@ -2647,6 +2889,7 @@ impl App {
                     popup::Outcome::Pick(m.items[i].1)
                 }
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Themes(t))) => t.click(i),
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Variables(v))) => v.click(i),
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Unsaved(_))) => popup::Unsaved::button(i),
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Tests)) => {
                     if let Some(t) = self.tests.as_mut() {
@@ -2783,6 +3026,45 @@ impl App {
         Some((grid, row, col))
     }
 
+    /// `tiles.peek_tags`: a strip at each edge of the tiles' area that tiles were scrolled
+    /// past (niri's columns, vertical's rows), named after the nearest one.
+    fn peeks(&self, cr: &gtk4::cairo::Context, rects: &HashMap<u64, Rect>, focused: Option<u64>) -> Vec<(Rect, chrome::Hit)> {
+        const EDGE: f64 = 32.0;
+        let a = self.tiles_area();
+        let mut hits = Vec::new();
+        for side in 0..4 {
+            // How far each tile lies past this edge; > 0: at least partly hidden there.
+            let past = |r: &Rect| match side {
+                0 => a.x - r.x,
+                1 => r.x + r.w - (a.x + a.w),
+                2 => a.y - r.y,
+                _ => r.y + r.h - (a.y + a.h),
+            };
+            let mut hidden: Vec<(u64, f64)> = rects.iter().filter(|(g, r)| Some(**g) != focused && past(r) > 0.5).map(|(g, r)| (*g, past(r))).collect();
+            hidden.sort_by(|p, q| p.1.total_cmp(&q.1));
+            let Some(&(grid, _)) = hidden.first() else { continue };
+            // The strip covers what peeks in of that tile (`tiles.peek`), at least EDGE.
+            let r = rects[&grid];
+            let size = |shown: f64, whole: f64| shown.clamp(EDGE, (whole / 4.0).max(EDGE));
+            let strip = match side {
+                0 => Rect { w: size(r.x + r.w - a.x, a.w), ..a },
+                1 => {
+                    let w = size(a.x + a.w - r.x, a.w);
+                    Rect { x: a.x + a.w - w, w, ..a }
+                }
+                2 => Rect { h: size(r.y + r.h - a.y, a.h), ..a },
+                _ => {
+                    let h = size(a.y + a.h - r.y, a.h);
+                    Rect { y: a.y + a.h - h, h, ..a }
+                }
+            };
+            let name = self.win_info(grid).map(Self::tag).unwrap_or_default();
+            chrome::peek(cr, &self.settings, strip, &name, hidden.len() - 1);
+            hits.push((strip, chrome::Hit::Peek(grid)));
+        }
+        hits
+    }
+
     /// The current workspace's tiles by id.
     fn tile_rects(&self) -> Vec<(TileId, Rect)> {
         let l = &self.ws().layout;
@@ -2906,13 +3188,19 @@ impl App {
         match hit {
             chrome::Hit::Workspace(i) => self.action(&format!("workspace_{}", i + 1)),
             chrome::Hit::NewWorkspace => self.action("new_workspace"),
+            chrome::Hit::Peek(grid) => {
+                if let Some(handle) = self.screen.wins.get(&grid).cloned() {
+                    self.rpc.call("nvim_set_current_win", vec![handle]);
+                }
+            }
             chrome::Hit::CloseTile(grid) => {
                 if let Some(handle) = self.screen.wins.get(&grid).cloned() {
                     self.rpc.call("nvim_set_current_win", vec![handle]);
                     self.action("close");
                 }
             }
-            chrome::Hit::Palette => self.action("toggle_omarchy"),
+            chrome::Hit::Palette => self.action("themes"),
+            chrome::Hit::Python => self.action("python"),
             chrome::Hit::Settings => self.action("settings"),
             chrome::Hit::TreeToggle if self.browser.on => self.action("toggle_tree"),
             chrome::Hit::TreeToggle => {
@@ -2954,6 +3242,17 @@ fn send_run(id: u64, event: RunEvent) {
             with(|a| a.run_event(id, e));
         }
     });
+}
+
+/// A Python as the statusline and the environment menu name it: a virtualenv by its folder
+/// (relative to the workspace when inside it), else its path.
+fn python_name(python: &Path, cwd: &Path) -> String {
+    let path = vvim_core::python::venv_of(python).unwrap_or_else(|| python.to_path_buf());
+    match path.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => p.display().to_string(),
+        None if path.is_absolute() => popup::short_path(&path),
+        None => path.display().to_string(),
+    }
 }
 
 /// Runs a plan's steps in order (a failing step stops the rest), streaming lines.
@@ -3259,6 +3558,11 @@ fn build(app: &gtk4::Application, args: &[String]) {
         asked: HashMap::new(),
         window: window.clone(),
         area: area.clone(),
+        // shortcut: each bar frame redraws the whole window, not just the statusline; redraw only the bar if playback shows up in CPU use.
+        visualizer: audio::Visualizer::new({
+            let area = area.clone();
+            std::rc::Rc::new(move || area.queue_draw())
+        }),
         size: (1440.0, 900.0),
         attached: false,
         rows: (1, 0),
@@ -3273,6 +3577,9 @@ fn build(app: &gtk4::Application, args: &[String]) {
         debug: debug::Debug::default(),
         launch_pick: HashMap::new(),
         launch_shown: Vec::new(),
+        kernel_shown: None,
+        python_shown: None,
+        python_label: Default::default(),
         tests: None,
         test_generation: 0,
         gliding: false,

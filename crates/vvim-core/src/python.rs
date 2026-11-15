@@ -171,7 +171,7 @@ pub fn venv_of(python: &Path) -> Option<PathBuf> {
 }
 
 /// Single quotes for a shell, when needed.
-fn quote(text: &str) -> String {
+pub fn quote(text: &str) -> String {
     if text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+=:@".contains(c)) {
         text.to_string()
     } else {

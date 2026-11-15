@@ -1,5 +1,54 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.26 (2026-11-15): Python environments
+
+- **New: the environment menu** (Alt+Shift+E, or click the Python in the bottom bar). It lists the Pythons found for the file's project (its virtualenvs, the one on your PATH, the system one) with their versions, the active one marked. Pick one and everything in that folder uses it: running (Alt+R), tests, debugging and notebook kernels. It can also go back to automatic (the nearest virtualenv), create a `.venv` (with uv when it is installed) and install `requirements.txt` or `pyproject.toml`, install any package, or install Jupyter for notebooks. Installs run in a terminal tile, so you see them.
+- **New: the project's Python in the bottom bar** on Python files and notebooks (Settings › bars › "Python").
+
+## VVIM 0.8.0-alpha.25 (2026-11-15): huge notebook outputs stay fast
+
+- **Fixed: notebooks froze with very large outputs.** A DataFrame shown with all its rows (say 100,000 rows × 10 columns) was read in full, twice, every time the notebook redrew, so VVIM stopped responding for seconds after each edit and could run out of memory. Now only the rows shown are read (the rest are counted), and each table is read once. Very long printed outputs work the same way, and lines over 4000 characters are cut.
+- **Fixed: the run popup (Alt+R) could fill the memory** with a program that prints millions of lines. It keeps the newest 100,000 lines and counts the rest.
+- **Changed: "visualizer height" goes up to 64 px.**
+
+## VVIM 0.8.0-alpha.24 (2026-11-15): the visualizer is the bottom bar's top row
+
+- **Changed: the audio visualizer is the bottom bar's own top row.** The bar's parts (mode, folder, position…) reach up into it, and each bar shows the colour of the part under it, so the bar's top edge moves with the sound. The beats are in the middle, mirrored out to both sides.
+- **New: "visualizer bars"** (Settings › bars) sets how many bars there are; they always fill the bar's width, so fewer bars are wider.
+- **New: "visualizer background"** (on by default): a dimmed bar behind the bars; off shows the editor's background there instead.
+
+## VVIM 0.8.0-alpha.23 (2026-11-15): the visualizer is the bottom bar's edge
+
+- **Changed: the audio visualizer is now part of the bottom bar.** Its top edge is a thin line across the whole window that rises into bars with the sound playing. "visualizer height" (Settings › bars) sets how high the bars can rise; the room stays reserved while the visualizer is on, so your code doesn't jump when music starts or stops. "visualizer bars" is gone: the bars fill the bar's width.
+
+## VVIM 0.8.0-alpha.22 (2026-11-15): audio visualizer
+
+- **New: an audio visualizer in the bottom bar.** Bars that move with whatever your computer plays, shown only while something plays and fading out when it stops. Off by default: Settings › bars › "audio visualizer", and "visualizer bars" sets how many. It needs `pactl` and `parec` (PipeWire's or PulseAudio's tools) and records nothing while nothing plays.
+
+## VVIM 0.8.0-alpha.21 (2026-11-15): notebooks as in the design
+
+- **New: code cells are boxed**, as in design 004's notebook mock: a border round each cell's code, lit on the current cell, with its outputs, tables and plots underneath. Settings › editor › "cell boxes" turns it off (a line between cells, as before).
+- **New: images in Markdown cells.** `![alt](picture.png)` shows the picture under the line (PNG, JPEG or GIF beside the notebook, or a PNG pasted into the notebook). Web images aren't downloaded; their alt text shows.
+- **New: more math in Markdown:** square roots (`\sqrt{x+1}` → √(x+1)), matrices inline (`\begin{pmatrix} a & b \\ c & d \end{pmatrix}` → ( a b ; c d )), number sets (`\mathbb{R}` → ℝ), function names (`\sin`, `\log`), fractions of symbols (`\frac{\pi}{2}` → π/2) and many more symbols.
+- **New: pandas tables with several header or index levels** (MultiIndex) keep their columns lined up.
+
+## VVIM 0.8.0-alpha.20 (2026-11-15): notebook completion and variables
+
+- **New: completion from the notebook's kernel.** While you type in a code cell, the completion menu offers what the running kernel knows: your variables, DataFrame columns and methods (`df.he` → `head`), module members after a dot. It needs a running kernel (run any cell first).
+- **New: variables view** (CELL mode, then v). Every variable in the kernel with its type, size (`50×2` for a table, the length of a list) and a short value; type to filter. Enter or a click shows that variable in full in a new cell below.
+
+## VVIM 0.8.0-alpha.19 (2026-11-15): settings dropdowns, notebook round 2, peek tags
+
+- **New: settings you used to type are dropdowns of real choices.** The code and interface fonts list the fonts installed on your computer (each shown in its own font), the theme row lists every theme, filter lists list well-known lists to tick, "plugins off" ticks your plugins, and the notebook Python lists the Pythons found for your folder. Type in a dropdown to filter it, or to use a value of your own.
+- **New: folders and files open the file manager** (downloads folder, rice import and export, theme import, VS Code folder), and colours in the theme editor open a colour picker.
+- **Changed: the palette button in the top bar opens the themes tray** (the same as Alt+T). Following Omarchy's theme is still in Settings › appearance.
+- **Fixed: notebooks couldn't start their kernel** in recent builds, so Shift+Enter left cells waiting.
+- **New: notebook buttons.** The current cell shows ▶ run, + below and ×, and you can click them.
+- **New: restart the kernel** (CELL mode, then 00) **and switch kernels** (CELL mode, then K: a menu of the kernels your Python has; the choice is saved in the notebook).
+- **New: tables in notebooks.** pandas tables are drawn as tables, with a header line, instead of plain text.
+- **New: Markdown cells are rendered** when the cursor isn't in them: **bold**, *italic*, `code`, links, bullets, and math such as `$\frac{1}{2} g t^2$` shown as 1/2 g t², with Greek letters and symbols.
+- **New: peek tags** (Settings › layout, off by default). In the niri and vertical layouts, tiles scrolled out of view show as a strip at the edge with their name and how many more there are; click it to go there.
+
 ## VVIM 0.8.0-alpha.18 (2026-11-15): no more frozen new workspaces
 
 - **Fixed: typing and Alt+B stopped working in a new workspace.** If the file tree had the keyboard when you made a new workspace (or switched to one without a folder yet), your keys went to a tree that wasn't on screen. The keyboard now goes back to the tiles when you switch workspace, and keys reach the tree only while it is shown.

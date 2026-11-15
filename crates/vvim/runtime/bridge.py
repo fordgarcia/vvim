@@ -4,11 +4,14 @@ lines with VVIM's notebook on stdin/stdout, so VVIM needs no ZeroMQ.
 
 argv: kernel name, working directory.
 in:  {"op": "execute", "id": N, "code": "..."} | {"op": "interrupt"} | {"op": "restart"} | {"op": "shutdown"}
+     {"op": "complete", "id": N, "code": "...", "pos": chars} | {"op": "variables", "id": N}
 out: {"ev": "ready", "display": ...} | {"ev": "status", "state": ...} | {"ev": "count", "id", "count"}
      {"ev": "output", "id", "output": <nbformat output>} | {"ev": "clear", "id"} | {"ev": "done", "id", "ns"?}
      {"ev": "restarted"} | {"ev": "fatal", "message": ...}
+     {"ev": "complete", "id", "items": [[text, type]], "start", "end"} | {"ev": "variables", "id", "rows": [[name, type, size, value]]}
 "ns": the run's length by the kernel's own clock (execute_input to idle).
 """
+import ast
 import json
 import os
 import queue
@@ -70,6 +73,44 @@ def read_commands():
 threading.Thread(target=read_commands, daemon=True).start()
 pending = {}
 began = {}  # msg_id -> the kernel's execute_input date
+replies = {}  # shell msg_id -> (what was asked, its id)
+
+# Defined in the kernel with a "_" name (hidden from the list), run silently, no history.
+VARIABLES = """
+def _vvim_variables():
+    import json, reprlib
+    short = reprlib.Repr()
+    short.maxstring = short.maxother = 160
+    rows = []
+    for name, value in list(globals().items()):
+        kind = type(value).__name__
+        if name.startswith("_") or name in ("In", "Out", "get_ipython", "exit", "quit", "open") or kind in ("module", "function", "builtin_function_or_method", "type", "method"):
+            continue
+        try:
+            shape = getattr(value, "shape", None)
+            size = "×".join(map(str, shape)) if isinstance(shape, tuple) else str(len(value)) if hasattr(value, "__len__") and not isinstance(value, (str, bytes)) else ""
+        except Exception:
+            size = ""
+        try:
+            text = " ".join(short.repr(value).split())
+        except Exception as e:
+            text = f"<{type(e).__name__}>"
+        rows.append([name, kind, size, text])
+    return json.dumps(rows)
+"""
+
+
+def answer(what, ask, content):
+    if what == "complete":
+        found = content.get("metadata", {}).get("_jupyter_types_experimental") or [{"text": m} for m in content.get("matches", [])]
+        out(ev="complete", id=ask, items=[[m.get("text", ""), m.get("type", "")] for m in found], start=content.get("cursor_start", 0), end=content.get("cursor_end", 0))
+    elif what == "variables":
+        found = content.get("user_expressions", {}).get("v", {})
+        try:
+            rows = json.loads(ast.literal_eval(found["data"]["text/plain"]))
+        except (KeyError, ValueError, SyntaxError):
+            rows = []
+        out(ev="variables", id=ask, rows=rows)
 
 
 def output(kind, content):
@@ -96,11 +137,25 @@ while True:
                 km.restart_kernel()
                 pending.clear()
                 began.clear()
+                replies.clear()
                 out(ev="restarted")
+            elif op == "complete":
+                replies[kc.complete(command["code"], command["pos"])] = ("complete", command["id"])
+            elif op == "variables":
+                replies[kc.execute(VARIABLES, silent=True, store_history=False, user_expressions={"v": "_vvim_variables()"})] = ("variables", command["id"])
             elif op == "shutdown":
                 stop()
     except queue.Empty:
         pass
+    # Replies on the shell channel: only the ones asked for here (completion, variables).
+    while True:
+        try:
+            reply = kc.get_shell_msg(timeout=0)
+        except queue.Empty:
+            break
+        asked = replies.pop(reply["parent_header"].get("msg_id"), None)
+        if asked:
+            answer(asked[0], asked[1], reply["content"])
     try:
         message = kc.get_iopub_msg(timeout=0.05)
     except queue.Empty:

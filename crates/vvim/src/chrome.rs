@@ -23,6 +23,10 @@ pub enum Hit {
     TreeToggle,
     /// A title bar's ×: close that tile (its grid).
     CloseTile(u64),
+    /// A peek strip (`tiles.peek_tags`): go to that tile (its grid).
+    Peek(u64),
+    /// The statusline's Python: opens the environment menu.
+    Python,
     Tree(crate::tree::Hit),
     Debug(crate::debug::Hit),
     Web(crate::browser::Hit),
@@ -69,7 +73,6 @@ pub struct TopBar<'a> {
     pub workspaces: &'a [String],
     pub current: usize,
     pub clock: String,
-    pub omarchy: bool,
     pub tree_open: bool,
     /// Browser mode's search bar.
     pub address: Option<Address<'a>>,
@@ -146,15 +149,7 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         let ink = s.color("colors.on_fill");
         let palette = Rect { x: right + SLANT + 4.0, y: (h - button) / 2.0, w: button, h: button };
         let gear = Rect { x: palette.x + button, ..palette };
-        if bar.omarchy {
-            // Following Omarchy: the palette button shows pressed.
-            rgb(cr, ink);
-            cr.rectangle(palette.x + 2.0, palette.y + 2.0, palette.w - 4.0, palette.h - 4.0);
-            let _ = cr.fill();
-            scaled(cr, k, centre(palette), || palette_icon(cr, palette, s.color("colors.tools")));
-        } else {
-            scaled(cr, k, centre(palette), || palette_icon(cr, palette, ink));
-        }
+        scaled(cr, k, centre(palette), || palette_icon(cr, palette, ink));
         scaled(cr, k, centre(gear), || gear_icon(cr, gear, ink));
         hits.push((palette, Hit::Palette));
         hits.push((gear, Hit::Settings));
@@ -304,6 +299,35 @@ pub struct Status<'a> {
     pub kernel: Option<(&'a str, &'a str)>,
     /// `8:7` and `Top`/`Bot`/`All`/`42%`.
     pub position: Option<(String, String)>,
+    /// The project's Python (a virtualenv's name or `python3`), on Python files and notebooks.
+    pub python: Option<String>,
+}
+
+/// The audio visualizer as the statusline's top row (the statusline is drawn `wave` px
+/// taller first): `statusline.visualizer_bars` columns share the window's width, each
+/// shows the bar under it up to its level, beats (low bands) in the middle mirrored
+/// outward. Between them the editor's background, or a dimmed copy of the bar.
+pub fn wave(cr: &Context, s: &Settings, y: f64, w: f64, wave: f64, levels: Option<(Vec<f64>, f64)>) {
+    let (cells, background) = (s.num("statusline.visualizer_bars") as usize, s.flag("statusline.visualizer_background"));
+    let cw = w / cells.max(1) as f64;
+    cr.set_fill_rule(gtk4::cairo::FillRule::EvenOdd);
+    cr.rectangle(0.0, y - wave, w, wave);
+    if let Some((levels, alpha)) = levels.filter(|(l, _)| !l.is_empty()) {
+        for i in 0..cells {
+            let band = mirrored(i, cells);
+            let bh = levels.get(band).copied().unwrap_or(0.0).clamp(0.0, 1.0) * alpha * wave;
+            cr.rectangle(i as f64 * cw, y - bh, (cw - 1.0).max(1.0), bh);
+        }
+    }
+    let bg = s.color("colors.bg");
+    cr.set_source_rgba(((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0, if background { 0.65 } else { 1.0 });
+    let _ = cr.fill();
+    cr.set_fill_rule(gtk4::cairo::FillRule::Winding);
+}
+
+/// Which band cell `i` of `cells` shows: 0 (the beats) in the middle, higher outward.
+fn mirrored(i: usize, cells: usize) -> usize {
+    (2 * i + 1).abs_diff(cells) / 2
 }
 
 /// Mode name and fill colour key, as design 004 §7.
@@ -325,10 +349,12 @@ pub fn mode_label(mode: &str) -> (&'static str, &'static str) {
 /// Design 004 §7: chained slanted segments (mode, branch, project), the file, and on
 /// the right diagnostics, git changes, language servers, file type and the position block.
 /// Draws VVIM's statusline; returns its empty middle, from x to x (for the command line).
-pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f64, f64) {
+/// `wave` px above `y` are the visualizer's row: the fills reach up into it, the text stays below.
+/// Also returns where the Python segment is, to click.
+pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64, wave: f64) -> (f64, f64, Option<Rect>) {
     let h = s.num("statusline.height");
     rgb(cr, s.color("colors.bar"));
-    cr.rectangle(0.0, y, w, h);
+    cr.rectangle(0.0, y - wave, w, h + wave);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);
     let (font, bold) = (ui_font(s, "statusline.font_size", false), ui_font(s, "statusline.font_size", true));
@@ -339,7 +365,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f
     let mut x = if s.flag("editor.vim_keys") {
         let (mode, fill) = mode_label(st.mode);
         let seg = width(&layout, &bold, mode) + 2.0 * pad + SLANT;
-        segment(cr, (0.0, y, seg, h), false, true, s.color(fill));
+        segment(cr, (0.0, y - wave, seg, h + wave), false, true, s.color(fill));
         label(cr, &layout, &bold, mode, s.color("colors.on_fill"), pad, (y, h));
         seg - SLANT
     } else {
@@ -349,7 +375,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f
         let tw = width(&layout, &font, text);
         let iw = 14.0 * k + 4.0;
         let seg = tw + 2.0 * pad + 2.0 * SLANT + iw;
-        segment(cr, (*x, y, seg, h), true, true, fill);
+        segment(cr, (*x, y - wave, seg, h + wave), true, true, fill);
         let at = (*x + SLANT + pad, y + h / 2.0);
         scaled(cr, k, at, || icon(cr, at.0, at.1, s.color("colors.bar_text")));
         label(cr, &layout, &font, text, s.color("colors.bar_text"), *x + SLANT + pad + iw, (y, h));
@@ -374,16 +400,24 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f
         let text = format!("{pos}  {scroll}");
         let seg = width(&layout, &bold, &text) + 2.0 * pad + SLANT;
         right -= seg;
-        segment(cr, (right, y, seg, h), true, false, s.color("colors.position"));
+        segment(cr, (right, y - wave, seg, h + wave), true, false, s.color("colors.position"));
         label(cr, &layout, &bold, &text, s.color("colors.on_fill"), right + SLANT + pad, (y, h));
     }
     // Right to left; `gap` is the room after each item (smaller inside a group).
     let mut put = |text: &str, colour: u32, gap: f64| {
         right -= width(&layout, &font, text) + gap;
-        label(cr, &layout, &font, text, colour, right, (y, h));
+        (right, label(cr, &layout, &font, text, colour, right, (y, h)))
     };
     if s.flag("statusline.filetype") && !st.filetype.is_empty() {
         put(st.filetype, s.color("colors.bar_text"), pad);
+    }
+    let mut python = None;
+    if s.flag("statusline.python")
+        && let Some(name) = &st.python
+    {
+        let text = format!("py {name}");
+        let (at, tw) = put(&text, s.color("colors.added"), pad);
+        python = Some(Rect { x: at, y, w: tw, h });
     }
     if s.flag("statusline.notebook")
         && let Some((kernel, state)) = st.kernel
@@ -410,7 +444,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64) -> (f
         put(&format!("⚠ {}", st.warnings), s.color("colors.warning"), pad);
         put(&format!("✗ {}", st.errors), s.color("colors.error"), 8.0);
     }
-    (x + 2.0 * pad, right - 2.0 * pad)
+    (x + 2.0 * pad, right - 2.0 * pad, python)
 }
 
 fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
@@ -453,6 +487,40 @@ pub fn name_tag(cr: &Context, s: &Settings, r: Rect, name: &str, modified: bool,
     let tw = width(&layout, &font, &text);
     let colour = if focused { s.color("colors.focus") } else { s.color("colors.name_tag") };
     label(cr, &layout, &font, &text, colour, r.x + r.w - 12.0 - tw, (r.y + 6.0, layout.pixel_size().1 as f64));
+}
+
+/// Design 004 §8 "Peek": a dimmed strip at the tiles' edge for the tiles scrolled out of
+/// view there, with the nearest one's name (sideways in a tall strip) and `+N` for the rest.
+pub fn peek(cr: &Context, s: &Settings, strip: Rect, name: &str, more: usize) {
+    let _ = cr.save();
+    cr.rectangle(strip.x, strip.y, strip.w, strip.h);
+    cr.clip();
+    rgb(cr, s.color("colors.bg"));
+    let _ = cr.paint_with_alpha(0.85);
+    rgb(cr, s.color("colors.box"));
+    cr.set_line_width(1.0);
+    cr.rectangle(strip.x + 0.5, strip.y + 0.5, strip.w - 1.0, strip.h - 1.0);
+    let _ = cr.stroke();
+    let layout = pangocairo::functions::create_layout(cr);
+    let font = ui_font(s, "tiles.name_tag_size", false);
+    let tall = strip.h > strip.w;
+    let badge = if more > 0 { format!("+{more}") } else { String::new() };
+    let bw = if badge.is_empty() { 0.0 } else { width(&layout, &font, &badge) };
+    let long = if tall { strip.h } else { strip.w } - bw - 40.0;
+    layout.set_width((long.max(1.0) * pango::SCALE as f64) as i32);
+    layout.set_ellipsize(pango::EllipsizeMode::Middle);
+    let (tw, th) = (width(&layout, &font, name), layout.pixel_size().1 as f64);
+    cr.translate(strip.x + strip.w / 2.0, strip.y + strip.h / 2.0);
+    if tall {
+        cr.rotate(-std::f64::consts::FRAC_PI_2);
+    }
+    label(cr, &layout, &font, name, s.color("colors.name_tag"), -tw / 2.0, (-th / 2.0, th));
+    let _ = cr.restore();
+    if !badge.is_empty() {
+        layout.set_width(-1);
+        let (x, y) = if tall { (strip.x + (strip.w - bw) / 2.0, strip.y + 8.0) } else { (strip.x + strip.w - bw - 12.0, strip.y + (strip.h - th) / 2.0) };
+        label(cr, &layout, &font, &badge, s.color("colors.focus"), x, (y, th));
+    }
 }
 
 /// The keys just pressed (`keystrokes.*`), in a corner of `area`.
@@ -645,6 +713,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn visualizer_cells_mirror_from_the_middle() {
+        assert_eq!((0..5).map(|i| mirrored(i, 5)).collect::<Vec<_>>(), [2, 1, 0, 1, 2]);
+        assert_eq!((0..4).map(|i| mirrored(i, 4)).collect::<Vec<_>>(), [1, 0, 0, 1]);
+    }
+
+    #[test]
     fn ruler_words_follow_neovim() {
         assert_eq!(scroll_word(0, 10, 10), "All");
         assert_eq!(scroll_word(0, 10, 100), "Top");
@@ -665,7 +739,7 @@ mod tests {
         let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, 1200, 40).unwrap();
         let cr = Context::new(&surface).unwrap();
         let names = ["code".to_string(), "data".to_string()];
-        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), omarchy: false, tree_open: true, address: None }, 1200.0);
+        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), tree_open: true, address: None }, 1200.0);
         let kinds: Vec<Hit> = hits.iter().map(|h| h.1).collect();
         assert_eq!(kinds, [Hit::TreeToggle, Hit::Workspace(0), Hit::Workspace(1), Hit::NewWorkspace, Hit::Palette, Hit::Settings]);
         let (r, _) = hits[2];

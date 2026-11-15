@@ -67,8 +67,9 @@ with the mouse. Vim keys stay Vim's (or off, if you prefer); everything VVIM add
 - **Workspaces:** each is a Neovim tabpage with its own folder, tree and layout (Alt+1…0).
 - **File tree, pickers and popups:** find file, change folder, run output, keys list,
   right-click menus, all in one design (design 004, "BBS").
-- **Jupyter notebooks (`.ipynb`):** cells edited in Neovim, outputs and plots drawn under
-  them, kernel from your project's virtualenv.
+- **Jupyter notebooks (`.ipynb`):** cells edited in Neovim and boxed as in the design, outputs,
+  tables and plots drawn under them, Markdown cells rendered (bold, lists, links, math, images), ▶ run · + below · × on the
+  current cell, kernel from your project's virtualenv (switch it with K, restart with 00).
 - **Debugger:** F5 / F9 / F10 / F11 with a panel for the call stack, variables and output
   (debugpy, gdb, js-debug).
 - **Run (Alt+R):** Python, Node, shell, Lua, Ruby, Go, Java, C, C++ and Rust, with the
@@ -172,14 +173,18 @@ on Alt (Alt+K lists them all):
 
 **Notebooks:** Shift+Enter runs a cell and moves on, Ctrl+Enter runs it in place,
 Ctrl+C stops the kernel. Esc enters CELL mode: j/k move, a/b add above/below, dd deletes,
-m/y make markdown/code, Enter edits.
+m/y make markdown/code, 00 restarts the kernel, K picks another kernel, v lists the kernel's
+variables, Enter edits. The current cell's ▶ run, + below and × can be clicked, and completion
+offers what the running kernel knows.
 
 **File tree:** j/k move, Enter/l open, v split, h close folder, a / A new file / folder,
 m menu, r refresh, W collapse all. Right-click a file or code for more.
 
 ## Configuration
 
-Alt+, opens the settings page. Changes apply at once and are kept in
+Alt+, opens the settings page: switches, sliders, and dropdowns of real choices (installed
+fonts, themes, filter lists, your plugins), with the file manager for folders and a colour
+picker for colours; you can still type your own value into a dropdown. Changes apply at once and are kept in
 `~/.local/state/vvim/state.lua`; what you set in `~/.config/vvim/vvim.lua` wins (the file
 lists every setting, commented out):
 
@@ -215,8 +220,8 @@ require("vvim").setup({
 
 ## Roadmap
 
-Next: debugging notebook cells and tests, conditional breakpoints, and tiles that peek in
-from the edge when a layout overflows. See [docs/roadmap.md](docs/roadmap.md), the design in
+Next: debugging notebook cells and
+tests, conditional breakpoints, and moving the bars and panels to other edges. See [docs/roadmap.md](docs/roadmap.md), the design in
 [docs/design/design.md](docs/design/design.md) and the [changelog](CHANGELOG.md).
 
 ## License

@@ -12,6 +12,25 @@ end
 package.preload["vvim.notebook"] = function()
   return assert(loadstring(notebook_source, "=vvim/notebook.lua"))()
 end
+-- A blink.cmp source: completion from a notebook's kernel (distro.lua lists it).
+package.preload["vvim.kernel_cmp"] = function()
+  local source = {}
+  function source.new()
+    return setmetatable({}, { __index = source })
+  end
+  function source:enabled()
+    return vim.bo.filetype == "notebook"
+  end
+  function source:get_trigger_characters()
+    return { "." }
+  end
+  function source:get_completions(ctx, callback)
+    return require("vvim.notebook").complete(ctx.bufnr, ctx.cursor, function(items)
+      callback({ items = items, is_incomplete_forward = false, is_incomplete_backward = false })
+    end)
+  end
+  return source
+end
 local M = { config = {}, binds = {}, errors = {} }
 local read_once = false
 

@@ -211,6 +211,14 @@ function M.load()
     VvimNbErr = { fg = c.red_text },
     VvimNbHeading = { fg = c.sand, bold = true },
     VvimNbText = { fg = c.fg2 },
+    VvimNbButton = { fg = c.fg },
+    VvimNbBox = { fg = c.line },
+    VvimNbBoxFocus = { fg = c.sage },
+    VvimNbCode = { fg = c.teal },
+    VvimNbMath = { fg = c.sage, italic = true },
+    VvimNbLink = { fg = c.teal, underline = true },
+    VvimNbBold = { fg = c.fg, bold = true },
+    VvimNbItalic = { fg = c.fg2, italic = true },
   }
   for name, spec in pairs(groups) do
     hl(name, spec)
