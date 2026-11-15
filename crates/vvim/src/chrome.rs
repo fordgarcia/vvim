@@ -455,26 +455,30 @@ pub fn name_tag(cr: &Context, s: &Settings, r: Rect, name: &str, modified: bool,
     label(cr, &layout, &font, &text, colour, r.x + r.w - 12.0 - tw, (r.y + 6.0, layout.pixel_size().1 as f64));
 }
 
-/// The keys just pressed (`keystrokes.show`), in a box at the bottom right of `area`.
+/// The keys just pressed (`keystrokes.*`), in a corner of `area`.
 pub fn keystrokes(cr: &Context, s: &Settings, keys: &[String], area: Rect) {
     let layout = pangocairo::functions::create_layout(cr);
-    let font = ui_font(s, "ui.size", true);
+    let font = ui_font(s, "keystrokes.size", true);
     let text = keys.join("  ");
     let (tw, th) = (width(&layout, &font, &text), layout.pixel_size().1 as f64);
     let (w, h) = ((tw + 32.0).min(area.w), th + 20.0);
-    let (x, y) = (area.x + area.w - w - 16.0, area.y + area.h - h - 16.0);
-    rgb(cr, s.color("colors.popup_bg"));
-    cr.rectangle(x, y, w, h);
-    let _ = cr.fill();
-    rgb(cr, s.color("colors.box"));
-    cr.set_line_width(1.0);
-    cr.rectangle(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
-    let _ = cr.stroke();
+    let place = s.text("keystrokes.place");
+    let x = if place.ends_with("left") { area.x + 16.0 } else if place.ends_with("right") { area.x + area.w - w - 16.0 } else { area.x + (area.w - w) / 2.0 };
+    let y = if place.starts_with("top") { area.y + 16.0 } else { area.y + area.h - h - 16.0 };
+    if s.flag("keystrokes.background") {
+        rgb(cr, s.color("colors.popup_bg"));
+        cr.rectangle(x, y, w, h);
+        let _ = cr.fill();
+        rgb(cr, s.color("colors.box"));
+        cr.set_line_width(1.0);
+        cr.rectangle(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+        let _ = cr.stroke();
+    }
     // The newest keys are on the right: a long run is cut on its left.
     let _ = cr.save();
     cr.rectangle(x + 1.0, y, w - 2.0, h);
     cr.clip();
-    label(cr, &layout, &font, &text, s.color("colors.focus"), x + w - 16.0 - tw, (y, h));
+    label(cr, &layout, &font, &text, s.color(&format!("colors.{}", s.text("keystrokes.color"))), x + w - 16.0 - tw, (y, h));
     let _ = cr.restore();
 }
 

@@ -41,6 +41,9 @@ const fn num(min: f64, max: f64) -> Kind {
 }
 
 pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
+pub const KEYSTROKE_PLACES: &[&str] = &["bottom-right", "bottom-left", "bottom", "top-right", "top-left", "top"];
+/// Theme roles (`colors.<name>`).
+pub const KEYSTROKE_COLORS: &[&str] = &["focus", "fg", "name_tag", "modified", "warning", "added"];
 pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
@@ -93,7 +96,7 @@ pub fn section(key: &str) -> &'static str {
     match key {
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
-        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k == "keystrokes.show" => "bars",
+        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k.starts_with("keystrokes.") => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") || k.starts_with("pdf.") => "editor",
@@ -126,7 +129,13 @@ pub const DEFS: &[Def] = &[
     def("tiles.name_tag_size", num(0.0, 32.0), "0", "name tag text", "px; 0 = interface size"),
     def("popup.font_size", num(0.0, 32.0), "0", "popup text", "px (popups, settings, debug panel); 0 = interface size"),
     def("zen", Kind::Bool, "false", "zen mode", "hides the top bar, statusline, message line, name tags and tree; Alt+Shift+Z toggles"),
-    def("keystrokes.show", Kind::Bool, "false", "keys pressed", "shows the keys you press, bottom right (screencasts); Alt+Shift+K toggles"),
+    def("keystrokes.show", Kind::Bool, "false", "show keystrokes", "shows the keys you press in a corner (screencasts); Alt+Shift+K toggles"),
+    def("keystrokes.max", num(1.0, 32.0), "16", "keystrokes shown", "the newest keys kept in the box"),
+    def("keystrokes.seconds", num(0.5, 10.0), "2", "keystrokes stay", "seconds after the last key"),
+    def("keystrokes.place", Kind::Choice(KEYSTROKE_PLACES), "bottom-right", "keystrokes place", "corner of the tiles"),
+    def("keystrokes.size", num(0.0, 48.0), "0", "keystrokes text", "px; 0 = interface size"),
+    def("keystrokes.color", Kind::Choice(KEYSTROKE_COLORS), "focus", "keystrokes colour", "a theme colour, so it follows theme changes"),
+    def("keystrokes.background", Kind::Bool, "true", "keystrokes background", "the box behind the keys; off = text only"),
     def("editor.vim_keys", Kind::Bool, "true", "Vim keys", "off: no modes, you always type; Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+A all, Ctrl+F find, Shift+arrows or the mouse select, Ctrl+C/X/V"),
     def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
     def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),

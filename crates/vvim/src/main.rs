@@ -1080,10 +1080,11 @@ impl App {
     }
 
     fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
-        self.note_stroke(key, state);
+        // Browser mode's keys are noted by the window's capture handler, which sees them first.
         if self.browser.on {
             return self.web_key(key, state);
         }
+        self.note_stroke(key, state);
         if self.popup.is_some() {
             return self.popup_key(key, state);
         }
@@ -1117,10 +1118,9 @@ impl App {
         let Some(typed) = keys::nvim(key, state) else { return };
         let mods = keys::mods(state);
         let label = if mods.is_empty() || mods == "shift" { typed } else { popup::key_label(&mods, &keys::name(key)) };
-        if self.strokes.len() >= 16 {
-            self.strokes.remove(0);
-        }
         self.strokes.push(label);
+        let extra = self.strokes.len().saturating_sub(self.settings.num("keystrokes.max") as usize);
+        self.strokes.drain(..extra);
         self.stroke_at = Instant::now();
         self.area.queue_draw();
     }
@@ -1769,13 +1769,17 @@ impl App {
             self.close_popup();
             return true;
         }
-        // Binds that open popups still work (Alt+R runs again, F8 next failure); others wait.
+        // Binds that open popups still work (Alt+R runs again, F8 next failure), workspace keys
+        // leave the popup; others wait. The browser's Ctrl keys belong to the popup (Ctrl+T, Ctrl+W).
         let mods = keys::mods(state);
         let name = keys::name(key);
         if (!mods.is_empty() || keys::is_function(&name))
-            && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
+            && let Some(action) = self.settings.action(&mods, &name).filter(|a| !a.starts_with("web_")).map(str::to_string)
         {
             if ["files", "keys", "run", "test", "next_failure"].contains(&action.as_str()) {
+                self.action(&action);
+            } else if action.starts_with("workspace_") || action == "new_workspace" {
+                self.close_popup();
                 self.action(&action);
             }
             return true;
@@ -1915,6 +1919,19 @@ impl App {
     /// Alt+U, and every quit: the unsaved-changes popup, or (quitting with nothing
     /// unsaved) the quit. VVIM's popup replaces Neovim's `:confirm` prompt.
     fn unsaved(&mut self, quit: bool) {
+        // A prompt ("Press ENTER", swap file, -- More --) holds every request but this fast one,
+        // so the check below would never answer and the window wouldn't close: Esc ends it first.
+        self.rpc.request("nvim_get_mode", vec![], Some(Box::new(move |r| {
+            with(|a| {
+                if r.ok().as_ref().and_then(|m| field(m, "blocking")).and_then(Value::as_bool) == Some(true) {
+                    a.rpc.call("nvim_input", vec!["<Esc>".into()]);
+                }
+                a.check_unsaved(quit);
+            });
+        })));
+    }
+
+    fn check_unsaved(&mut self, quit: bool) {
         self.rpc.request("nvim_exec_lua", vec!["return require('vvim').unsaved()".into(), Value::Array(vec![])], Some(Box::new(move |r| {
             with(|a| a.show_unsaved(r.ok().as_ref(), quit, None));
         })));
@@ -3312,7 +3329,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
     // Browser mode: VVIM's keys first (Alt binds, the search bar, popups), the rest to the page.
     let web_keys = gtk4::EventControllerKey::new();
     web_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-    web_keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.browser.on && a.web_key(key, state)).unwrap_or(false)));
+    web_keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.browser.on && { a.note_stroke(key, state); a.web_key(key, state) }).unwrap_or(false)));
     window.add_controller(web_keys);
     connect_mouse(&area);
     // Blink (design 004 §14: about 1 s, none with reduced motion) and the top bar's clock.
@@ -3326,7 +3343,7 @@ fn build(app: &gtk4::Application, args: &[String]) {
                 a.cursor_on = true;
                 a.area.queue_draw();
             }
-            if !a.strokes.is_empty() && a.stroke_at.elapsed() > Duration::from_secs(2) {
+            if !a.strokes.is_empty() && a.stroke_at.elapsed() > Duration::from_secs_f64(a.settings.num("keystrokes.seconds")) {
                 a.strokes.clear();
                 a.area.queue_draw();
             }

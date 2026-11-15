@@ -1,5 +1,17 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.17 (2026-11-15): workspace keys in popups, keystroke settings
+
+- **Fixed: Ctrl+T in the change-folder popup (Alt+D) did nothing**, so no new workspace opened and the file tree stayed on workspace 1. It now opens the folder in a new workspace, and the tree follows. Ctrl+W, Ctrl+R and Ctrl+L also work again in popup search boxes (they were taken by the browser's keys).
+- **Fixed: Alt+1…9 and Alt+0 did nothing while a popup was open.** They now close the popup and switch workspace (and the tree switches with it).
+- **New: keystroke settings** (Settings › bars). "Keys pressed" is now **show keystrokes**, with: how many keys are shown (1–32), how long they stay, the corner (bottom/top, left/right/middle), text size, colour (a theme colour, so it follows theme changes) and the background box on or off.
+- **Fixed: keys such as Alt+, show as `Alt+,`** (not `Alt+comma`) in the keystrokes box and the keys list.
+
+## VVIM 0.8.0-alpha.16 (2026-11-15): closing VVIM always works; keys box in browser mode
+
+- **Fixed: VVIM sometimes wouldn't close** (Super+W in Omarchy, the window's close button, Alt+Q). It happened while Neovim showed a prompt such as "Press ENTER or type command to continue", `-- More --` or a question. VVIM now dismisses the prompt and closes, and still asks first about unsaved files.
+- **Fixed: the keys-pressed box (Alt+Shift+K) stayed empty in browser mode.** Keys you press there now show too.
+
 ## VVIM 0.8.0-alpha.15 (2026-11-14): keys on screen, tree width by mouse, settings sections scroll
 
 - **New: see the keys you press** (Alt+Shift+K, or Settings › bars › "keys pressed"; off by default). They show in a box at the bottom right, for screencasts and teaching, and go away 2 seconds after the last key.

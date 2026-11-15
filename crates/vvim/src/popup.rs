@@ -462,6 +462,13 @@ pub(crate) fn key_label(mods: &str, key: &str) -> String {
         "bracketright" => "]".into(),
         "plus" | "kp_add" => "+".into(),
         "kp_subtract" => "-".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "slash" => "/".into(),
+        "semicolon" => ";".into(),
+        "apostrophe" => "'".into(),
+        "grave" => "`".into(),
+        "backslash" => "\\".into(),
         k if k.chars().count() == 1 => k.to_uppercase(),
         k => k.to_string(),
     };
