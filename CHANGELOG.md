@@ -1,5 +1,13 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.18 (2026-11-15): no more frozen new workspaces
+
+- **Fixed: typing and Alt+B stopped working in a new workspace.** If the file tree had the keyboard when you made a new workspace (or switched to one without a folder yet), your keys went to a tree that wasn't on screen. The keyboard now goes back to the tiles when you switch workspace, and keys reach the tree only while it is shown.
+- **Changed: Alt+B in a workspace without a folder opens the change-folder popup**, since there is no tree to show until the workspace has a folder.
+- **Fixed: a long file path in the statusline ran under the right-hand parts** (after changing a workspace's folder). It is now shortened, like `…/folder/file.py`.
+- **Fixed: Neovim error messages in the statusline are one readable line**, e.g. `E472: Command failed` when a folder can't be opened, instead of a Lua traceback.
+- **Fixed: no cursor after Alt+B and then zen mode** (Alt+Shift+Z).
+
 ## VVIM 0.8.0-alpha.17 (2026-11-15): workspace keys in popups, keystroke settings
 
 - **Fixed: Ctrl+T in the change-folder popup (Alt+D) did nothing**, so no new workspace opened and the file tree stayed on workspace 1. It now opens the folder in a new workspace, and the tree follows. Ctrl+W, Ctrl+R and Ctrl+L also work again in popup search boxes (they were taken by the browser's keys).

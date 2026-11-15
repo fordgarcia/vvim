@@ -243,7 +243,10 @@ fn direction(name: &str) -> Option<Direction> {
 }
 
 fn error_text(e: &Value) -> String {
-    e.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string)
+    let text = e.as_array().and_then(|a| a.get(1)).and_then(Value::as_str).map_or_else(|| e.to_string(), str::to_string);
+    // Lua wraps Vim's error: `Lua: [string "<nvim>"]:1: Vim:E472: Command failed` and a traceback.
+    let line = text.lines().next().unwrap_or("");
+    line.find("Vim:").map_or(line, |i| &line[i + 4..]).to_string()
 }
 
 fn field<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
@@ -359,6 +362,8 @@ impl App {
     fn switch_to(&mut self, i: usize) {
         if i != self.current && i < self.workspaces.len() {
             self.current = i;
+            // The tree's keyboard focus belongs to the workspace it was given in.
+            self.tree_focus = false;
             self.relayout();
         }
     }
@@ -998,6 +1003,11 @@ impl App {
             }
             "toggle_tree" => {
                 // Alt+B: hidden → shown and focused; shown, tiles focused → focus it; focused → hide.
+                // A workspace without a folder has no tree to show: pick its folder first.
+                if self.nofolder {
+                    self.action("folder");
+                    return;
+                }
                 match (self.tree_shown(), self.tree_focus) {
                     (false, _) => {
                         self.tree_open = Some(true);
@@ -1096,7 +1106,7 @@ impl App {
             self.action(&action);
             return true;
         }
-        if self.tree_focus {
+        if self.tree_focus && self.tree_shown() {
             return self.tree_key(key, state);
         }
         let Some(input) = keys::nvim(key, state) else { return false };
@@ -1314,7 +1324,7 @@ impl App {
         } else if b.name.is_empty() {
             "[no file]".into()
         } else {
-            Path::new(&b.name).strip_prefix(&self.cwd).map_or_else(|_| b.name.clone(), |p| p.display().to_string())
+            Path::new(&b.name).strip_prefix(&self.cwd).map_or_else(|_| popup::short_path(Path::new(&b.name)), |p| p.display().to_string())
         };
         let position = match &b.nb {
             Some(nb) => Some(("cell".to_string(), format!("{}/{}", nb.cell, nb.cells))),
@@ -1538,7 +1548,7 @@ impl App {
         }
 
         let (grid, ..) = self.screen.cursor;
-        let blinked_off = (s.flag("cursor.blink") && !self.cursor_on) || self.tree_focus || self.popup.is_some();
+        let blinked_off = (s.flag("cursor.blink") && !self.cursor_on) || (self.tree_focus && self.tree_shown()) || self.popup.is_some();
         if !welcome.contains(&grid)
             && !pages.contains(&grid)
             && !blinked_off
@@ -1774,15 +1784,21 @@ impl App {
         let mods = keys::mods(state);
         let name = keys::name(key);
         if (!mods.is_empty() || keys::is_function(&name))
-            && let Some(action) = self.settings.action(&mods, &name).filter(|a| !a.starts_with("web_")).map(str::to_string)
+            && let Some(action) = self.settings.action(&mods, &name).map(str::to_string)
         {
-            if ["files", "keys", "run", "test", "next_failure"].contains(&action.as_str()) {
-                self.action(&action);
-            } else if action.starts_with("workspace_") || action == "new_workspace" {
-                self.close_popup();
-                self.action(&action);
+            match in_popup(&action) {
+                InPopup::Popup => {}
+                InPopup::Run => {
+                    self.action(&action);
+                    return true;
+                }
+                InPopup::Leave => {
+                    self.close_popup();
+                    self.action(&action);
+                    return true;
+                }
+                InPopup::Wait => return true,
             }
-            return true;
         }
         let outcome = match &mut self.popup {
             Some(popup::Popup::Keys(k)) => k.key(key, state),
@@ -3407,8 +3423,49 @@ fn main() -> glib::ExitCode {
     app.run_with_args(&[] as &[&str])
 }
 
+/// What a bound key does while a popup is open.
+#[derive(Debug, PartialEq)]
+enum InPopup {
+    /// The popup gets the key: the browser's Ctrl keys (Ctrl+T in the folder popup, Ctrl+W in a search box).
+    Popup,
+    /// Runs over the popup: binds that open popups (Alt+R runs again, F8 next failure).
+    Run,
+    /// Closes the popup, then runs: workspace keys.
+    Leave,
+    /// Ignored until the popup closes.
+    Wait,
+}
+
+fn in_popup(action: &str) -> InPopup {
+    match action {
+        a if a.starts_with("web_") => InPopup::Popup,
+        "files" | "keys" | "run" | "test" | "next_failure" => InPopup::Run,
+        a if a.starts_with("workspace_") || a == "new_workspace" => InPopup::Leave,
+        _ => InPopup::Wait,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn errors_show_vims_message_alone() {
+        let e = |s: &str| super::error_text(&rmpv::Value::Array(vec![0.into(), s.into()]));
+        assert_eq!(e("Lua: [string \"<nvim>\"]:1: Vim:E472: Command failed\nstack traceback:\n\t[C]: in ?"), "E472: Command failed");
+        assert_eq!(e("E492: Not an editor command: x"), "E492: Not an editor command: x");
+    }
+
+    #[test]
+    fn popups_keep_their_ctrl_keys_and_workspace_keys_leave_them() {
+        use super::{InPopup, in_popup};
+        assert_eq!(in_popup("web_new_tab"), InPopup::Popup);
+        assert_eq!(in_popup("web_close_tab"), InPopup::Popup);
+        assert_eq!(in_popup("run"), InPopup::Run);
+        assert_eq!(in_popup("workspace_1"), InPopup::Leave);
+        assert_eq!(in_popup("new_workspace"), InPopup::Leave);
+        assert_eq!(in_popup("toggle_tree"), InPopup::Wait);
+        assert_eq!(in_popup("close_workspace"), InPopup::Wait);
+    }
+
     #[test]
     fn save_file_replaces_whole_and_keeps_links() {
         let dir = std::env::temp_dir().join(format!("vvim-save-{}", std::process::id()));
