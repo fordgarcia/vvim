@@ -155,6 +155,9 @@ struct App {
     /// The mouse button held on a grid, for drags and the release.
     held: Option<(&'static str, u64)>,
     tile_drag: Option<TileDrag>,
+    /// The keys just pressed (`keystrokes.show`) and when the last came.
+    strokes: Vec<String>,
+    stroke_at: Instant,
     /// The statusline's empty middle as last drawn: the command line's place when it is there.
     cmd_slot: std::cell::Cell<Option<Rect>>,
     /// The workspace (tabpage) browser mode belongs to; other workspaces show their tiles.
@@ -190,6 +193,8 @@ enum TileDrag {
     Border { tile: TileId, vertical: bool },
     /// Alt+drag: the tile goes where it is dropped.
     Move { tile: TileId },
+    /// The file tree's right edge: its width.
+    Tree,
 }
 
 /// A click target inside a popup.
@@ -789,7 +794,8 @@ impl App {
         let dir = |prefix: &str| action.strip_prefix(prefix).and_then(direction);
         match action {
             "terminal" => {
-                for cmd in ["vsplit", "terminal", "startinsert"] {
+                let cmds: &[&str] = if self.on_welcome() { &["terminal", "startinsert"] } else { &["vsplit", "terminal", "startinsert"] };
+                for cmd in cmds {
                     self.rpc.command(cmd);
                 }
             }
@@ -798,7 +804,7 @@ impl App {
                 "nvim_exec_lua",
                 vec![
                     "local tiles = vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == '' end, vim.api.nvim_tabpage_list_wins(0))
-                     if #tiles > 1 then vim.cmd.close() elseif #vim.api.nvim_list_tabpages() > 1 then vim.cmd('confirm quit')
+                     if #tiles > 1 then vim.cmd.close() elseif vim.bo.buftype == 'terminal' then vim.cmd.enew() elseif #vim.api.nvim_list_tabpages() > 1 then vim.cmd('confirm quit')
                      elseif vim.api.nvim_buf_get_name(0) ~= '' or vim.bo.modified or vim.bo.buftype ~= '' or vim.api.nvim_buf_line_count(0) > 1 then vim.cmd.enew() end"
                         .into(),
                     Value::Array(vec![]),
@@ -873,6 +879,14 @@ impl App {
             }
             "close_workspace" => self.lua("if #vim.api.nvim_list_tabpages() > 1 then vim.cmd('tabclose') else require('vvim').notify('quit') end", vec![]),
             "wrap" => self.rpc.command("setlocal wrap!"),
+            "keystrokes" => {
+                let on = !self.settings.flag("keystrokes.show");
+                if !self.save_state("keystrokes.show", Val::Bool(on)) {
+                    self.notice = Some("keystrokes.show is set in vvim.lua, locked here".into());
+                }
+                self.strokes.clear();
+                self.area.queue_draw();
+            }
             "zen" => {
                 let on = !self.settings.flag("zen");
                 if self.save_state("zen", Val::Bool(on)) {
@@ -1066,6 +1080,7 @@ impl App {
     }
 
     fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        self.note_stroke(key, state);
         if self.browser.on {
             return self.web_key(key, state);
         }
@@ -1091,6 +1106,23 @@ impl App {
         }
         self.rpc.call("nvim_input", vec![input.into()]);
         true
+    }
+
+    /// Remembers a key for the keystrokes box: chords as `Alt+B`, the rest as Neovim
+    /// writes them (`j`, `<CR>`); a modifier on its own is skipped.
+    fn note_stroke(&mut self, key: gdk::Key, state: gdk::ModifierType) {
+        if !self.settings.flag("keystrokes.show") {
+            return;
+        }
+        let Some(typed) = keys::nvim(key, state) else { return };
+        let mods = keys::mods(state);
+        let label = if mods.is_empty() || mods == "shift" { typed } else { popup::key_label(&mods, &keys::name(key)) };
+        if self.strokes.len() >= 16 {
+            self.strokes.remove(0);
+        }
+        self.strokes.push(label);
+        self.stroke_at = Instant::now();
+        self.area.queue_draw();
     }
 
     /// Browser mode's keys: popups, the search bar, then Alt binds and the browser's own;
@@ -1522,6 +1554,9 @@ impl App {
         }
         self.hits = hits;
         self.draw_popup(cr);
+        if !self.strokes.is_empty() && self.settings.flag("keystrokes.show") {
+            chrome::keystrokes(cr, &self.settings, &self.strokes, self.tiles_area());
+        }
         self.place_pages();
     }
 
@@ -1650,6 +1685,10 @@ fn run_script(mut steps: std::collections::VecDeque<String>) {
                     match a.tile_drag.take() {
                         Some(TileDrag::Border { tile, vertical }) => a.drag_border(tile, vertical, x2, y2),
                         Some(TileDrag::Move { tile }) => a.drop_tile(tile, x2, y2),
+                        Some(TileDrag::Tree) => {
+                            a.drag_tree(x2);
+                            a.save_state("tree.width", Val::Num(a.settings.num("tree.width")));
+                        }
                         None if a.pdfs.motion(x2, y2) => {
                             a.pdf_release();
                         }
@@ -2007,7 +2046,8 @@ impl App {
                 if new {
                     self.lua("vim.cmd('$tabnew') vim.cmd.tcd(vim.fn.fnameescape(...))", vec![p.into()]);
                 } else {
-                    self.lua("vim.cmd.tcd(vim.fn.fnameescape(...))", vec![p.into()]);
+                    // DirChanged (which clears the flag) doesn't fire when the folder is the same.
+                    self.lua("vim.cmd.tcd(vim.fn.fnameescape(...)) vim.t.vvim_nofolder = nil", vec![p.into()]);
                     self.notice = Some(format!(":cd only changes workspace {}", self.workspace_label().0));
                 }
                 self.popup = None;
@@ -2297,10 +2337,10 @@ impl App {
                 self.notice = Some(format!("copied {text}"));
             }
             "terminal" => {
-                self.lua("local d = ... vim.cmd.vsplit() vim.cmd.lcd(vim.fn.fnameescape(d)) vim.cmd.terminal() vim.cmd.startinsert()", vec![dir.display().to_string().into()]);
+                self.lua("local d, here = ... if not here then vim.cmd.vsplit() end vim.cmd.lcd(vim.fn.fnameescape(d)) vim.cmd.terminal() vim.cmd.startinsert()", vec![dir.display().to_string().into(), self.on_welcome().into()]);
                 self.tree_focus = false;
             }
-            "cd" => self.lua("vim.cmd.tcd(vim.fn.fnameescape(...))", vec![shown.into()]),
+            "cd" => self.lua("vim.cmd.tcd(vim.fn.fnameescape(...)) vim.t.vvim_nofolder = nil", vec![shown.into()]),
             "reveal" => {
                 let uri = gio::File::for_path(&dir).uri();
                 if let Err(e) = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>) {
@@ -2598,6 +2638,8 @@ impl App {
                 _ => None,
             };
             self.open_tree_menu(path, (x, y));
+        } else if button == "left" && self.tree_edge_at(x, y) {
+            self.tile_drag = Some(TileDrag::Tree);
         } else if let Some(hit) = chrome::hit_at(&self.hits, x, y) {
             self.click(hit);
         } else if button == "left"
@@ -2621,7 +2663,12 @@ impl App {
 
     /// The mouse wheel at `(x, y)`, `dy` notches down (negative: up).
     fn wheel(&mut self, x: f64, y: f64, dy: f64, state: gdk::ModifierType) {
-        if self.popup.is_some() {
+        if let Some(popup::Popup::Settings(p)) = &mut self.popup
+            && p.sections_box.is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        {
+            p.wheel_sections(dy.signum() as isize * (dy.abs().round() as isize).max(1));
+            self.area.queue_draw();
+        } else if self.popup.is_some() {
             // A popup takes the wheel as Down/Up, so the tiles under it stay put.
             let key = if dy > 0.0 { gdk::Key::Down } else { gdk::Key::Up };
             for _ in 0..(dy.abs().round() as usize).max(1) {
@@ -2661,6 +2708,11 @@ impl App {
         }
         self.area.queue_draw();
         true
+    }
+
+    /// The focused tile shows the welcome: a new terminal takes its place.
+    fn on_welcome(&self) -> bool {
+        self.settings.flag("welcome.show") && self.focused_grid().and_then(|g| self.win_info(g)).is_some_and(|i| i.empty)
     }
 
     /// The focused Neovim window's handle.
@@ -2725,6 +2777,22 @@ impl App {
             }
             None
         })
+    }
+
+    /// On the tree's right edge (its 1px line, give or take 4px).
+    fn tree_edge_at(&self, x: f64, y: f64) -> bool {
+        self.tree_area().is_some_and(|r| (x - r.x - r.w).abs() <= 4.0 && y >= r.y && y < r.y + r.h)
+    }
+
+    /// The tree's edge dragged to `x`: its width, within the setting's range.
+    fn drag_tree(&mut self, x: f64) {
+        let Some(settings::Kind::Number { min, max }) = settings::DEFS.iter().find(|d| d.key == "tree.width").map(|d| &d.kind) else { return };
+        if self.settings.set_num("tree.width", x.round().clamp(*min, *max)) {
+            self.relayout();
+            self.area.queue_draw();
+        } else if self.settings.locked.contains("tree.width") {
+            self.notice = Some("tree.width is set in vvim.lua, locked here".into());
+        }
     }
 
     /// Moves the dragged gap toward the pointer: the layouts resize in steps, so each
@@ -2906,8 +2974,12 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
         let state = g.current_event_state();
         with(|a| {
             if let Some(drag) = a.tile_drag.take() {
-                if let TileDrag::Move { tile } = drag {
-                    a.drop_tile(tile, x, y);
+                match drag {
+                    TileDrag::Move { tile } => a.drop_tile(tile, x, y),
+                    TileDrag::Tree => {
+                        a.save_state("tree.width", Val::Num(a.settings.num("tree.width")));
+                    }
+                    TileDrag::Border { .. } => {}
                 }
             } else if a.pdf_release() {
             } else if let Some((button, _)) = a.held.take()
@@ -2929,6 +3001,11 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                     Some(if vertical { "col-resize" } else { "row-resize" })
                 }
                 Some(TileDrag::Move { .. }) => Some("grabbing"),
+                Some(TileDrag::Tree) => {
+                    a.drag_tree(x);
+                    Some("col-resize")
+                }
+                None if a.popup.is_none() && !a.browser.on && a.tree_edge_at(x, y) => Some("col-resize"),
                 None if a.popup.is_none() => a.border_at(x, y).map(|(_, v)| if v { "col-resize" } else { "row-resize" }),
                 None => None,
             };
@@ -3173,6 +3250,8 @@ fn build(app: &gtk4::Application, args: &[String]) {
         pointer: (0.0, 0.0),
         held: None,
         tile_drag: None,
+        strokes: Vec::new(),
+        stroke_at: Instant::now(),
         cmd_slot: std::cell::Cell::new(None),
         browser_tab: None,
         pointer_shape: None,
@@ -3245,6 +3324,10 @@ fn build(app: &gtk4::Application, args: &[String]) {
                 a.area.queue_draw();
             } else if !a.cursor_on {
                 a.cursor_on = true;
+                a.area.queue_draw();
+            }
+            if !a.strokes.is_empty() && a.stroke_at.elapsed() > Duration::from_secs(2) {
+                a.strokes.clear();
                 a.area.queue_draw();
             }
             let quote = chrome::quote(&a.settings);

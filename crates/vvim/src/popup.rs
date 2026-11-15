@@ -393,6 +393,7 @@ fn describe(action: &str) -> (&'static str, String) {
         "close" => ("tiles", "close tile (file or terminal)"),
         "wrap" => ("tiles", "wrap lines"),
         "zen" => ("view", "zen mode: hide the bars, name tags and tree"),
+        "keystrokes" => ("view", "show the keys you press"),
         "next_layout" => ("tiles", "next layout (grid, niri, hyprland, vertical)"),
         "close_workspace" => ("workspaces", "close workspace"),
         "config_workspace" => ("workspaces", "workspace on VVIM's config"),
@@ -446,7 +447,7 @@ fn describe(action: &str) -> (&'static str, String) {
     (group, words.to_string())
 }
 
-fn key_label(mods: &str, key: &str) -> String {
+pub(crate) fn key_label(mods: &str, key: &str) -> String {
     let key = match key {
         "left" => "←".to_string(),
         "right" => "→".into(),
@@ -1080,6 +1081,11 @@ pub struct SettingsPage {
     pub query: String,
     pub selected: usize,
     top: usize,
+    /// The first section shown, and how many fit: the sections list scrolls on its own.
+    sec_top: usize,
+    sec_fit: usize,
+    /// Where the sections list was drawn: the wheel over it scrolls it, not the rows.
+    pub sections_box: Option<Rect>,
     /// A text or colour row being typed into.
     pub editing: Option<String>,
     /// The first-start window: its own sections (`settings::SETUP_SECTIONS`).
@@ -1144,7 +1150,7 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, editing: None, setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, editing: None, setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
     }
 
     pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
@@ -1302,6 +1308,7 @@ impl SettingsPage {
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                 let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
                 self.section = (self.section as isize + if back { -1 } else { 1 }).rem_euclid(self.sections().len() as isize) as usize;
+                self.show_section();
                 self.query.clear();
                 self.plugin_query.clear();
                 self.plugin_focus = false;
@@ -1311,6 +1318,7 @@ impl SettingsPage {
             gdk::Key::F2 if !self.web => {
                 self.setup = !self.setup;
                 self.section = 0;
+                self.sec_top = 0;
                 self.query.clear();
                 self.plugin_query.clear();
                 self.plugin_focus = false;
@@ -1333,6 +1341,20 @@ impl SettingsPage {
             _ => {}
         }
         Outcome::Keep
+    }
+
+    /// The wheel over the sections list, `notches` down (negative: up).
+    pub fn wheel_sections(&mut self, notches: isize) {
+        let max = self.sections().len().saturating_sub(self.sec_fit);
+        self.sec_top = self.sec_top.saturating_add_signed(notches).min(max);
+    }
+
+    fn show_section(&mut self) {
+        if self.section < self.sec_top {
+            self.sec_top = self.section;
+        } else if self.section >= self.sec_top + self.sec_fit {
+            self.sec_top = self.section + 1 - self.sec_fit;
+        }
     }
 
     /// A click: on a section, a row, or a row's control (`(x, width)`: where in it, for
@@ -1408,8 +1430,12 @@ impl SettingsPage {
         let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
         let row_h = 32.0;
         boxed(cr, s, list, if setup { "make it yours" } else if web { "browser" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
-        for (i, name) in sections.iter().enumerate() {
-            let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + i as f64 * row_h, w: list.w - 16.0, h: row_h };
+        self.sections_box = Some(list);
+        self.sec_fit = ((list.h - 32.0) / row_h).max(1.0) as usize;
+        self.sec_top = self.sec_top.min(sections.len().saturating_sub(self.sec_fit));
+        scrollbar(cr, s, Rect { x: list.x + list.w - 6.0, y: list.y + 14.0, w: 3.0, h: list.h - 28.0 }, self.sec_top, self.sec_fit, sections.len());
+        for (i, name) in sections.iter().enumerate().skip(self.sec_top).take(self.sec_fit) {
+            let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.sec_top) as f64 * row_h, w: list.w - 16.0, h: row_h };
             if i == self.section && self.query.is_empty() {
                 rgb(cr, s.color("colors.select"));
                 cr.rectangle(rr.x, rr.y, rr.w, rr.h);
@@ -2251,6 +2277,21 @@ mod tests {
         let s = strips(40, 30, narrow);
         let mid = s[30].0.x + s[30].0.w / 2.0;
         assert!((mid - 300.0).abs() < 1e-9, "a long row keeps the selected strip in view: {mid}");
+    }
+
+    #[test]
+    fn sections_list_scrolls_on_its_own() {
+        use crate::settings::{Settings, SECTIONS};
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        p.sec_fit = 4;
+        p.wheel_sections(100);
+        assert_eq!((p.sec_top, p.section), (SECTIONS.len() - 4, 0), "the wheel scrolls, the section stays");
+        p.wheel_sections(-100);
+        assert_eq!(p.sec_top, 0);
+        for _ in 0..5 {
+            p.key(&Settings::default(), gdk::Key::Tab, gdk::ModifierType::empty());
+        }
+        assert_eq!((p.section, p.sec_top), (5, 2), "Tab keeps the section in view");
     }
 
     #[test]

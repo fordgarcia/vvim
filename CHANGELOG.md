@@ -1,5 +1,13 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.15 (2026-11-14): keys on screen, tree width by mouse, settings sections scroll
+
+- **New: see the keys you press** (Alt+Shift+K, or Settings › bars › "keys pressed"; off by default). They show in a box at the bottom right, for screencasts and teaching, and go away 2 seconds after the last key.
+- **New: drag the file tree's right edge to resize it.** The width is kept, like Settings › tree › "tree width".
+- **Changed: a terminal opened on the welcome page takes its place** instead of opening beside it.
+- **Fixed: the sections list in the settings scrolls with the mouse wheel.** Before, the wheel over it scrolled the settings on the right, and sections below the bottom couldn't be reached on small windows.
+- **Fixed: a workspace closed after you opened and closed a terminal in it**, when its folder was the same as the first workspace's. Closing a workspace's last terminal (Alt+W) now brings back the welcome page instead of closing the workspace.
+
 ## VVIM 0.8.0-alpha.14 (2026-11-12): one bottom bar by default; new workspaces keep the browser
 
 - **Changed: the command line is in the statusline by default** (one bottom bar). For two bars as before, turn off Settings › bars › "command line in the statusline". A setting you already saved keeps its value.

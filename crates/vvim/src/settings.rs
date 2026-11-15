@@ -93,7 +93,7 @@ pub fn section(key: &str) -> &'static str {
     match key {
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
-        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" => "bars",
+        k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k == "keystrokes.show" => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" => "motion",
         k if k.starts_with("editor.") || k.starts_with("notebook.") || k.starts_with("pdf.") => "editor",
@@ -126,6 +126,7 @@ pub const DEFS: &[Def] = &[
     def("tiles.name_tag_size", num(0.0, 32.0), "0", "name tag text", "px; 0 = interface size"),
     def("popup.font_size", num(0.0, 32.0), "0", "popup text", "px (popups, settings, debug panel); 0 = interface size"),
     def("zen", Kind::Bool, "false", "zen mode", "hides the top bar, statusline, message line, name tags and tree; Alt+Shift+Z toggles"),
+    def("keystrokes.show", Kind::Bool, "false", "keys pressed", "shows the keys you press, bottom right (screencasts); Alt+Shift+K toggles"),
     def("editor.vim_keys", Kind::Bool, "true", "Vim keys", "off: no modes, you always type; Ctrl+S save, Ctrl+Z/Y undo/redo, Ctrl+A all, Ctrl+F find, Shift+arrows or the mouse select, Ctrl+C/X/V"),
     def("editor.relative_numbers", Kind::Bool, "false", "relative line numbers", "numbers count from the cursor line (Vim's relativenumber)"),
     def("notebook.enabled", Kind::Bool, "true", "notebooks", ".ipynb files open as cells (off: as JSON); reopen the file to apply"),
@@ -300,6 +301,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt", "s", "split"),
     ("alt", "z", "wrap"),
     ("alt+shift", "z", "zen"),
+    ("alt+shift", "k", "keystrokes"),
     ("alt+shift", "v", "next_layout"),
     ("alt", "c", "copy"),
     ("alt", "v", "paste"),
@@ -370,7 +372,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
-    "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "next_layout", "themes",
+    "code_bigger", "code_smaller", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "keystrokes", "next_layout", "themes",
     "config_workspace", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "none",
 ];
 
