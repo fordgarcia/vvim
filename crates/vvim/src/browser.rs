@@ -952,11 +952,13 @@ impl Browser {
         }
     }
 
-    /// Ctrl+= / Ctrl+- / Ctrl+0: this tab's zoom stepped, or back to `browser.zoom`; the new zoom.
+    /// Ctrl+= / Ctrl+- / Ctrl+0: this tab's zoom stepped, or back to `browser.zoom`; the new zoom
+    /// (the page's own, before VVIM's zoom multiplies it).
     pub fn zoom(&self, step: Option<f64>, s: &Settings) -> Option<f64> {
         let view = self.tab()?.view.as_ref()?;
-        let zoom = step.map_or(s.num("browser.zoom"), |d| ((view.property::<f64>("zoom-level") + d) * 10.0).round() / 10.0).clamp(0.3, 3.0);
-        set(view.upcast_ref(), "zoom-level", zoom);
+        let ui = ui_zoom(s);
+        let zoom = step.map_or(s.num("browser.zoom"), |d| ((view.property::<f64>("zoom-level") / ui + d) * 10.0).round() / 10.0).clamp(0.3, 3.0);
+        set(view.upcast_ref(), "zoom-level", zoom * ui);
         Some(zoom)
     }
 
@@ -1233,7 +1235,12 @@ fn configure(view: &glib::Object, s: &Settings) {
     set(&ws, "enable-webgl", s.flag("browser.webgl"));
     set(&ws, "enable-page-cache", s.flag("browser.page_cache"));
     set(&ws, "user-agent", if s.flag("browser.resist_fingerprinting") { SAFARI } else { "" });
-    set(view, "zoom-level", s.num("browser.zoom"));
+    set(view, "zoom-level", s.num("browser.zoom") * ui_zoom(s));
+}
+
+/// VVIM's zoom (`ui.scale`): pages follow it, times their own.
+fn ui_zoom(s: &Settings) -> f64 {
+    s.num("ui.scale") / 100.0
 }
 
 /// `dir/name`, or `dir/name (2)`… when taken; `name` is the site's suggestion, so only its file name counts.
@@ -1263,7 +1270,7 @@ pub enum Hit {
 /// The tabs, in the tree's place: its header, rows and colours.
 pub fn draw_tabs(cr: &Context, s: &Settings, b: &Browser, r: Rect) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    rgb(cr, s.color("colors.bg"));
+    rgb(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     cr.rectangle(r.x, r.y, r.w, r.h);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);

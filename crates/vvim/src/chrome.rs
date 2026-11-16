@@ -15,8 +15,10 @@ const SLANT: f64 = 10.0;
 /// Something clickable in the chrome.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Hit {
-    /// Index into the workspace list.
+    /// A workspace: its number - 1 (the click runs `workspace_<number>`).
     Workspace(usize),
+    /// A workspace row's × (shown while hovered): closes that workspace (its number - 1).
+    CloseWorkspace(usize),
     NewWorkspace,
     Palette,
     Settings,
@@ -27,6 +29,14 @@ pub enum Hit {
     Peek(u64),
     /// The statusline's Python: opens the environment menu.
     Python,
+    /// A heading in the vrex sidebar's notebook outline: go to that row (0-based) in that grid's window.
+    Outline(u64, u64),
+    /// A vrex notebook toolbar action on that grid's notebook (`run_all`, `kernel`…).
+    Notebook(u64, &'static str),
+    /// A vrex pane button: the action (`vsplit`, `split`, `pop_out`, `maximize`, `close`) on that tile (its grid).
+    Pane(u64, &'static str),
+    /// The vrex sidebar's search button: the file picker.
+    Files,
     Tree(crate::tree::Hit),
     Debug(crate::debug::Hit),
     Web(crate::browser::Hit),
@@ -34,7 +44,7 @@ pub enum Hit {
 
 /// The interface font at the size setting `size` (see `Settings::ui_px`).
 fn ui_font(s: &Settings, size: &str, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px(size)));
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.ui_family(), s.ui_px(size)));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -70,7 +80,9 @@ fn segment(cr: &Context, (x, y, w, h): (f64, f64, f64, f64), left: bool, right: 
 }
 
 pub struct TopBar<'a> {
-    pub workspaces: &'a [String],
+    /// Number and name, by number.
+    pub workspaces: &'a [(usize, String)],
+    /// The current workspace's number.
     pub current: usize,
     pub clock: String,
     pub tree_open: bool,
@@ -122,9 +134,9 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         mark.set_style(pango::Style::Italic);
         x += label(cr, &layout, &mark, "VVIM", s.color("colors.wordmark"), x, (0.0, h)) + 16.0;
     }
-    for (i, name) in bar.workspaces.iter().enumerate() {
-        let text = format!("{} {}", i + 1, name);
-        let active = i == bar.current;
+    for (n, name) in bar.workspaces {
+        let text = format!("{n} {name}");
+        let active = *n == bar.current;
         let tw = width(&layout, if active { &bold } else { &font }, &text);
         let seg = tw + 24.0 + if active { 2.0 * SLANT } else { 0.0 };
         if active {
@@ -133,7 +145,7 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         } else {
             label(cr, &layout, &font, &text, s.color("colors.workspace"), x + 12.0, (0.0, h));
         }
-        hits.push((Rect { x, y: 0.0, w: seg, h }, Hit::Workspace(i)));
+        hits.push((Rect { x, y: 0.0, w: seg, h }, Hit::Workspace(n.saturating_sub(1))));
         x += seg;
     }
     let plus = label(cr, &layout, &bold, "+", s.color("colors.add"), x + 12.0, (0.0, h));
@@ -160,37 +172,59 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         label(cr, &layout, &font, &bar.clock, s.color("colors.clock"), right, (0.0, h));
     }
     if let Some(a) = &bar.address {
-        hits.extend(address(cr, s, &layout, &font, a, (x, right - 16.0), h));
+        hits.extend(address(cr, s, &layout, &font, a, (x, right - 16.0), (0.0, h)));
     }
     hits
 }
 
 /// Back, forward, reload and the address or search, from `x0` to `x1`.
-fn address(cr: &Context, s: &Settings, layout: &pango::Layout, font: &pango::FontDescription, a: &Address, (x0, x1): (f64, f64), h: f64) -> Vec<(Rect, Hit)> {
+/// Back, forward, reload and the address field in the band `(y, h)`. vrex (design 002
+/// §11.4): the field is a `bg-block` with a teal `❯`, and `private` is rose text.
+fn address(cr: &Context, s: &Settings, layout: &pango::Layout, font: &pango::FontDescription, a: &Address, (x0, x1): (f64, f64), (y, h): (f64, f64)) -> Vec<(Rect, Hit)> {
     use crate::browser::Hit as Web;
+    let vrex = vrex(s);
     let mut hits = Vec::new();
     let mut x = x0;
-    for (glyph, hit) in [("←", Web::Back), ("→", Web::Forward), ("↻", Web::Reload)] {
-        let w = label(cr, layout, font, glyph, s.color("colors.bar_text"), x + 6.0, (0.0, h)) + 12.0;
-        hits.push((Rect { x, y: 0.0, w, h }, Hit::Web(hit)));
-        x += w;
+    for (name, hit) in [("back", Web::Back), ("forward", Web::Forward), ("reload", Web::Reload)] {
+        let b = Rect { x, y, w: 28.0, h };
+        icon(cr, name, b, s.color("colors.bar_text"));
+        hits.push((b, Hit::Web(hit)));
+        x += 28.0;
     }
-    let mut field = Rect { x: x + 6.0, y: 5.0, w: x1 - x - 6.0, h: h - 10.0 };
+    let mut field = Rect { x: x + 6.0, y: y + 5.0, w: x1 - x - 6.0, h: h - 10.0 };
     if field.w < 60.0 {
         return hits;
     }
     if a.private {
         let tw = width(layout, font, "private") + 16.0;
         field.w -= tw + 6.0;
-        rgb(cr, s.color("colors.select"));
-        cr.rectangle(field.x + field.w + 6.0, field.y, tw, field.h);
-        let _ = cr.fill();
-        label(cr, layout, font, "private", s.color("colors.fg"), field.x + field.w + 14.0, (field.y, field.h));
+        if !vrex {
+            rgb(cr, s.color("colors.select"));
+            cr.rectangle(field.x + field.w + 6.0, field.y, tw, field.h);
+            let _ = cr.fill();
+        }
+        let ink = s.color(if vrex { "colors.mode_visual" } else { "colors.fg" });
+        label(cr, layout, font, "private", ink, field.x + field.w + 14.0, (field.y, field.h));
     }
-    rgb(cr, s.color("colors.bg"));
-    cr.rectangle(field.x, field.y, field.w, field.h);
-    let _ = cr.fill();
-    if a.editing {
+    if vrex {
+        rgb(cr, s.color("colors.project"));
+        rounded(cr, field, 4.0);
+        let _ = cr.fill();
+        if a.editing {
+            rgb(cr, s.color("colors.mode_terminal"));
+            cr.set_line_width(1.0);
+            rounded(cr, Rect { x: field.x + 0.5, y: field.y + 0.5, w: field.w - 1.0, h: field.h - 1.0 }, 4.0);
+            let _ = cr.stroke();
+        }
+        let pw = label(cr, layout, font, "❯", s.color("colors.mode_terminal"), field.x + 10.0, (field.y, field.h)) + 10.0;
+        field.x += pw;
+        field.w -= pw;
+    } else {
+        rgb(cr, s.color("colors.bg"));
+        cr.rectangle(field.x, field.y, field.w, field.h);
+        let _ = cr.fill();
+    }
+    if a.editing && !vrex {
         rgb(cr, s.color("colors.focus"));
         cr.set_line_width(1.0);
         cr.rectangle(field.x + 0.5, field.y + 0.5, field.w - 1.0, field.h - 1.0);
@@ -265,6 +299,23 @@ fn palette_icon(cr: &Context, r: Rect, ink: u32) {
         cr.arc(cx + dx, cy + dy, 1.3, 0.0, 2.0 * PI);
         let _ = cr.fill();
     }
+}
+
+/// A page's icon in 16 px at `at`: the gear (settings), else a magnifier (pickers).
+pub fn page_icon(cr: &Context, at: Rect, settings: bool, ink: u32) {
+    // Text drawn before leaves its point behind: the icon would join it with a line.
+    cr.new_path();
+    if settings {
+        scaled(cr, 0.75, centre(at), || gear_icon(cr, at, ink));
+        return;
+    }
+    rgb(cr, ink);
+    cr.set_line_width(1.5);
+    cr.new_path();
+    cr.arc(at.x + 7.0, at.y + 7.0, 4.5, 0.0, 2.0 * PI);
+    cr.move_to(at.x + 10.5, at.y + 10.5);
+    cr.line_to(at.x + 14.0, at.y + 14.0);
+    let _ = cr.stroke();
 }
 
 fn gear_icon(cr: &Context, r: Rect, ink: u32) {
@@ -613,6 +664,8 @@ pub fn quote(s: &Settings) -> Option<(&'static str, &'static str)> {
 }
 
 pub fn welcome(cr: &Context, s: &Settings, r: Rect, cursor_on: bool) {
+    // Design 002 §11.3: no hint line in vrex.
+    let hinted = !vrex(s);
     let layout = pangocairo::functions::create_layout(cr);
     let art_font = pango::FontDescription::from_string(&format!("{} 34px", s.text("code.font")));
     layout.set_font_description(Some(&art_font));
@@ -685,11 +738,520 @@ pub fn welcome(cr: &Context, s: &Settings, r: Rect, cursor_on: bool) {
         cr.rectangle(mid + sw / 2.0 + 6.0, y + 3.0, 10.0, 20.0);
         let _ = cr.fill();
     }
-    let hint_font = pango::FontDescription::from_string(&format!("{} 15px", s.text("ui.font")));
-    let hint = s.text("welcome.hint");
+    let hint_font = pango::FontDescription::from_string(&format!("{} 15px", s.ui_family()));
+    let hint = if hinted { s.text("welcome.hint") } else { "" };
     let hw = width(&layout, &hint_font, hint);
     label(cr, &layout, &hint_font, hint, s.color("colors.welcome_hint"), mid - hw / 2.0, (y + 44.0 + extra, 26.0));
     let _ = cr.restore();
+}
+
+/// The `vrex` rice (design 002) is chosen.
+/// Zen keeps the old bare look in both rices.
+pub fn vrex(s: &Settings) -> bool {
+    s.text("rice") == "vrex" && !s.flag("zen")
+}
+
+/// The code font at `px`: design 002 sets everything inside a pane in it.
+fn mono(s: &Settings, px: f64, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {px}px", s.text("code.font")));
+    if bold {
+        f.set_weight(pango::Weight::Bold);
+    }
+    f
+}
+
+/// A rounded rectangle path.
+pub fn rounded(cr: &Context, r: Rect, radius: f64) {
+    let style = CORNERS.get();
+    if style == "square" {
+        cr.rectangle(r.x, r.y, r.w, r.h);
+        return;
+    }
+    if style == "macos" {
+        return smooth(cr, r, radius);
+    }
+    let k = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    cr.new_sub_path();
+    cr.arc(r.x + r.w - k, r.y + k, k, -PI / 2.0, 0.0);
+    cr.arc(r.x + r.w - k, r.y + r.h - k, k, 0.0, PI / 2.0);
+    cr.arc(r.x + k, r.y + r.h - k, k, PI / 2.0, PI);
+    cr.arc(r.x + k, r.y + k, k, PI, 1.5 * PI);
+    cr.close_path();
+}
+
+/// The path of a box the rices draw square: rounded with macOS corners.
+pub fn shape(cr: &Context, r: Rect, radius: f64) {
+    if CORNERS.get() == "macos" {
+        rounded(cr, r, radius.min(r.h / 2.0));
+    } else {
+        cr.rectangle(r.x, r.y, r.w, r.h);
+    }
+}
+
+/// A selected row's highlight in `colour`, with an optional accent `bar` on its left edge:
+/// rounded (and the bar clipped to it) with macOS corners, square as each rice draws it otherwise.
+pub fn select_fill(cr: &Context, r: Rect, radius: f64, colour: u32, bar: Option<u32>) {
+    let _ = cr.save();
+    rgb(cr, colour);
+    shape(cr, r, radius);
+    let _ = cr.fill_preserve();
+    cr.clip();
+    if let Some(bar) = bar {
+        rgb(cr, bar);
+        cr.rectangle(r.x, r.y, 2.0, r.h);
+        let _ = cr.fill();
+    }
+    let _ = cr.restore();
+}
+
+thread_local! {
+    /// `rice.corners`, set by `apply_settings`: every rounded shape is drawn through `rounded`.
+    pub static CORNERS: std::cell::Cell<&'static str> = const { std::cell::Cell::new("rice") };
+}
+
+/// macOS-style continuous corners: a superellipse (|x|⁴ + |y|⁴ = 1) quarter per corner,
+/// starting 1.5 × `radius` from the corner, so the curve eases out of the edge with no
+/// visible join (a circular arc's curvature jumps there).
+fn smooth(cr: &Context, r: Rect, radius: f64) {
+    let e = (1.5 * radius).min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+    const STEPS: usize = 12;
+    // Each corner: its curve's centre and the signs pointing out of the shape.
+    let corners = [(r.x + r.w - e, r.y + e, 1.0, -1.0), (r.x + r.w - e, r.y + r.h - e, 1.0, 1.0), (r.x + e, r.y + r.h - e, -1.0, 1.0), (r.x + e, r.y + e, -1.0, -1.0)];
+    cr.new_sub_path();
+    for (i, (cx, cy, sx, sy)) in corners.into_iter().enumerate() {
+        for step in 0..=STEPS {
+            // Clockwise: top-right runs from the top edge down to the right edge, and so on.
+            let mut t = step as f64 / STEPS as f64 * PI / 2.0;
+            if i % 2 == 0 {
+                t = PI / 2.0 - t;
+            }
+            let (c, s) = (t.cos(), t.sin());
+            let (x, y) = (cx + sx * e * c.abs().sqrt(), cy + sy * e * s.abs().sqrt());
+            cr.line_to(x, y);
+        }
+    }
+    cr.close_path();
+}
+
+fn footer_px(s: &Settings) -> f64 {
+    (s.ui_px("statusline.font_size") - 2.0).max(8.0)
+}
+
+/// Design 002 §7.5: the pane footer's height (two lines at 1.7).
+pub fn footer_h(s: &Settings) -> f64 {
+    (2.0 * footer_px(s) * 1.7 + 18.0).round()
+}
+
+const WORKSPACE_ROW: f64 = 32.0;
+
+/// The vrex sidebar's middle (the tree or the browser's tabs), below the wordmark and
+/// `workspaces` workspace rows and above the theme / settings / clock row.
+pub fn sidebar_middle(r: Rect, workspaces: usize) -> Rect {
+    let top = 30.0 + 20.0 + 24.0 + workspaces as f64 * WORKSPACE_ROW + 20.0;
+    Rect { x: r.x, y: r.y + top, w: r.w, h: (r.h - top - 44.0).max(0.0) }
+}
+
+/// Design 002 §13: workspace badge fills, in order.
+const BADGES: [&str; 7] = ["colors.workspace_active", "colors.mode_terminal", "colors.add", "colors.stripe_5", "colors.tools", "colors.mode_command", "colors.bar_text"];
+
+/// Design 002 §5: the wordmark with search and `+`, the workspaces (number badge, name,
+/// pane count), and at the bottom theme, settings and the clock. The middle is the
+/// caller's (`sidebar_middle`). Returns the clickable parts.
+/// `settings_open` fills the settings button (design 002 §5.4).
+/// `workspaces`: number, name and pane count, by number; `current` is a number.
+/// What the vrex sidebar shows: workspaces (number, name, panes), the current one's
+/// number, the clock, whether settings is open, and the pointer (rows' ×).
+pub struct SideBar<'a> {
+    pub workspaces: &'a [(usize, String, usize)],
+    pub current: usize,
+    pub clock: &'a str,
+    pub settings_open: bool,
+    pub hover: Option<(f64, f64)>,
+}
+
+pub fn sidebar(cr: &Context, s: &Settings, r: Rect, bar: &SideBar) -> Vec<(Rect, Hit)> {
+    let SideBar { workspaces, current, clock, settings_open, hover } = *bar;
+    let mut hits = Vec::new();
+    rgb(cr, s.color("colors.window"));
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (muted, fg2, fg) = (s.color("colors.name_tag"), s.color("colors.bar_text"), s.color("colors.fg"));
+    let mut mark = mono(s, 15.0, true);
+    mark.set_style(pango::Style::Italic);
+    label(cr, &layout, &mark, "VVIM", s.color("colors.wordmark"), r.x + 10.0, (r.y, 30.0));
+    let plus = Rect { x: r.x + r.w - 32.0, y: r.y + 1.0, w: 28.0, h: 28.0 };
+    let search = Rect { x: plus.x - 32.0, ..plus };
+    let big = mono(s, 18.0, false);
+    label(cr, &layout, &big, "+", s.color("colors.add"), plus.x + (28.0 - width(&layout, &big, "+")) / 2.0, (plus.y, plus.h));
+    rgb(cr, muted);
+    cr.set_line_width(1.6);
+    // A label leaves its point behind: an arc would join it with a line.
+    cr.new_path();
+    cr.arc(search.x + 13.0, search.y + 13.0, 5.5, 0.0, 2.0 * PI);
+    cr.move_to(search.x + 17.0, search.y + 17.0);
+    cr.line_to(search.x + 21.0, search.y + 21.0);
+    let _ = cr.stroke();
+    hits.push((search, Hit::Files));
+    hits.push((plus, Hit::NewWorkspace));
+
+    let mut y = r.y + 50.0;
+    label(cr, &layout, &ui_font(s, "tree.font_size", false), "workspaces", muted, r.x + 10.0, (y, 24.0));
+    y += 24.0;
+    let radius = s.num("rice.radius");
+    let small = mono(s, 11.0, false);
+    for (number, name, panes) in workspaces {
+        let (number, i) = (*number, number.saturating_sub(1));
+        let row = Rect { x: r.x, y, w: r.w, h: WORKSPACE_ROW - 2.0 };
+        let active = number == current;
+        if active {
+            rgb(cr, s.color("colors.select"));
+            rounded(cr, row, radius);
+            let _ = cr.fill();
+        }
+        let badge = Rect { x: r.x + 10.0, y: row.y + (row.h - 18.0) / 2.0, w: 18.0, h: 18.0 };
+        rgb(cr, s.color(BADGES[i % BADGES.len()]));
+        rounded(cr, badge, 4.0);
+        let _ = cr.fill();
+        let n = number.to_string();
+        let bold = mono(s, 11.0, true);
+        label(cr, &layout, &bold, &n, s.color("colors.on_fill"), badge.x + (18.0 - width(&layout, &bold, &n)) / 2.0, (badge.y, 18.0));
+        let hovered = hover.is_some_and(|(x, y)| x >= row.x && x < row.x + row.w && y >= row.y && y < row.y + row.h);
+        let close = Rect { x: row.x + row.w - 30.0, y: row.y + (row.h - 22.0) / 2.0, w: 22.0, h: 22.0 };
+        if hovered {
+            icon(cr, "close", close, muted);
+        } else {
+            let count = panes.to_string();
+            let cw = width(&layout, &small, &count);
+            label(cr, &layout, &small, &count, muted, row.x + row.w - 12.0 - cw, (row.y, row.h));
+        }
+        let _ = cr.save();
+        cr.rectangle(badge.x + 26.0, row.y, row.w - 26.0 - 40.0, row.h);
+        cr.clip();
+        label(cr, &layout, &ui_font(s, "tree.font_size", active), name, if active { fg } else { fg2 }, badge.x + 28.0, (row.y, row.h));
+        let _ = cr.restore();
+        hits.push((row, Hit::Workspace(i)));
+        if hovered {
+            hits.push((close, Hit::CloseWorkspace(i)));
+        }
+        y += WORKSPACE_ROW;
+    }
+
+    let bottom = Rect { x: r.x + 6.0, y: r.y + r.h - 36.0, w: 30.0, h: 30.0 };
+    let gear = Rect { x: bottom.x + 36.0, ..bottom };
+    cr.new_path();
+    palette_icon(cr, bottom, fg2);
+    if settings_open {
+        rgb(cr, s.color("colors.tools"));
+        rounded(cr, gear, 4.0);
+        let _ = cr.fill();
+    }
+    gear_icon(cr, gear, if settings_open { s.color("colors.on_fill") } else { fg2 });
+    hits.push((bottom, Hit::Palette));
+    hits.push((gear, Hit::Settings));
+    let cw = width(&layout, &mono(s, 12.0, false), clock);
+    label(cr, &layout, &mono(s, 12.0, false), clock, muted, r.x + r.w - 10.0 - cw, (bottom.y, bottom.h));
+    hits
+}
+
+/// Design 002 §5.3: a notebook's Markdown headings under `outline · N cells`; a click goes there.
+pub fn sidebar_outline(cr: &Context, s: &Settings, r: Rect, grid: u64, cells: u64, outline: &[(u64, String)]) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    rgb(cr, s.color("colors.window"));
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    label(cr, &layout, &ui_font(s, "tree.font_size", false), &format!("outline · {cells} cells"), s.color("colors.name_tag"), r.x + 10.0, (r.y, 24.0));
+    let row_h = s.num("tree.row_height");
+    let font = mono(s, s.ui_px("tree.font_size") - 1.5, false);
+    let mut y = r.y + 30.0;
+    for (row, heading) in outline {
+        if y + row_h > r.y + r.h {
+            break;
+        }
+        let _ = cr.save();
+        cr.rectangle(r.x, y, r.w - 8.0, row_h);
+        cr.clip();
+        label(cr, &layout, &font, heading, s.color("colors.bar_text"), r.x + 16.0, (y, row_h));
+        let _ = cr.restore();
+        hits.push((Rect { x: r.x, y, w: r.w, h: row_h }, Hit::Outline(grid, *row)));
+        y += row_h;
+    }
+    hits
+}
+
+/// Design 002 §12.1: a notebook's toolbar row: run all, interrupt, restart, clear outputs,
+/// `+ code`, `+ markdown`, and the kernel on the right (its dot Moss idle, Sand busy, red off).
+pub fn toolbar(cr: &Context, s: &Settings, r: Rect, grid: u64, kernel: &str, state: &str) -> Vec<(Rect, Hit)> {
+    let mut hits = Vec::new();
+    rgb(cr, s.color("colors.gap"));
+    cr.rectangle(r.x, r.y + r.h - 1.0, r.w, 1.0);
+    let _ = cr.fill();
+    let layout = pangocairo::functions::create_layout(cr);
+    let font = mono(s, 12.5, false);
+    let band = (r.y, r.h - 1.0);
+    let fg2 = s.color("colors.bar_text");
+    let dot = match state {
+        "idle" => s.color("colors.added"),
+        "busy" | "starting" => s.color("colors.warning"),
+        _ => s.color("colors.error"),
+    };
+    // The kernel first, from the right, so the actions know their room.
+    let kw = width(&layout, &font, &format!("● {kernel} ⌄"));
+    let kx = r.x + r.w - 14.0 - kw;
+    let dw = label(cr, &layout, &font, "● ", dot, kx, band);
+    label(cr, &layout, &font, &format!("{kernel} ⌄"), fg2, kx + dw, band);
+    hits.push((Rect { x: kx - 6.0, y: r.y, w: kw + 12.0, h: r.h }, Hit::Notebook(grid, "kernel")));
+    let mut x = r.x + 10.0;
+    for (i, (text, action)) in [("▶ run all", "run_all"), ("■ interrupt", "interrupt"), ("↻ restart", "restart"), ("clear outputs", "clear"), ("+ code", "code"), ("+ markdown", "markdown")].into_iter().enumerate() {
+        let w = width(&layout, &font, text) + 14.0;
+        if x + w > kx - 8.0 {
+            break;
+        }
+        if i == 4 {
+            rgb(cr, s.color("colors.gap"));
+            cr.rectangle(x + 2.0, r.y + 9.0, 1.0, r.h - 18.0);
+            let _ = cr.fill();
+            x += 8.0;
+        }
+        label(cr, &layout, &font, text, if i == 0 { s.color("colors.focus") } else { fg2 }, x + 7.0, band);
+        hits.push((Rect { x, y: r.y, w, h: r.h }, Hit::Notebook(grid, action)));
+        x += w;
+    }
+    hits
+}
+
+/// What a vrex pane card shows around Neovim's text.
+pub struct Pane<'a> {
+    pub title: &'a str,
+    /// After the title in muted: the folder, the terminal's directory.
+    pub context: &'a str,
+    /// Browser mode: the header holds the address field instead of a title and buttons.
+    pub address: Option<&'a Address<'a>>,
+    /// The file (for its icon); none for a terminal or an empty pane.
+    pub file: Option<&'a std::path::Path>,
+    pub terminal: bool,
+    pub focused: bool,
+    pub status: &'a Status<'a>,
+    /// Muted text before the buttons (settings: VVIM's version).
+    pub aside: &'a str,
+    /// A popup's tile (settings, pickers): a gear icon instead of a file's.
+    pub page: bool,
+    /// The welcome: no header or footer, only the message row when it shows.
+    pub bare: bool,
+    /// The `❯` row shows (a command or search being typed, or a message): drawn over the
+    /// pane's bottom in `bg`, so the text above doesn't move.
+    pub row: bool,
+    pub bg: u32,
+    /// The header's buttons show (an agent instance shows them only under the pointer).
+    pub buttons: bool,
+}
+
+/// The pane buttons (design 002 §7.1), drawn from its 24-unit icons.
+const PANE_ACTIONS: [&str; 6] = ["vsplit", "split", "pop_out", "minimize", "maximize", "close"];
+
+/// VVIM's line icons (design 002 §7.1): 1.6 px strokes on a 24-unit grid, drawn 14 px
+/// wide in the middle of `r`. Pane buttons, the browser's back / forward / reload and the
+/// tree's buttons.
+pub fn icon(cr: &Context, name: &str, r: Rect, ink: u32) {
+    let _ = cr.save();
+    cr.new_path();
+    cr.translate(r.x + (r.w - 14.0) / 2.0, r.y + (r.h - 14.0) / 2.0);
+    cr.scale(14.0 / 24.0, 14.0 / 24.0);
+    rgb(cr, ink);
+    cr.set_line_width(1.6 * 24.0 / 14.0 * 0.6);
+    cr.set_line_cap(gtk4::cairo::LineCap::Round);
+    cr.set_line_join(gtk4::cairo::LineJoin::Round);
+    let line = |cr: &Context, pts: &[(f64, f64)]| {
+        cr.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            cr.line_to(p.0, p.1);
+        }
+    };
+    let plus = |cr: &Context, cx: f64, cy: f64| {
+        line(cr, &[(cx, cy - 3.0), (cx, cy + 3.0)]);
+        line(cr, &[(cx - 3.0, cy), (cx + 3.0, cy)]);
+    };
+    match name {
+        "vsplit" | "split" => {
+            cr.rectangle(3.5, 4.5, 17.0, 15.0);
+            if name == "vsplit" { line(cr, &[(12.0, 4.5), (12.0, 19.5)]) } else { line(cr, &[(3.5, 12.0), (20.5, 12.0)]) }
+        }
+        "pop_out" => {
+            cr.rectangle(3.5, 8.5, 12.0, 12.0);
+            line(cr, &[(8.5, 8.5), (8.5, 3.5), (20.5, 3.5), (20.5, 15.5), (15.5, 15.5)]);
+        }
+        "minimize" => line(cr, &[(6.0, 17.0), (18.0, 17.0)]),
+        "maximize" => {
+            line(cr, &[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)]);
+            line(cr, &[(10.0, 20.0), (4.0, 20.0), (4.0, 14.0)]);
+            line(cr, &[(20.0, 4.0), (4.0, 20.0)]);
+        }
+        "back" => {
+            line(cr, &[(19.0, 12.0), (5.0, 12.0)]);
+            line(cr, &[(11.0, 6.0), (5.0, 12.0), (11.0, 18.0)]);
+        }
+        "forward" => {
+            line(cr, &[(5.0, 12.0), (19.0, 12.0)]);
+            line(cr, &[(13.0, 6.0), (19.0, 12.0), (13.0, 18.0)]);
+        }
+        "reload" => {
+            // A circle open at the top right, its arrow at the open end.
+            cr.arc(12.0, 12.0, 7.5, -PI / 2.0 + 0.9, 1.5 * PI);
+            line(cr, &[(9.5, 1.8), (12.5, 4.5), (9.5, 7.2)]);
+        }
+        "new_file" => {
+            line(cr, &[(6.0, 3.0), (14.0, 3.0), (18.0, 7.0), (18.0, 21.0), (6.0, 21.0), (6.0, 3.0)]);
+            plus(cr, 12.0, 13.5);
+        }
+        "new_folder" => {
+            line(cr, &[(3.0, 5.5), (9.0, 5.5), (11.0, 8.0), (21.0, 8.0), (21.0, 19.0), (3.0, 19.0), (3.0, 5.5)]);
+            plus(cr, 12.0, 13.5);
+        }
+        "collapse" => {
+            line(cr, &[(7.0, 4.0), (12.0, 9.0), (17.0, 4.0)]);
+            line(cr, &[(7.0, 20.0), (12.0, 15.0), (17.0, 20.0)]);
+        }
+        _ => {
+            line(cr, &[(6.5, 6.5), (17.5, 17.5)]);
+            line(cr, &[(17.5, 6.5), (6.5, 17.5)]);
+        }
+    }
+    let _ = cr.stroke();
+    let _ = cr.restore();
+}
+
+/// Design 002 §7: a pane card's header (icon, title, context, buttons), its message row
+/// (`❯`, `row_h` tall) and footer (mode, file; branch, git, diagnostics), inside `r` (already
+/// clipped to the card). `grid` is the tile's, for the buttons. Returns the buttons and the message
+/// row's free part (where the focused pane shows the command line).
+pub fn pane(cr: &Context, s: &Settings, r: Rect, (header, row_h): (f64, f64), grid: u64, p: &Pane) -> (Vec<(Rect, Hit)>, Option<Rect>) {
+    let mut hits = Vec::new();
+    let layout = pangocairo::functions::create_layout(cr);
+    let (line, muted, fg2) = (s.color("colors.gap"), s.color("colors.name_tag"), s.color("colors.bar_text"));
+    let (mode, mode_key) = match mode_label(p.status.mode) {
+        // Design 002 §7.7: BROWSER is teal.
+        ("BROWSER", _) => ("BROWSER", "colors.mode_picker"),
+        m => m,
+    };
+    let accent = if p.focused { s.color(mode_key) } else { fg2 };
+    let rule = |cr: &Context, y: f64| {
+        rgb(cr, line);
+        cr.rectangle(r.x, y, r.w, 1.0);
+        let _ = cr.fill();
+    };
+
+    let mut bottom = r.y + r.h;
+    if p.bare {
+        return (hits, message_row(cr, s, &layout, r, &mut bottom, row_h, p));
+    }
+    rule(cr, r.y + header - 1.0);
+    let band = (r.y, header - 1.0);
+    let mut x = r.x + 14.0;
+    if let Some(a) = p.address {
+        hits.extend(address(cr, s, &layout, &ui_font(s, "tiles.name_tag_size", false), a, (r.x + 8.0, r.x + r.w - 12.0), band));
+    }
+    match p.file {
+        _ if p.address.is_some() => {}
+        _ if p.page => {
+            let at = Rect { x, y: r.y + (header - 16.0) / 2.0, w: 16.0, h: 16.0 };
+            page_icon(cr, at, p.title.starts_with("settings") || p.title.starts_with("setup"), accent);
+            x += 22.0;
+        }
+        Some(file) => {
+            crate::tree::icon(cr, s, file, false, false, x, r.y + header / 2.0);
+            x += 22.0;
+        }
+        None if p.terminal => x += label(cr, &layout, &mono(s, 12.0, false), ">_", muted, x, band) + 8.0,
+        None => {}
+    }
+    let buttons = if s.flag("rice.pane_actions") && p.buttons { PANE_ACTIONS.len() as f64 * 28.0 + 8.0 } else { 8.0 };
+    // The aside gives way to the title in a narrow pane.
+    let aside_w = if p.aside.is_empty() { 0.0 } else { width(&layout, &mono(s, 12.0, false), p.aside) + 16.0 };
+    let aside_w = if r.w - buttons - aside_w > 260.0 { aside_w } else { 0.0 };
+    let _ = cr.save();
+    cr.rectangle(r.x, r.y, if p.address.is_some() { 0.0 } else { (r.w - buttons - aside_w).max(0.0) }, header);
+    cr.clip();
+    let title = if p.title.is_empty() { "untitled" } else { p.title };
+    x += label(cr, &layout, &ui_font(s, "tiles.name_tag_size", p.focused), title, accent, x, band);
+    if p.status.modified {
+        x += 6.0 + label(cr, &layout, &mono(s, 12.0, false), "[+]", s.color("colors.modified"), x + 6.0, band);
+    }
+    if !p.context.is_empty() {
+        label(cr, &layout, &ui_font(s, "tiles.name_tag_size", false), &format!("· {}", p.context), muted, x + 8.0, band);
+    }
+    let _ = cr.restore();
+    if aside_w > 0.0 {
+        label(cr, &layout, &mono(s, 12.0, false), p.aside, muted, r.x + r.w - buttons - aside_w + 8.0, band);
+    }
+    if s.flag("rice.pane_actions") && p.address.is_none() && p.buttons {
+        for (i, action) in PANE_ACTIONS.iter().enumerate() {
+            let b = Rect { x: r.x + r.w - 8.0 - (PANE_ACTIONS.len() - i) as f64 * 28.0, y: r.y + (header - 26.0) / 2.0, w: 26.0, h: 26.0 };
+            icon(cr, action, b, muted);
+            hits.push((b, Hit::Pane(grid, action)));
+        }
+    }
+
+    if s.flag("rice.footer") {
+        let fh = footer_h(s);
+        bottom -= fh;
+        rule(cr, bottom);
+        let px = footer_px(s);
+        let (font, bold) = (mono(s, px, false), mono(s, px, true));
+        let lh = px * 1.7;
+        let (y1, y2) = ((bottom + 8.0, lh), (bottom + 8.0 + lh, lh));
+        let mut x = r.x + 16.0;
+        if s.flag("editor.vim_keys") {
+            let word = format!("▸▸ {mode}");
+            x += label(cr, &layout, &bold, &word, s.color(mode_key), x, y1) + width(&layout, &font, "  ");
+        }
+        let tail = if p.status.modified { 40.0 } else { 0.0 };
+        let room = (r.x + r.w - 16.0 - tail - x).max(0.0);
+        // Long paths lose their start, so the file name stays.
+        layout.set_width((room * pango::SCALE as f64) as i32);
+        layout.set_ellipsize(pango::EllipsizeMode::Start);
+        x += label(cr, &layout, &font, &p.status.file, fg2, x, y1);
+        layout.set_width(-1);
+        layout.set_ellipsize(pango::EllipsizeMode::None);
+        if p.status.modified {
+            label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, y1);
+        }
+        let mut x = r.x + 16.0;
+        let mut put = |text: &str, colour: u32, gap: f64| x += label(cr, &layout, &font, text, colour, x, y2) + gap;
+        if let Some(branch) = p.status.branch.filter(|b| !b.is_empty()) {
+            put(&format!("⎇ {branch}"), muted, 8.0);
+            if let Some((added, changed, removed)) = p.status.git {
+                for (n, sign, key) in [(added, "+", "colors.added"), (changed, "~", "colors.warning"), (removed, "-", "colors.error")] {
+                    if n > 0 {
+                        put(&format!("{sign}{n}"), s.color(key), 6.0);
+                    }
+                }
+            }
+            put("·", muted, 8.0);
+        }
+        put(&format!("✗ {}", p.status.errors), s.color("colors.error"), 8.0);
+        put(&format!("⚠ {}", p.status.warnings), s.color("colors.warning"), 0.0);
+    }
+    let slot = message_row(cr, s, &layout, r, &mut bottom, row_h, p);
+    (hits, slot)
+}
+
+/// The `❯` row above `bottom` (when it shows), over what is there; its free part.
+fn message_row(cr: &Context, s: &Settings, layout: &pango::Layout, r: Rect, bottom: &mut f64, row_h: f64, p: &Pane) -> Option<Rect> {
+    if !s.flag("rice.message_row") || !p.row {
+        return None;
+    }
+    *bottom -= row_h;
+    rgb(cr, p.bg);
+    cr.rectangle(r.x, *bottom, r.w, row_h);
+    let _ = cr.fill();
+    rgb(cr, s.color("colors.gap"));
+    cr.rectangle(r.x, *bottom, r.w, 1.0);
+    let _ = cr.fill();
+    let font = mono(s, s.num("code.size"), false);
+    let w = label(cr, layout, &font, "❯", s.color("colors.bar_text"), r.x + 16.0, (*bottom + 1.0, row_h - 1.0));
+    let at = r.x + 16.0 + w + 10.0;
+    Some(Rect { x: at, y: *bottom + 1.0, w: (r.x + r.w - 16.0 - at).max(0.0), h: row_h - 1.0 })
 }
 
 /// Neovim's ruler words: `All`, `Top`, `Bot` or the percentage through the file.
@@ -727,6 +1289,21 @@ mod tests {
     }
 
     #[test]
+    fn smooth_corners_fill_their_rect() {
+        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 200, 200).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        // A radius too big for the rect is clamped to half its short side.
+        for radius in [0.0, 8.0, 40.0] {
+            cr.new_path();
+            smooth(&cr, Rect { x: 10.0, y: 20.0, w: 100.0, h: 50.0 }, radius);
+            let (x1, y1, x2, y2) = cr.fill_extents().unwrap();
+            assert!((x1 - 10.0).abs() < 1e-6 && (y1 - 20.0).abs() < 1e-6 && (x2 - 110.0).abs() < 1e-6 && (y2 - 70.0).abs() < 1e-6, "{radius}: {x1} {y1} {x2} {y2}");
+            assert!(!cr.in_fill(10.5, 20.5).unwrap() || radius == 0.0, "{radius}: corner cut");
+            assert!(cr.in_fill(60.0, 45.0).unwrap());
+        }
+    }
+
+    #[test]
     fn every_mode_has_a_colour_setting() {
         let s = Settings::default();
         for mode in ["normal", "insert", "visual", "select", "cmdline_normal", "replace", "terminal"] {
@@ -738,8 +1315,8 @@ mod tests {
     fn the_top_bar_reports_what_is_clickable_in_order() {
         let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, 1200, 40).unwrap();
         let cr = Context::new(&surface).unwrap();
-        let names = ["code".to_string(), "data".to_string()];
-        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 1, clock: "09:20".into(), tree_open: true, address: None }, 1200.0);
+        let names = [(1, "code".to_string()), (2, "data".to_string())];
+        let hits = topbar(&cr, &Settings::default(), &TopBar { workspaces: &names, current: 2, clock: "09:20".into(), tree_open: true, address: None }, 1200.0);
         let kinds: Vec<Hit> = hits.iter().map(|h| h.1).collect();
         assert_eq!(kinds, [Hit::TreeToggle, Hit::Workspace(0), Hit::Workspace(1), Hit::NewWorkspace, Hit::Palette, Hit::Settings]);
         let (r, _) = hits[2];

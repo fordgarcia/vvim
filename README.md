@@ -126,6 +126,21 @@ cd vvim/packaging/arch
 makepkg -si
 ```
 
+**Debian / Ubuntu** (24.04 or newer; builds a `.deb` for the release it runs on):
+
+```sh
+sudo apt install build-essential pkg-config libgtk-4-dev dpkg-dev git
+curl https://sh.rustup.rs -sSf | sh     # Rust 1.85 or newer
+git clone https://github.com/fordgarcia/vvim.git
+cd vvim
+packaging/debian/build-deb.sh
+sudo apt install ./packaging/debian/vvim_*.deb
+```
+
+Ubuntu 24.04's `neovim` package is 0.9, too old: on its first start VVIM offers to
+download Neovim for itself (into `~/.local/share/vvim/nvim`), or install 0.10 or newer from
+[its releases](https://github.com/neovim/neovim/releases).
+
 **From source:**
 
 ```sh

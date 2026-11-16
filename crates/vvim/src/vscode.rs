@@ -90,7 +90,7 @@ fn read_json(path: &Path) -> Option<Value> {
 
 /// `#rgb`, `#rrggbb` or `#rrggbbaa` → `#rrggbb`.
 fn hex(v: &Value) -> Option<String> {
-    let h = v.as_str()?.strip_prefix('#')?;
+    let h = v.as_str()?.strip_prefix('#').filter(|h| h.chars().all(|c| c.is_ascii_hexdigit()))?;
     let full = match h.len() {
         3 => h.chars().flat_map(|c| [c, c]).collect(),
         6 | 8 => h[..6].to_string(),
@@ -217,6 +217,12 @@ pub fn import(dirs: &[PathBuf], user_snippets: &[PathBuf], config: &Path) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colours_that_are_not_hex_are_skipped() {
+        assert_eq!(super::hex(&serde_json::json!("#aaaaa€")), None);
+        assert_eq!(super::hex(&serde_json::json!("#AbC")), Some("#aabbcc".into()));
+    }
+
     use super::*;
 
     #[test]

@@ -232,7 +232,7 @@ pub fn missing_module(output: &str) -> Option<String> {
 }
 
 /// What to do about a missing `module` for `python`: pip in a virtualenv or a
-/// mise/pyenv Python, pacman for the distro's (`/usr`).
+/// mise/pyenv Python, the package manager for the distro's (`/usr`).
 pub fn install_hint(module: &str, python: &Path) -> String {
     let resolved = if python.is_absolute() { Some(python.to_path_buf()) } else { which(&python.to_string_lossy()) };
     match resolved.filter(|p| !p.starts_with("/usr")) {
@@ -241,7 +241,7 @@ pub fn install_hint(module: &str, python: &Path) -> String {
             let place = env.map_or_else(|| format!("for {}", p.display()), |e| format!("in {}", e.display()));
             format!("Python can't find the module '{module}'. Install it {place}: {} -m pip install {module}", p.display())
         }
-        None => format!("Python can't find the module '{module}'. Install it with: sudo pacman -S python-{module} (or pip install {module} in a .venv)"),
+        None => format!("Python can't find the module '{module}'. Install it with: {} (or pip install {module} in a .venv)", crate::run::install(&[&format!("python-{module}")])),
     }
 }
 
@@ -347,6 +347,6 @@ mod tests {
         assert_eq!(missing_module("No module named 'scipy.stats'").as_deref(), Some("scipy"));
         assert_eq!(missing_module("all fine"), None);
         assert!(install_hint("numpy", Path::new("/w/.venv/bin/python")).contains("/w/.venv/bin/python -m pip install numpy"));
-        assert!(install_hint("numpy", Path::new("/usr/bin/python3")).contains("pacman -S python-numpy"));
+        assert!(install_hint("numpy", Path::new("/usr/bin/python3")).contains("-numpy (or pip"));
     }
 }

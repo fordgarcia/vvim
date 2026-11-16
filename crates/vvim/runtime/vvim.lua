@@ -105,11 +105,304 @@ function M.notify(...)
   notify(...)
 end
 
+-- What a page's window turns off; `page_close` gives the window the user's values back.
+local page_options = { number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0", statuscolumn = "", cursorline = false, list = false }
+
+local function tiles(tab)
+  return vim.tbl_filter(function(w) return vim.api.nvim_win_get_config(w).relative == "" end, vim.api.nvim_tabpage_list_wins(tab))
+end
+
+--- The vrex rice's pages (settings, pickers) live in a tile of their own: a scratch
+--- buffer `vvim://<kind>` that VVIM draws over. It takes the current tile when that is an
+--- empty one, else a split beside it. Returns the window, its buffer, and the window to go
+--- back to (-1: the page took that one). VVIM hears `page_closed` when the tile goes.
+-- The current tile shows nothing (the welcome): a page or a restored tile takes it.
+local function empty_here()
+  local cur = vim.api.nvim_get_current_buf()
+  return vim.api.nvim_buf_get_name(cur) == "" and not vim.bo[cur].modified and vim.bo[cur].buftype == ""
+    and vim.api.nvim_buf_line_count(cur) == 1 and vim.api.nvim_buf_get_lines(cur, 0, 1, false)[1] == ""
+end
+
+function M.page_open(kind)
+  local origin = vim.api.nvim_get_current_win()
+  local empty = empty_here()
+  local buf = vim.api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].filetype = "vvimpage"
+  pcall(vim.api.nvim_buf_set_name, buf, "vvim://" .. kind)
+  if not empty then
+    vim.cmd("rightbelow vsplit")
+  end
+  vim.api.nvim_win_set_buf(0, buf)
+  local win = vim.api.nvim_get_current_win()
+  for opt, v in pairs(page_options) do
+    vim.api.nvim_set_option_value(opt, v, { scope = "local", win = win })
+  end
+  vim.api.nvim_create_autocmd("BufWipeout", { buffer = buf, once = true, callback = function()
+    notify("page_closed", buf)
+  end })
+  return { win, buf, empty and -1 or origin }
+end
+
+--- Closes a page's tile (the last tile of its workspace becomes empty instead) and goes
+--- back to `origin` when it is still there.
+function M.page_close(win, origin)
+  if vim.api.nvim_win_is_valid(win) then
+    if #tiles(vim.api.nvim_win_get_tabpage(win)) > 1 then
+      vim.api.nvim_win_close(win, true)
+    else
+      -- A new buffer copies the window's local options: the user's (global) ones first,
+      -- or the file opened next in this tile has no line numbers.
+      for opt in pairs(page_options) do
+        vim.api.nvim_set_option_value(opt, vim.api.nvim_get_option_value(opt, { scope = "global" }), { scope = "local", win = win })
+      end
+      vim.api.nvim_win_call(win, function() vim.cmd.enew() end)
+    end
+  end
+  if origin > 0 and vim.api.nvim_win_is_valid(origin) then
+    vim.api.nvim_set_current_win(origin)
+  elseif origin == -1 and vim.api.nvim_win_is_valid(win) then
+    -- The page had taken this tile: it is the one to go back to.
+    vim.api.nvim_set_current_win(win)
+  end
+end
+
+-- Hover info (`editor.hover`): VVIM sends mouse moves (`<MouseMove>`); resting on a name
+-- shows the language server's hover at the mouse. Alt+I shows it at the cursor.
+local hover = { at = nil, win = nil, timer = nil }
+
+local function hover_close()
+  if hover.win and vim.api.nvim_win_is_valid(hover.win) then
+    pcall(vim.api.nvim_win_close, hover.win, true)
+  end
+  hover.win = nil
+end
+
+local function hover_show()
+  local p = vim.fn.getmousepos()
+  if p.winid == 0 or p.line == 0 or vim.api.nvim_win_get_config(p.winid).relative ~= "" then
+    return
+  end
+  local buf = vim.api.nvim_win_get_buf(p.winid)
+  local client = vim.lsp.get_clients({ bufnr = buf, method = "textDocument/hover" })[1]
+  local line = vim.api.nvim_buf_get_lines(buf, p.line - 1, p.line, false)[1] or ""
+  local col = p.column - 1
+  if not client or not line:sub(col + 1, col + 1):match("[%w_]") then
+    return
+  end
+  local enc = client.offset_encoding or "utf-16"
+  -- Neovim 0.11 takes the encoding; 0.10 returns UTF-32 and UTF-16 indexes.
+  local ok, char = pcall(vim.str_utfindex, line, enc, col)
+  if not ok or type(char) ~= "number" then
+    local u32, u16 = vim.str_utfindex(line, col)
+    char = enc == "utf-8" and col or enc == "utf-32" and u32 or u16
+  end
+  local at = hover.at
+  local params = { textDocument = vim.lsp.util.make_text_document_params(buf), position = { line = p.line - 1, character = char } }
+  vim.lsp.buf_request(buf, "textDocument/hover", params, function(err, result)
+    -- The mouse went elsewhere while the server answered.
+    if err or not result or not result.contents or hover.at ~= at then
+      return
+    end
+    local lines = vim.lsp.util.convert_input_to_markdown_lines(result.contents)
+    if #lines == 0 or (#lines == 1 and lines[1] == "") then
+      return
+    end
+    hover_close()
+    local _, win = vim.lsp.util.open_floating_preview(lines, "markdown", { relative = "mouse", focusable = false, border = "rounded", max_width = 80, max_height = 20, close_events = { "CursorMoved", "InsertCharPre", "BufLeave" } })
+    hover.win = win
+  end)
+end
+
+function M.hover_move()
+  local p = vim.fn.getmousepos()
+  if hover.win and p.winid == hover.win then
+    return
+  end
+  local at = p.winid .. ":" .. p.line .. ":" .. p.column
+  if at == hover.at then
+    return
+  end
+  hover.at = at
+  hover_close()
+  hover.timer = hover.timer or vim.uv.new_timer()
+  hover.timer:stop()
+  hover.timer:start(500, 0, vim.schedule_wrap(hover_show))
+end
+
+vim.o.mousemoveevent = true
+vim.keymap.set({ "n", "i", "v" }, "<MouseMove>", M.hover_move, { desc = "vvim: hover info" })
+
+--- Agent mode: runs `cmd` in a terminal tile (the current tile when it is empty, else a
+--- split). Returns its window and tabpage; VVIM hears `agent_closed` when the window goes.
+function M.agent_open(cmd, here, dir)
+  -- An empty tile of this workspace (the welcome) takes the agent.
+  for _, w in ipairs(tiles(0)) do
+    if not here and vim.api.nvim_win_call(w, empty_here) then
+      vim.api.nvim_set_current_win(w)
+      here = true
+    end
+  end
+  if not here then
+    vim.cmd("topleft vsplit")
+    vim.cmd.enew()
+  end
+  vim.fn.jobstart(cmd, { term = true, cwd = dir })
+  vim.cmd.startinsert()
+  local win = vim.api.nvim_get_current_win()
+  local buf = vim.api.nvim_get_current_buf()
+  vim.b[buf].vvim_agent = true
+  -- Its window closed, or (the workspace's last tile, emptied by Alt+W) the window shows
+  -- another buffer: either way the agent ends.
+  vim.api.nvim_create_autocmd("BufWinLeave", { buffer = buf, once = true, callback = function()
+    notify("agent_closed", win)
+    -- A hidden terminal keeps running, and the agent would go on editing unseen: its
+    -- buffer goes too, which stops it (not from inside the autocmd itself).
+    vim.schedule(function()
+      if vim.api.nvim_buf_is_valid(buf) then
+        pcall(vim.api.nvim_buf_delete, buf, { force = true })
+      end
+    end)
+  end })
+  return { win, vim.api.nvim_get_current_tabpage() }
+end
+
+--- Ends the agent at `win`: its tile closes, or (the workspace's last) shows an empty buffer;
+--- either way its buffer leaves the window, which stops it (`agent_open`).
+function M.agent_end(win)
+  if not vim.api.nvim_win_is_valid(win) then
+    return
+  end
+  if #tiles(vim.api.nvim_win_get_tabpage(win)) > 1 then
+    vim.api.nvim_win_close(win, true)
+  else
+    vim.api.nvim_win_call(win, function() vim.cmd.enew() end)
+  end
+end
+
+--- The wheel over an agent's tile: the tile focused in terminal mode, where Neovim passes the
+--- wheel to the agent. Sent from here because nvim_input_mouse over RPC is handled on arrival,
+--- before this call runs, so it would still meet Normal mode.
+function M.agent_wheel(win, dir, n, grid, row, col)
+  if vim.api.nvim_win_is_valid(win) then
+    vim.api.nvim_set_current_win(win)
+    -- <C-\><C-N> first: harmless in any mode, and no "i" reaches the agent.
+    vim.api.nvim_input("<C-\\><C-N>i")
+  end
+  for _ = 1, n do
+    vim.api.nvim_input_mouse("wheel", dir, "", grid, row, col)
+  end
+end
+
+--- Shows `path` in the agent's live tile (made on the agent's right when `live` is gone),
+--- reloaded from the disk unless the user changed it there. The focus stays where it is.
+--- Returns the live window.
+function M.agent_show(agent, live, path)
+  if not vim.api.nvim_win_is_valid(live) then
+    if not vim.api.nvim_win_is_valid(agent) then
+      return -1
+    end
+    live = vim.api.nvim_open_win(vim.fn.bufadd(path), false, { split = "right", win = agent })
+  end
+  vim.api.nvim_win_call(live, function()
+    pcall(vim.cmd.edit, vim.fn.fnameescape(path))
+    if not vim.bo.modified then
+      pcall(vim.cmd, "silent edit!")
+    end
+  end)
+  return live
+end
+
+--- Closes the agent's live tile, unless it is the workspace's last or the user is in it.
+function M.agent_hide(live)
+  if vim.api.nvim_win_is_valid(live) and live ~= vim.api.nvim_get_current_win() and #tiles(vim.api.nvim_win_get_tabpage(live)) > 1 then
+    pcall(vim.api.nvim_win_close, live, false)
+  end
+end
+
+--- Minimize: the tile goes (the workspace's last one shows the welcome instead) and its
+--- buffer stays, hidden, until `restore` or `close_hidden`. Returns the buffer.
+function M.minimize(win)
+  local buf = vim.api.nvim_win_get_buf(win)
+  vim.b[buf].vvim_bufhidden = vim.bo[buf].bufhidden
+  vim.bo[buf].bufhidden = "hide"
+  if #tiles(vim.api.nvim_win_get_tabpage(win)) > 1 then
+    vim.api.nvim_win_close(win, true)
+  else
+    vim.api.nvim_win_call(win, function() vim.cmd.enew() end)
+  end
+  return buf
+end
+
+--- A minimized buffer back in a tile (the current one when it is empty, else a split
+--- beside it); its window, or -1 when the buffer is gone.
+function M.restore(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return -1
+  end
+  if not empty_here() then
+    vim.cmd("rightbelow vsplit")
+  end
+  vim.api.nvim_win_set_buf(0, buf)
+  vim.bo[buf].bufhidden = vim.b[buf].vvim_bufhidden or ""
+  return vim.api.nvim_get_current_win()
+end
+
+--- Closes a minimized buffer: false (and nothing done) when it has unsaved changes.
+function M.close_hidden(buf)
+  if not vim.api.nvim_buf_is_valid(buf) then
+    return true
+  end
+  if vim.bo[buf].modified then
+    return false
+  end
+  return (pcall(vim.api.nvim_buf_delete, buf, { force = vim.bo[buf].buftype == "terminal" }))
+end
+
+--- Several folders per workspace (Alt+Shift+D): the tabpage's first folder is Neovim's
+--- (`:tcd`), the others are listed in `vim.t.vvim_folders`.
+function M.add_folder(path)
+  local folders = vim.t.vvim_folders or {}
+  if vim.t.vvim_nofolder then
+    vim.cmd.tcd(vim.fn.fnameescape(path))
+    vim.t.vvim_nofolder = nil
+  elseif path ~= vim.fn.getcwd() and not vim.tbl_contains(folders, path) then
+    table.insert(folders, path)
+  end
+  vim.t.vvim_folders = folders
+  M.report_state()
+end
+
+--- Removes a folder from the workspace. The first one's place goes to the next; without
+--- folders the workspace is folderless.
+function M.remove_folder(path)
+  local folders = vim.tbl_filter(function(f) return f ~= path end, vim.t.vvim_folders or {})
+  if path == vim.fn.getcwd() then
+    if #folders > 0 then
+      vim.cmd.tcd(vim.fn.fnameescape(table.remove(folders, 1)))
+    else
+      vim.t.vvim_nofolder = true
+    end
+  end
+  vim.t.vvim_folders = folders
+  M.report_state()
+end
+
 --- Modified files for VVIM's unsaved popup: buffer, name, lines added / removed vs the disk.
-function M.unsaved()
+--- Each with the tabpage showing it (`tab`, 0 when no tile shows it). With `only_tab`,
+--- just the buffers shown in that tabpage's tiles.
+function M.unsaved(only_tab)
+  local shown = {}
+  for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+    for _, w in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+      local b = vim.api.nvim_win_get_buf(w)
+      shown[b] = shown[b] or tab
+    end
+  end
   local out = {}
   for _, b in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.bo[b].modified and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
+    local here = not only_tab or vim.tbl_contains(vim.tbl_map(vim.api.nvim_win_get_buf, vim.api.nvim_tabpage_list_wins(only_tab)), b)
+    if here and vim.bo[b].modified and vim.bo[b].buflisted and vim.bo[b].buftype == "" then
       local name = vim.api.nvim_buf_get_name(b)
       local now = vim.api.nvim_buf_get_lines(b, 0, -1, false)
       local added, removed = #now, 0
@@ -121,20 +414,51 @@ function M.unsaved()
           removed, added = removed + h[2], added + h[4]
         end
       end
-      table.insert(out, { buf = b, name = name, added = added, removed = removed })
+      table.insert(out, { buf = b, name = name, added = added, removed = removed, tab = shown[b] or 0 })
     end
   end
   return out
 end
 
 --- Writes every modified file; returns those still unsaved (no name, or the write failed).
-function M.save_all()
-  for _, f in ipairs(M.unsaved()) do
+function M.save_all(only_tab)
+  for _, f in ipairs(M.unsaved(only_tab)) do
     pcall(vim.api.nvim_buf_call, f.buf, function()
       vim.cmd("silent write")
     end)
   end
-  return M.unsaved()
+  return M.unsaved(only_tab)
+end
+
+--- Drops the unsaved changes of the files shown in `tab` (a mode is taking it over).
+function M.discard(tab)
+  for _, f in ipairs(M.unsaved(tab)) do
+    pcall(vim.api.nvim_buf_call, f.buf, function()
+      vim.cmd("silent edit!")
+    end)
+  end
+end
+
+--- A mode takes the workspace over: one empty tile, no folders. Returns the terminals it
+--- hid (their programs go on; VVIM lists them as minimized), agents' aside.
+function M.clear_workspace(tab)
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return {}
+  end
+  local terminals = {}
+  for _, w in ipairs(tiles(tab)) do
+    local b = vim.api.nvim_win_get_buf(w)
+    if vim.bo[b].buftype == "terminal" and not vim.b[b].vvim_agent and not vim.tbl_contains(terminals, b) then
+      table.insert(terminals, b)
+    end
+  end
+  vim.api.nvim_set_current_tabpage(tab)
+  vim.cmd("silent! only!")
+  vim.cmd.enew()
+  vim.t.vvim_folders = {}
+  vim.t.vvim_nofolder = true
+  M.report_state()
+  return terminals
 end
 
 -- File operations for the tree's menu. Names come through vim.ui.input, so prompt
@@ -374,7 +698,7 @@ local function report_state()
       table.insert(wins, e)
     end
   end
-  notify("state", { tab = vim.api.nvim_get_current_tabpage(), tabs = tabs, win = vim.api.nvim_get_current_win(), wins = wins, cwd = vim.fn.getcwd(), nofolder = vim.t.vvim_nofolder == true })
+  notify("state", { tab = vim.api.nvim_get_current_tabpage(), tabs = tabs, win = vim.api.nvim_get_current_win(), wins = wins, cwd = vim.fn.getcwd(), nofolder = vim.t.vvim_nofolder == true, folders = vim.t.vvim_folders or {} })
 end
 --- Sends the state report soon (the notebook calls it when its kernel or cell changes).
 function M.report_state()

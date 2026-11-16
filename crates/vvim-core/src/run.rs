@@ -36,7 +36,7 @@ const BUILT_IN: &[Runner] = &[
 ];
 
 /// The Arch package that provides `program` (the distro is Arch-first).
-pub fn package_for(program: &str) -> &str {
+fn package_for(program: &str) -> &str {
     match program {
         "python3" => "python",
         "node" => "nodejs",
@@ -45,6 +45,35 @@ pub fn package_for(program: &str) -> &str {
         "java" => "jdk-openjdk",
         other => other,
     }
+}
+
+/// The command that installs `items` (programs or Arch package names) with this
+/// system's package manager: pacman, or apt with Debian's names on Debian and Ubuntu.
+pub fn install(items: &[&str]) -> String {
+    install_with(!on_path("pacman") && on_path("apt-get"), items)
+}
+
+fn install_with(apt: bool, items: &[&str]) -> String {
+    let arch = items.iter().map(|i| package_for(i));
+    if !apt {
+        return format!("sudo pacman -S --needed {}", arch.collect::<Vec<_>>().join(" "));
+    }
+    // shortcut: names mapped by rule for the packages VVIM suggests, add one when a hint names a new one.
+    let debian: Vec<String> = arch
+        .map(|p| match p {
+            "python" => "python3".into(),
+            "jdk-openjdk" => "default-jdk".into(),
+            "go" => "golang-go".into(),
+            "lua" => "lua5.4".into(),
+            "webkitgtk-6.0" => "libwebkitgtk-6.0-4".into(),
+            _ => match (p.strip_prefix("python-"), p.strip_prefix("gst-")) {
+                (Some(module), _) => format!("python3-{}", module.replace('_', "-")),
+                (_, Some(gst)) => format!("gstreamer1.0-{gst}"),
+                _ => p.into(),
+            },
+        })
+        .collect();
+    format!("sudo apt install {}", debian.join(" "))
 }
 
 fn fill(part: &str, file: &Path, out: &Path) -> String {
@@ -80,7 +109,7 @@ pub fn cargo_root(from: &Path, stop: Option<&Path>) -> Option<PathBuf> {
 pub fn plan(file: Option<&Path>, folder: Option<&Path>, runners: &BTreeMap<String, String>, out_dir: &Path, found: impl Fn(&str) -> bool) -> Result<Plan, String> {
     let cargo = |root: PathBuf| -> Result<Plan, String> {
         if !found("cargo") {
-            return Err(format!("cargo is not installed. Install it with: sudo pacman -S {}", package_for("cargo")));
+            return Err(format!("cargo is not installed. Install it with: {}", install(&["cargo"])));
         }
         Ok(Plan { label: "cargo run".into(), steps: vec![vec!["cargo".into(), "run".into()]], cwd: root, env: Vec::new() })
     };
@@ -121,7 +150,7 @@ pub fn plan(file: Option<&Path>, folder: Option<&Path>, runners: &BTreeMap<Strin
         .then(|| crate::python::chosen(&dir).or_else(|| crate::python::venvs(&dir, folder, std::env::var_os("VIRTUAL_ENV").map(PathBuf::from).as_deref(), std::env::var_os("HOME").map(PathBuf::from).as_deref()).into_iter().next()))
         .flatten();
     if venv.is_none() && !found(program) {
-        return Err(format!("{program} is not installed. Install it with: sudo pacman -S {}", package_for(program)));
+        return Err(format!("{program} is not installed. Install it with: {}", install(&[program])));
     }
     let mut steps: Vec<Vec<String>> = steps.iter().map(|step| step.iter().map(|part| fill(part, file, &out)).collect()).collect();
     if let Some(python) = venv {
@@ -136,10 +165,10 @@ fn java_build(build: &crate::java::Build, file: &Path, out_dir: &Path, found: im
     let program = build.program();
     if !program.contains('/') && !found(&program) {
         let package = if program == "mvn" { "maven" } else { "gradle" };
-        return Err(format!("{program} is not installed (this is a {package} project). Install it with: sudo pacman -S {package}"));
+        return Err(format!("{program} is not installed (this is a {package} project). Install it with: {}", install(&[package])));
     }
     if !found("java") {
-        return Err(format!("java is not installed. Install it with: sudo pacman -S {}", package_for("java")));
+        return Err(format!("java is not installed. Install it with: {}", install(&["java"])));
     }
     let stem = file.file_stem().map_or_else(String::new, |s| s.to_string_lossy().into_owned());
     let classpath_file = out_dir.join(format!("{stem}-classpath"));
@@ -253,10 +282,16 @@ mod tests {
     }
 
     #[test]
+    fn install_hints_use_pacman_or_debian_names() {
+        assert_eq!(install_with(false, &["node", "python-debugpy"]), "sudo pacman -S --needed nodejs python-debugpy");
+        assert_eq!(install_with(true, &["java", "python3", "python-jupyter_client", "webkitgtk-6.0", "gst-libav", "gdb"]), "sudo apt install default-jdk python3 python3-jupyter-client libwebkitgtk-6.0-4 gstreamer1.0-libav gdb");
+    }
+
+    #[test]
     fn missing_tools_and_unknown_files_explain_themselves() {
         let none = |_: &str| false;
         let e = plan(Some(Path::new("/w/a.js")), None, &BTreeMap::new(), Path::new("/o"), none).unwrap_err();
-        assert!(e.contains("node is not installed") && e.contains("pacman -S nodejs"), "{e}");
+        assert!(e.contains("node is not installed") && e.contains(" nodejs"), "{e}");
         assert!(plan(Some(Path::new("/w/a.xyz")), None, &BTreeMap::new(), Path::new("/o"), all).unwrap_err().contains("No runner for .xyz"));
         assert!(plan(None, None, &BTreeMap::new(), Path::new("/o"), all).unwrap_err().contains("focus a file"));
     }

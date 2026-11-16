@@ -19,11 +19,39 @@ pub struct Row {
     /// For each level down to this row: whether that ancestor (and last, this row) is
     /// the last of its siblings; draws `│ ` / `  ` and `├ ` / `└ `.
     pub lasts: Vec<bool>,
+    pub kind: Kind,
+}
+
+/// What a row is: a file or folder, one of the workspace's folders (a collapsible parent),
+/// or an `Item` (a page or a minimized tile) listed at the folders' level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Entry,
+    Root,
+    Item(usize),
+}
+
+/// A row after the folders: a page (settings, find file…) or a minimized tile.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub label: String,
+    /// `settings`, `picker`, `terminal`, `file` (then `path` gives its icon).
+    pub icon: &'static str,
+    pub path: Option<PathBuf>,
+    pub minimized: bool,
 }
 
 #[derive(Default)]
 pub struct Tree {
+    /// The workspace's first folder (Neovim's), then the ones added (Alt+Shift+D).
     pub root: PathBuf,
+    pub extra: Vec<PathBuf>,
+    /// Folders (roots) folded shut.
+    collapsed: HashSet<PathBuf>,
+    /// Agent mode: a root's row names its agent instead of the folder.
+    /// shortcut: keyed by folder, so two agents in one folder share a row's label and fold, until that is seen used.
+    pub labels: HashMap<PathBuf, String>,
+    pub items: Vec<Item>,
     expanded: HashSet<PathBuf>,
     pub rows: Vec<Row>,
     pub selected: usize,
@@ -61,6 +89,7 @@ impl Tree {
         if self.root != root {
             self.root = root.to_path_buf();
             self.expanded.clear();
+            self.collapsed.clear();
             self.selected = 0;
             self.top = 0;
             self.git.clear();
@@ -68,11 +97,30 @@ impl Tree {
         }
     }
 
+    /// Every folder of the workspace, the first one first.
+    pub fn roots(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.root).filter(|r| !r.as_os_str().is_empty()).chain(&self.extra)
+    }
+
+    /// The folder (root) `path` is in: the deepest one, as roots can nest.
+    pub fn root_of(&self, path: &Path) -> Option<&PathBuf> {
+        self.roots().filter(|r| path.starts_with(r)).max_by_key(|r| r.components().count())
+    }
+
     pub fn rebuild(&mut self) {
         let selected = self.rows.get(self.selected).map(|r| r.path.clone());
         self.rows.clear();
-        let root = self.root.clone();
-        self.walk(&root, &mut Vec::new());
+        let roots: Vec<PathBuf> = self.roots().cloned().collect();
+        for root in roots {
+            let open = !self.collapsed.contains(&root);
+            self.rows.push(Row { path: root.clone(), dir: true, open, lasts: Vec::new(), kind: Kind::Root });
+            if open {
+                self.walk(&root, &mut Vec::new());
+            }
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            self.rows.push(Row { path: item.path.clone().unwrap_or_default(), dir: false, open: false, lasts: Vec::new(), kind: Kind::Item(i) });
+        }
         self.selected = selected.and_then(|p| self.rows.iter().position(|r| r.path == p)).unwrap_or(0).min(self.rows.len().saturating_sub(1));
     }
 
@@ -82,7 +130,7 @@ impl Tree {
         for (i, (path, is_dir)) in entries.into_iter().enumerate() {
             lasts.push(i + 1 == n);
             let open = is_dir && self.expanded.contains(&path);
-            self.rows.push(Row { path: path.clone(), dir: is_dir, open, lasts: lasts.clone() });
+            self.rows.push(Row { path: path.clone(), dir: is_dir, open, lasts: lasts.clone(), kind: Kind::Entry });
             if open {
                 self.walk(&path, lasts);
             }
@@ -104,8 +152,9 @@ impl Tree {
     pub fn toggle(&mut self, i: usize) {
         let Some(row) = self.rows.get(i).filter(|r| r.dir) else { return };
         let path = row.path.clone();
-        if !self.expanded.remove(&path) {
-            self.expanded.insert(path);
+        let set = if row.kind == Kind::Root { &mut self.collapsed } else { &mut self.expanded };
+        if !set.remove(&path) {
+            set.insert(path);
         }
         self.selected = i;
         self.rebuild();
@@ -134,6 +183,26 @@ impl Tree {
             self.top = self.selected;
         } else if visible > 0 && self.selected >= self.top + visible {
             self.top = self.selected + 1 - visible;
+        }
+    }
+
+    /// Agent mode's roots: the instances' folders with their agents' names.
+    pub fn set_agents(&mut self, roots: Vec<(PathBuf, String)>) {
+        let extra: Vec<PathBuf> = roots.iter().map(|(f, _)| f.clone()).collect();
+        let labels: HashMap<PathBuf, String> = roots.into_iter().collect();
+        if !self.root.as_os_str().is_empty() || self.extra != extra || self.labels != labels {
+            self.root = PathBuf::new();
+            self.extra = extra;
+            self.labels = labels;
+            self.rebuild();
+        }
+    }
+
+    /// Sets the rows after the folders (pages, minimized tiles); rebuilds when they changed.
+    pub fn set_items(&mut self, items: Vec<Item>) {
+        if self.items != items {
+            self.items = items;
+            self.rebuild();
         }
     }
 
@@ -200,10 +269,12 @@ pub enum Button {
 pub enum Hit {
     Row(usize),
     Button(Button),
+    /// The × a folder or item row shows while hovered.
+    Close(usize),
 }
 
 pub fn ui_font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px("tree.font_size")));
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.ui_family(), s.ui_px("tree.font_size")));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -215,10 +286,12 @@ pub fn visible_rows(s: &Settings, r: Rect) -> usize {
     ((r.h - s.num("tree.header_height")) / s.num("tree.row_height")).max(0.0) as usize
 }
 
-/// Design 004 §9: header (folder name + four buttons), then rows. Returns click targets.
-pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> Vec<(Rect, Hit)> {
+/// Design 004 §9: header (folder name + four buttons), then rows: each folder of the
+/// workspace (a parent that folds), then pages and minimized tiles. A folder or item row
+/// shows its × while the pointer (`hover`) is on it. Returns click targets.
+pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focused: bool, hover: Option<(f64, f64)>) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    rgb(cr, s.color("colors.bg"));
+    rgb(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     cr.rectangle(r.x, r.y, r.w, r.h);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);
@@ -233,16 +306,16 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> 
         pangocairo::functions::show_layout(cr, layout);
         w as f64
     };
-    let name = tree.root.file_name().map_or_else(|| tree.root.display().to_string(), |n| n.to_string_lossy().into_owned());
     let _ = cr.save();
     cr.rectangle(r.x, r.y, r.w - 4.0 * 28.0 - 12.0, header);
     cr.clip();
-    text(&layout, &bold, &name, s.color("colors.fg"), r.x + 16.0, r.y, header);
+    text(&layout, &bold, title, s.color("colors.fg"), r.x + 16.0, r.y, header);
     let _ = cr.restore();
     let buttons = [Button::NewFile, Button::NewFolder, Button::Refresh, Button::CollapseAll];
     for (i, b) in buttons.into_iter().enumerate() {
         let br = Rect { x: r.x + r.w - 12.0 - (4 - i) as f64 * 28.0, y: r.y + (header - 28.0) / 2.0, w: 28.0, h: 28.0 };
-        button_icon(cr, b, br, s.color("colors.bar_text"));
+        // Design 002 §6: the header's icons muted.
+        button_icon(cr, b, br, s.color(if crate::chrome::vrex(s) { "colors.name_tag" } else { "colors.bar_text" }));
         hits.push((br, Hit::Button(b)));
     }
 
@@ -253,15 +326,66 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> 
         let rr = Rect { x: r.x + 8.0, y, w: r.w - 16.0, h: row_h };
         let selected = n == tree.selected;
         if selected {
-            rgb(cr, s.color(if focused { "colors.select" } else { "colors.tree_select_idle" }));
-            cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-            let _ = cr.fill();
+            crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color(if focused { "colors.select" } else { "colors.tree_select_idle" }), None);
         }
         let mut x = rr.x + 4.0;
-        if s.flag("tree.guides") {
-            x += text(&layout, &font, &Tree::guides(row), s.color("colors.tree_guide"), x, y, row_h);
-        }
         let size = s.num("tree.icon_size");
+        let hovered = hover.is_some_and(|(hx, hy)| hx >= rr.x && hx < rr.x + rr.w && hy >= rr.y && hy < rr.y + rr.h);
+        if row.kind != Kind::Entry {
+            let (label, colour) = match row.kind {
+                Kind::Item(i) => {
+                    let item = &tree.items[i];
+                    let at = Rect { x, y: y + (row_h - 16.0) / 2.0, w: 16.0, h: 16.0 };
+                    match (item.icon, &item.path) {
+                        ("settings" | "picker", _) => crate::chrome::page_icon(cr, at, item.icon == "settings", s.color("colors.mode_visual")),
+                        ("terminal", _) => {
+                            text(&layout, &font, ">_", s.color("colors.name_tag"), x, y, row_h);
+                        }
+                        (_, Some(path)) => crate::chrome::scaled(cr, size / 16.0, (x, y + row_h / 2.0), || icon(cr, s, path, false, false, x, y + row_h / 2.0)),
+                        _ => {}
+                    }
+                    // A minimized tile's name is muted until it comes back.
+                    (item.label.clone(), s.color(if item.minimized { "colors.name_tag" } else { "colors.fg" }))
+                }
+                _ => {
+                    // A folder of the workspace (or an agent instance): its chevron, then its icon.
+                    x += text(&layout, &font, if row.open { "▾" } else { "▸" }, s.color("colors.name_tag"), x, y, row_h) + 4.0;
+                    let folder = row.path.file_name().map_or_else(|| row.path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    match tree.labels.get(&row.path) {
+                        Some(agent) => {
+                            text(&layout, &bold, "✳", s.color("colors.mode_insert"), x + 1.0, y, row_h);
+                            (format!("{agent} · {folder}"), s.color("colors.fg"))
+                        }
+                        None => {
+                            crate::chrome::scaled(cr, size / 16.0, (x, y + row_h / 2.0), || icon(cr, s, &row.path, true, row.open, x, y + row_h / 2.0));
+                            (folder, s.color("colors.fg"))
+                        }
+                    }
+                }
+            };
+            x += size + 8.0;
+            let _ = cr.save();
+            cr.rectangle(x, y, (rr.x + rr.w - 28.0 - x).max(0.0), row_h);
+            cr.clip();
+            text(&layout, &bold, &label, colour, x, y, row_h);
+            let _ = cr.restore();
+            hits.push((rr, Hit::Row(n)));
+            if hovered {
+                let close = Rect { x: rr.x + rr.w - 24.0, y: y + (row_h - 20.0) / 2.0, w: 20.0, h: 20.0 };
+                crate::chrome::icon(cr, "close", close, s.color("colors.name_tag"));
+                hits.push((close, Hit::Close(n)));
+            }
+            continue;
+        }
+        // Guides off keeps their room, so children stay indented under their folder.
+        let guides = Tree::guides(row);
+        if s.flag("tree.guides") {
+            x += text(&layout, &font, &guides, s.color("colors.tree_guide"), x, y, row_h);
+        } else {
+            layout.set_font_description(Some(&font));
+            layout.set_text(&guides);
+            x += layout.pixel_size().0 as f64;
+        }
         crate::chrome::scaled(cr, size / 16.0, (x, y + row_h / 2.0), || icon(cr, s, &row.path, row.dir, row.open, x, y + row_h / 2.0));
         x += size + 8.0;
         let label = row.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
@@ -287,41 +411,13 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, focused: bool) -> 
 }
 
 fn button_icon(cr: &Context, b: Button, r: Rect, ink: u32) {
-    let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-    rgb(cr, ink);
-    cr.set_line_width(1.6);
-    match b {
-        Button::NewFile | Button::NewFolder => {
-            if b == Button::NewFile {
-                cr.rectangle(cx - 5.0, cy - 7.0, 10.0, 14.0);
-            } else {
-                cr.rectangle(cx - 7.0, cy - 5.0, 14.0, 11.0);
-            }
-            cr.move_to(cx - 3.0, cy);
-            cr.line_to(cx + 3.0, cy);
-            cr.move_to(cx, cy - 3.0);
-            cr.line_to(cx, cy + 3.0);
-        }
-        Button::Refresh => {
-            cr.arc(cx, cy, 6.0, 0.3, 1.75 * PI);
-            cr.move_to(cx + 6.0, cy - 5.0);
-            cr.line_to(cx + 6.0, cy - 1.0);
-            cr.line_to(cx + 2.0, cy - 1.0);
-        }
-        Button::CollapseAll => {
-            for (x0, y0, x1, y1) in [(-6.0, 6.0, -1.0, 1.0), (6.0, -6.0, 1.0, -1.0)] {
-                cr.move_to(cx + x0, cy + y0);
-                cr.line_to(cx + x1, cy + y1);
-            }
-            cr.move_to(cx - 4.0, cy + 1.0);
-            cr.line_to(cx - 1.0, cy + 1.0);
-            cr.line_to(cx - 1.0, cy + 4.0);
-            cr.move_to(cx + 4.0, cy - 1.0);
-            cr.line_to(cx + 1.0, cy - 1.0);
-            cr.line_to(cx + 1.0, cy - 4.0);
-        }
-    }
-    let _ = cr.stroke();
+    let name = match b {
+        Button::NewFile => "new_file",
+        Button::NewFolder => "new_folder",
+        Button::Refresh => "reload",
+        Button::CollapseAll => "collapse",
+    };
+    crate::chrome::icon(cr, name, r, ink);
 }
 
 /// Design 004 §10: filled 16px icons on a 24-unit grid, marks in the fill's ink colour.
@@ -429,6 +525,24 @@ pub fn icon(cr: &Context, s: &Settings, path: &Path, dir: bool, open: bool, x: f
                 cr.arc(14.0, 10.0, 2.4, 0.0, 2.0 * PI);
                 let _ = cr.fill();
             }
+            // Design 002 §14: a page with a folded corner and two lines, in red-text.
+            "pdf" => {
+                rgb(cr, s.color("colors.error"));
+                cr.move_to(5.0, 2.0);
+                cr.line_to(15.0, 2.0);
+                cr.line_to(19.0, 6.0);
+                cr.line_to(19.0, 22.0);
+                cr.line_to(5.0, 22.0);
+                cr.close_path();
+                let _ = cr.fill();
+                rgb(cr, ink);
+                cr.set_line_width(1.6);
+                cr.move_to(8.0, 13.0);
+                cr.line_to(16.0, 13.0);
+                cr.move_to(8.0, 17.0);
+                cr.line_to(13.0, 17.0);
+                let _ = cr.stroke();
+            }
             _ => {
                 rgb(cr, s.color("colors.icon_file"));
                 cr.move_to(5.0, 2.0);
@@ -448,8 +562,9 @@ pub fn icon(cr: &Context, s: &Settings, path: &Path, dir: bool, open: bool, x: f
 mod tests {
     use super::*;
 
-    fn scratch() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("vvim-tree-{}", std::process::id()));
+    /// A folder of its own per test (they run in parallel).
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vvim-tree-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         for d in ["data", "exports", ".git", ".cache"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
@@ -462,22 +577,42 @@ mod tests {
 
     #[test]
     fn folders_first_git_hidden_and_guides() {
-        let dir = scratch();
+        let dir = scratch("guides");
         let mut t = Tree { show_hidden: true, ..Tree::default() };
         t.set_root(&dir);
-        let names: Vec<String> = t.rows.iter().map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        let names: Vec<String> = t.rows.iter().skip(1).map(|r| r.path.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(t.rows[0].kind, Kind::Root);
         assert_eq!(names, [".cache", "data", "exports", ".env", "b.py", "README.md"]);
-        t.toggle(1);
-        assert_eq!(t.rows[2].path, dir.join("data/set.csv"));
-        assert_eq!(Tree::guides(&t.rows[2]), "│ └ ");
+        t.toggle(2);
+        assert_eq!(t.rows[3].path, dir.join("data/set.csv"));
+        assert_eq!(Tree::guides(&t.rows[3]), "│ └ ");
         assert_eq!(Tree::guides(t.rows.last().unwrap()), "└ ");
         t.collapse();
-        assert_eq!(t.selected, 1, "h on a file goes to its folder");
+        assert_eq!(t.selected, 2, "h on a file goes to its folder");
         t.collapse();
-        assert_eq!(t.rows.len(), 6, "h on an open folder closes it");
+        assert_eq!(t.rows.len(), 7, "h on an open folder closes it");
+        t.collapse();
+        assert_eq!(t.selected, 0, "h on a top entry goes to its root");
+        t.collapse();
+        assert_eq!(t.rows.len(), 1, "h on a root folds it");
+        t.toggle(0);
         t.show_hidden = false;
         t.rebuild();
-        assert_eq!(t.rows.len(), 4);
+        assert_eq!(t.rows.len(), 5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn several_roots_then_items() {
+        let dir = scratch("roots");
+        let mut t = Tree::default();
+        t.set_root(&dir.join("data"));
+        t.extra = vec![dir.join("exports")];
+        t.set_items(vec![Item { label: "settings".into(), icon: "settings", path: None, minimized: false }]);
+        let kinds: Vec<Kind> = t.rows.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [Kind::Root, Kind::Entry, Kind::Root, Kind::Item(0)]);
+        assert_eq!(t.root_of(&dir.join("data/set.csv")), Some(&dir.join("data")));
+        assert_eq!(t.root_of(&dir.join("b.py")), None);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -494,7 +629,7 @@ mod tests {
 
     #[test]
     fn scrolling_keeps_the_selection_in_sight() {
-        let mut t = Tree { rows: (0..30).map(|i| Row { path: PathBuf::from(i.to_string()), dir: false, open: false, lasts: vec![false] }).collect(), ..Tree::default() };
+        let mut t = Tree { rows: (0..30).map(|i| Row { path: PathBuf::from(i.to_string()), dir: false, open: false, lasts: vec![false], kind: Kind::Entry }).collect(), ..Tree::default() };
         t.selected = 25;
         t.scroll_to_selected(10);
         assert_eq!(t.top, 16);

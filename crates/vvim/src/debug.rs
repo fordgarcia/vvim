@@ -504,9 +504,7 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
     for (i, fr) in d.frames.iter().enumerate().skip(top).take(fit) {
         let rr = Rect { x: stack.x + 4.0, y: stack.y + 12.0 + (i - top) as f64 * row, w: stack.w - 8.0, h: row };
         if i == d.frame {
-            rgb(cr, s.color("colors.select"));
-            cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-            let _ = cr.fill();
+            crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), None);
         }
         let file = fr.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned());
         crate::popup::clipped(cr, &layout, &f, &format!("{}  ·  {file}:{}", fr.name, fr.line), s.color("colors.fg"), rr.x + 10.0, (rr.y, rr.h), rr.w - 20.0);

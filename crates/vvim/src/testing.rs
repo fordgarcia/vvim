@@ -208,7 +208,7 @@ impl App {
             }
         };
         self.tests = Some(Tests { run, generation, dir, ids, from, tests: Vec::new(), results: HashMap::new(), status: None, started: Instant::now(), took: None, output: Vec::new(), selected: 0, top: 0, last_failure: None });
-        self.popup = Some(popup::Popup::Tests);
+        self.show(popup::Popup::Tests);
         self.area.queue_draw();
     }
 

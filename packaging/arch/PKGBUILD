@@ -4,7 +4,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=vvim
-pkgver=0.8.0alpha26
+pkgver=0.8.0alpha37
 pkgrel=1
 pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
 arch=('x86_64' 'aarch64')
@@ -13,6 +13,7 @@ license=('GPL-3.0-or-later')
 depends=('neovim>=0.10' 'gtk4' 'cairo' 'pango' 'glib2' 'gcc-libs' 'glibc' 'git')
 makedepends=('cargo')
 optdepends=('ttf-jetbrains-mono: the designed font (falls back to the default monospace)'
+            'inter-font: the frame font of the vrex rice (falls back to the default sans)'
             'tree-sitter-cli: syntax parsers beyond the ones Neovim ships'
             'curl: downloads the completion engine binary'
             'python-jupyter-client: run notebook (.ipynb) cells'

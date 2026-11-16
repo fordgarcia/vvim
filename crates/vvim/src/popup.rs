@@ -185,7 +185,7 @@ pub(crate) fn code_font(s: &Settings) -> pango::FontDescription {
 }
 
 pub(crate) fn font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.text("ui.font"), s.ui_px("popup.font_size")));
+    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.ui_family(), s.ui_px("popup.font_size")));
     if bold {
         f.set_weight(pango::Weight::Bold);
     }
@@ -253,9 +253,121 @@ pub(crate) struct Header<'a> {
     pub key: &'a str,
 }
 
+/// A popup in a vrex tile narrower than this drops its side columns.
+fn narrow(w: f64) -> bool {
+    IN_TILE.get() && w < 680.0
+}
+
+thread_local! {
+    /// vrex: the popup is drawing in its own tile, whose header and footer VVIM draws.
+    pub static IN_TILE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What that tile's header shows, from the popup's last draw: title, context, aside text, title colour.
+    pub static PAGE_HEAD: std::cell::RefCell<(String, String, String, u32)> = const { std::cell::RefCell::new((String::new(), String::new(), String::new(), 0)) };
+}
+
+/// The search prompt's character: design 002 uses `❯`.
+fn prompt(s: &Settings) -> &'static str {
+    if crate::chrome::vrex(s) { "❯" } else { ">" }
+}
+
+/// vrex (design 002 §11.2): a popup is a pane card over the tiles, with no backdrop and no
+/// key hints. Header: the tag as the title, context, the key text and ×; then a `❯`
+/// message row with the footer's notice (an item with no key), and a one-line footer.
+fn pane_shell(cr: &Context, s: &Settings, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
+    // Design 002 §1.5: no key hints; the version and words like "quit" stay.
+    let key = if head.key.starts_with("Alt+") || head.key.chars().count() == 1 { "" } else { head.key };
+    if IN_TILE.get() {
+        let mut title = head.tag.to_string();
+        for (t, _) in head.extra {
+            title.push_str(&format!("  {t}"));
+        }
+        PAGE_HEAD.set((title, head.context.to_string(), key.to_string(), head.tag_colour));
+        return Rect { x: r.x + 16.0, y: r.y + 14.0, w: (r.w - 32.0).max(0.0), h: (r.h - 28.0).max(0.0) };
+    }
+    let layout = pangocairo::functions::create_layout(cr);
+    let radius = s.num("rice.radius");
+    let (line, muted, fg2) = (s.color("colors.gap"), s.color("colors.name_tag"), s.color("colors.bar_text"));
+    let _ = cr.save();
+    crate::chrome::rounded(cr, r, radius);
+    cr.clip();
+    rgb(cr, s.color("colors.popup_bg"));
+    let _ = cr.paint();
+    rgb(cr, head.tag_colour);
+    cr.rectangle(r.x, r.y, r.w, s.num("tiles.focus_line"));
+    let _ = cr.fill();
+    let hh = (s.ui_px("tiles.name_tag_size") * 2.6).round();
+    let rule = |cr: &Context, y: f64| {
+        rgb(cr, line);
+        cr.rectangle(r.x, y, r.w, 1.0);
+        let _ = cr.fill();
+    };
+    rule(cr, r.y + hh - 1.0);
+    let band = (r.y, hh - 1.0);
+    let (f, bold) = (font(s, false), font(s, true));
+    let mut x = r.x + 14.0;
+    x += text(cr, &layout, &bold, head.tag, head.tag_colour, x, band);
+    for (t, c) in head.extra {
+        x += 10.0 + text(cr, &layout, &bold, t, *c, x + 10.0, band);
+    }
+    if !head.context.is_empty() {
+        text(cr, &layout, &f, &format!("· {}", head.context), muted, x + 8.0, band);
+    }
+    let close = close_rect(s, r);
+    text(cr, &layout, &f, "×", muted, close.x + (close.w - width(&layout, &f, "×")) / 2.0, band);
+    let kw = width(&layout, &code_font(s), key);
+    text(cr, &layout, &code_font(s), key, muted, close.x - 12.0 - kw, band);
+
+    let row = message_row(s, r);
+    let px = s.ui_px("statusline.font_size") - 2.0;
+    let (fy, fh) = (row.y + row.h, r.y + r.h - row.y - row.h);
+    rule(cr, fy);
+    let mode = match head.tag {
+        "settings" | "setup" | "browser" => "SETTINGS",
+        t if t.starts_with("run") || t == "tests" => "RUN",
+        _ => "PICKER",
+    };
+    let mono = |bold: bool| {
+        let mut m = pango::FontDescription::from_string(&format!("{} {px}px", s.text("code.font")));
+        if bold {
+            m.set_weight(pango::Weight::Bold);
+        }
+        m
+    };
+    let mw = text(cr, &layout, &mono(true), &format!("▸▸ {mode}"), head.tag_colour, r.x + 16.0, (fy + 1.0, fh - 1.0));
+    let file = if mode == "SETTINGS" { "~/.config/vvim/state.lua" } else { head.context };
+    clipped(cr, &layout, &mono(false), file, fg2, r.x + 16.0 + mw + 14.0, (fy + 1.0, fh - 1.0), r.w - mw - 48.0);
+    let (my, rh) = (row.y, row.h);
+    rule(cr, my);
+    let pw = text(cr, &layout, &code_font(s), "❯", fg2, r.x + 16.0, (my + 1.0, rh - 1.0));
+    let notice: Vec<&str> = footer.iter().filter(|(k, _)| k.is_empty()).map(|(_, a)| *a).collect();
+    clipped(cr, &layout, &code_font(s), &notice.join(" · "), muted, r.x + 16.0 + pw + 10.0, (my + 1.0, rh - 1.0), r.w - pw - 48.0);
+    let _ = cr.restore();
+    rgb(cr, line);
+    cr.set_line_width(1.0);
+    crate::chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, radius);
+    let _ = cr.stroke();
+    Rect { x: r.x + 16.0, y: r.y + hh + 16.0, w: r.w - 32.0, h: my - r.y - hh - 32.0 }
+}
+
+/// vrex: a popup pane's `❯` message row (above its one-line footer), where notices show.
+pub fn message_row(s: &Settings, frame: Rect) -> Rect {
+    let fh = ((s.ui_px("statusline.font_size") - 2.0) * 1.7 + 18.0).round();
+    let rh = (s.ui_px("popup.font_size") * 1.4 + 18.0).round();
+    Rect { x: frame.x, y: frame.y + frame.h - fh - rh, w: frame.w, h: rh }
+}
+
+/// vrex: the × in a popup pane's header, for `frame` (the popup's rect).
+pub fn close_rect(s: &Settings, frame: Rect) -> Rect {
+    let hh = (s.ui_px("tiles.name_tag_size") * 2.6).round();
+    Rect { x: frame.x + frame.w - 8.0 - 28.0, y: frame.y + (hh - 28.0) / 2.0, w: 28.0, h: 28.0 }
+}
+
 /// Dims what's behind, draws the frame, header and footer; returns the body's rect.
 /// Footer items are `(key, action)`; the last one sits on the right (`Esc close`).
 pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
+    if crate::chrome::vrex(s) {
+        return pane_shell(cr, s, r, head, footer);
+    }
     let bg = s.color("colors.popup_bg");
     let (rr, gg, bb) = (((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0);
     cr.set_source_rgba(rr * 0.5, gg * 0.5, bb * 0.5, 1.0 - s.num("popup.dim"));
@@ -330,9 +442,15 @@ pub(crate) fn scrollbar(cr: &Context, s: &Settings, track: Rect, top: usize, sho
 pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Option<&str>) {
     let layout = pangocairo::functions::create_layout(cr);
     let f = font(s, false);
-    rgb(cr, s.color("colors.box"));
+    let vrex = crate::chrome::vrex(s);
+    // vrex: thin `line` borders with the pane's corners; labels muted.
+    rgb(cr, s.color(if vrex { "colors.gap" } else { "colors.box" }));
     cr.set_line_width(1.0);
-    cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+    if vrex {
+        crate::chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, s.num("rice.radius"));
+    } else {
+        cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+    }
     let _ = cr.stroke();
     let on_border = |t: &str, colour: u32, x: f64, y: f64| {
         let tw = width(&layout, &f, t) + 16.0;
@@ -342,19 +460,30 @@ pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Opt
         let _ = cr.fill();
         text(cr, &layout, &f, t, colour, x + 8.0, (y - 11.0, 22.0));
     };
-    on_border(title, s.color("colors.box_title"), -1.0, r.y);
+    on_border(title, s.color(if vrex { "colors.name_tag" } else { "colors.box_title" }), -1.0, r.y);
     if let Some(c) = count {
         on_border(c, s.color("colors.name_tag"), r.x + r.w - 16.0, r.y + r.h);
     }
 }
 
+/// A search field's frame: a titled box, or (vrex, design 002 §10) a filled `bg-block` field.
+fn search_field(cr: &Context, s: &Settings, r: Rect) {
+    if crate::chrome::vrex(s) {
+        rgb(cr, s.color("colors.project"));
+        crate::chrome::rounded(cr, r, s.num("rice.radius"));
+        let _ = cr.fill();
+    } else {
+        boxed(cr, s, r, "search", None);
+    }
+}
+
 /// A search box: `>` prompt and the query with a block cursor.
 fn search(cr: &Context, s: &Settings, r: Rect, query: &str, prompt_colour: u32) {
-    boxed(cr, s, r, "search", None);
+    search_field(cr, s, r);
     let layout = pangocairo::functions::create_layout(cr);
     let (f, bold) = (font(s, false), font(s, true));
     let band = (r.y, r.h);
-    let pw = text(cr, &layout, &bold, ">", prompt_colour, r.x + 20.0, band);
+    let pw = text(cr, &layout, &bold, prompt(s), prompt_colour, r.x + 20.0, band);
     let qw = text(cr, &layout, &f, query, s.color("colors.fg"), r.x + 20.0 + pw + 14.0, band);
     rgb(cr, s.color("colors.fg"));
     cr.rectangle(r.x + 20.0 + pw + 14.0 + qw + 1.0, r.y + r.h / 2.0 - 9.0, 9.0, 18.0);
@@ -507,6 +636,11 @@ fn describe(action: &str) -> (&'static str, String) {
         "vsplit" => ("tiles", "split right"),
         "close" => ("tiles", "close tile (file or terminal)"),
         "wrap" => ("tiles", "wrap lines"),
+        "maximize" => ("tiles", "maximize tile (again: restore)"),
+        "zoom_in" => ("view", "zoom in (the whole window)"),
+        "zoom_out" => ("view", "zoom out"),
+        "zoom_reset" => ("view", "zoom 100%"),
+        "pop_out" => ("tiles", "move tile to a new workspace"),
         "zen" => ("view", "zen mode: hide the bars, name tags and tree"),
         "keystrokes" => ("view", "show the keys you press"),
         "next_layout" => ("tiles", "next layout (grid, niri, hyprland, vertical)"),
@@ -531,6 +665,9 @@ fn describe(action: &str) -> (&'static str, String) {
         "launch" => ("run", "pick what Alt+R and F5 launch (.vscode/launch.json)"),
         "test" => ("run", "run the test at the cursor / the file / all (pytest)"),
         "next_failure" => ("run", "go to the next failed test"),
+        "agent" => ("run", "agent mode: a coding agent in a tile, its files beside it"),
+        "minimize" => ("tiles", "minimize tile (it stays in the sidebar; click it to bring it back)"),
+        "add_folder" => ("files", "add a folder to this workspace"),
         "keys" => ("view", "this list"),
         "settings" => ("view", "settings"),
         "setup" => ("view", "first-start setup again"),
@@ -587,7 +724,9 @@ pub(crate) fn key_label(mods: &str, key: &str) -> String {
         k if k.chars().count() == 1 => k.to_uppercase(),
         k => k.to_string(),
     };
-    let mods: Vec<String> = mods.split('+').filter(|m| !m.is_empty()).map(|m| m[..1].to_uppercase() + &m[1..]).collect();
+    // By chars: a bind's modifiers come from vvim.lua and may not be ASCII.
+    let capital = |m: &str| m.chars().take(1).flat_map(char::to_uppercase).chain(m.chars().skip(1)).collect::<String>();
+    let mods: Vec<String> = mods.split('+').filter(|m| !m.is_empty()).map(capital).collect();
     if mods.is_empty() { key } else { format!("{}+{key}", mods.join("+")) }
 }
 
@@ -768,12 +907,7 @@ impl Variables {
         for (i, row) in shown.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.top) as f64 * row_h, w: list.w - 20.0, h: row_h };
             if i == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
             }
             let band = (rr.y, rr.h);
             let mut x = rr.x + 14.0;
@@ -839,6 +973,17 @@ fn walk(root: &Path) -> Vec<String> {
 }
 
 impl Files {
+    /// The workspace's other folders' files too, as full paths (joining a full path to
+    /// `root` gives it back unchanged, so opening them needs nothing else).
+    /// shortcut: those rows show full paths, until a folder-name prefix is worth its own open path.
+    pub fn with_folders(mut self, folders: &[PathBuf]) -> Files {
+        for folder in folders {
+            self.all.extend(walk(folder).into_iter().map(|rel| folder.join(rel).display().to_string()));
+        }
+        self.filter();
+        self
+    }
+
     pub fn new(root: &Path, git: HashMap<PathBuf, char>) -> Files {
         let mut f = Files { root: root.to_path_buf(), query: String::new(), all: walk(root), matches: Vec::new(), selected: 0, top: 0, git, preview: None, enter: OpenHow::Here };
         f.filter();
@@ -915,7 +1060,8 @@ impl Files {
         let (key, enter) = if self.enter == OpenHow::Here { ("Alt+P", "open") } else { ("Alt+E", "open in a new tile") };
         let head = Header { tag: "find file", tag_colour: accent, extra: &[], context: &context, key };
         let body = shell(cr, s, dim, r, &head, &[("Enter", enter), ("Ctrl+N", "new file"), ("Ctrl+V", "split right"), ("Ctrl+S", "split below"), ("Ctrl+T", "new workspace"), ("Esc", "close")]);
-        let left_w = (body.w * 0.4).clamp(260.0, 440.0);
+        // A narrow tile (vrex): the list alone }; the info and preview fall outside and are clipped.
+        let left_w = if narrow(body.w) { body.w } else { (body.w * 0.4).clamp(260.0, 440.0) };
         search(cr, s, Rect { w: left_w, h: 48.0, ..body }, &self.query, accent);
         let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
         boxed(cr, s, list, "files", Some(&format!("{} / {}", self.matches.len(), self.all.len())));
@@ -940,12 +1086,7 @@ impl Files {
             let y = list.y + 14.0 + (n - self.top) as f64 * row_h;
             let rr = Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h };
             if n == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
             }
             let full = self.root.join(path);
             crate::tree::icon(cr, s, &full, false, false, rr.x + 14.0, y + row_h / 2.0);
@@ -1111,8 +1252,9 @@ impl Folder {
 
     fn label(&self, path: &Path) -> String {
         match path.strip_prefix(&self.base) {
-            Ok(rel) => rel.display().to_string(),
-            Err(_) => short_path(path),
+            // The base itself (home, in the recent list) has no relative name.
+            Ok(rel) if !rel.as_os_str().is_empty() => rel.display().to_string(),
+            _ => short_path(path),
         }
     }
 
@@ -1183,14 +1325,15 @@ impl Folder {
         let body = shell(cr, s, dim, r, &head, &[("Enter", "change here"), ("Tab", "go inside"), ("Backspace", "go up"), ("Ctrl+T", "open in new workspace"), ("Esc", "close")]);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
-        let left_w = (body.w * 0.45).clamp(260.0, 560.0);
+        // A narrow tile (vrex): the list alone }; the info and preview fall outside and are clipped.
+        let left_w = if narrow(body.w) { body.w } else { (body.w * 0.45).clamp(260.0, 560.0) };
 
         // Search: the folder searched in, dimmed, before the query.
         let sr = Rect { w: left_w, h: 48.0, ..body };
-        boxed(cr, s, sr, "search", None);
+        search_field(cr, s, sr);
         let band = (sr.y, sr.h);
         let mut x = sr.x + 20.0;
-        x += text(cr, &layout, &bold, ">", accent, x, band) + 14.0;
+        x += text(cr, &layout, &bold, prompt(s), accent, x, band) + 14.0;
         // A long folder shrinks to its last name so the query keeps its room.
         let mut prefix = format!("{}/", short_path(&self.base).trim_end_matches('/'));
         if width(&layout, &f, &prefix) > sr.w * 0.45 {
@@ -1234,12 +1377,7 @@ impl Folder {
             slot += 1;
             let rr = Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h };
             if n == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
             }
             crate::tree::icon(cr, s, path, true, false, rr.x + 14.0, y + row_h / 2.0);
             layout.set_font_description(Some(&f));
@@ -1713,38 +1851,64 @@ impl SettingsPage {
         let (f, bold) = (font(s, false), font(s, true));
         let left_w = (body.w * 0.26).clamp(200.0, 320.0);
         let mut hits = Vec::new();
-
-        let sr = Rect { w: left_w, h: 48.0, ..body };
-        if self.query.is_empty() {
-            boxed(cr, s, sr, "search", None);
-            let band = (sr.y, sr.h);
-            let pw = text(cr, &layout, &bold, ">", accent, sr.x + 20.0, band);
-            text(cr, &layout, &f, "search settings", s.color("colors.name_tag"), sr.x + 34.0 + pw, band);
-        } else {
-            search(cr, s, sr, &self.query, accent);
-        }
-        let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
-        let row_h = 32.0;
-        boxed(cr, s, list, if setup { "make it yours" } else if web { "browser" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
-        self.sections_box = Some(list);
-        self.sec_fit = ((list.h - 32.0) / row_h).max(1.0) as usize;
-        self.sec_top = self.sec_top.min(sections.len().saturating_sub(self.sec_fit));
-        scrollbar(cr, s, Rect { x: list.x + list.w - 6.0, y: list.y + 14.0, w: 3.0, h: list.h - 28.0 }, self.sec_top, self.sec_fit, sections.len());
-        for (i, name) in sections.iter().enumerate().skip(self.sec_top).take(self.sec_fit) {
-            let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.sec_top) as f64 * row_h, w: list.w - 16.0, h: row_h };
-            if i == self.section && self.query.is_empty() {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+        let vrex = crate::chrome::vrex(s);
+        let radius = s.num("rice.radius");
+        // The selected row: an accent bar on a fill, or (vrex) a rounded fill alone.
+        let selected = |cr: &Context, rr: Rect| {
+            rgb(cr, s.color("colors.select"));
+            if vrex {
+                crate::chrome::rounded(cr, rr, radius);
                 let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                return;
             }
-            text(cr, &layout, if i == self.section { &bold } else { &f }, name, s.color("colors.fg"), rr.x + 18.0, (rr.y, rr.h));
-            hits.push((rr, SettingsHit::Section(i)));
-        }
+            crate::chrome::select_fill(cr, rr, radius, s.color("colors.select"), Some(accent));
+        };
 
-        let mut right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
+        // A narrow tile (vrex) shows the rows only; Tab still goes through the sections.
+        let narrow = narrow(body.w);
+        let left_w = if narrow { 0.0 } else { left_w };
+        if narrow {
+            self.sections_box = None;
+        } else {
+            let sr = Rect { w: left_w, h: 48.0, ..body };
+            if self.query.is_empty() {
+                search_field(cr, s, sr);
+                let band = (sr.y, sr.h);
+                let pw = text(cr, &layout, &bold, prompt(s), accent, sr.x + 20.0, band);
+                text(cr, &layout, &f, "search settings", s.color("colors.name_tag"), sr.x + 34.0 + pw, band);
+            } else {
+                search(cr, s, sr, &self.query, accent);
+            }
+            let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
+            let row_h = 32.0;
+            if !vrex {
+                boxed(cr, s, list, if setup { "make it yours" } else if web { "browser" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
+            }
+            self.sections_box = Some(list);
+            // vrex groups the main page's sections under look / work / system labels.
+            let grouped = vrex && !setup && !web;
+            self.sec_fit = (((list.h - 32.0) / row_h) as usize).saturating_sub(if grouped { 3 } else { 0 }).max(1);
+            self.sec_top = self.sec_top.min(sections.len().saturating_sub(self.sec_fit));
+            scrollbar(cr, s, Rect { x: list.x + list.w - 6.0, y: list.y + 14.0, w: 3.0, h: list.h - 28.0 }, self.sec_top, self.sec_fit, sections.len());
+            let mut labels = 0.0;
+            let mut group = "";
+            for (i, name) in sections.iter().enumerate().skip(self.sec_top).take(self.sec_fit) {
+                if grouped && crate::settings::section_group(name) != group {
+                    group = crate::settings::section_group(name);
+                    let y = list.y + 16.0 + (i - self.sec_top) as f64 * row_h + labels;
+                    text(cr, &layout, &f, group, s.color("colors.name_tag"), list.x + 18.0, (y, row_h));
+                    labels += row_h;
+                }
+                let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.sec_top) as f64 * row_h + labels, w: list.w - 16.0, h: row_h };
+                if i == self.section && self.query.is_empty() {
+                    selected(cr, rr);
+                }
+                text(cr, &layout, if i == self.section { &bold } else { &f }, name, s.color("colors.fg"), rr.x + 18.0, (rr.y, rr.h));
+                hits.push((rr, SettingsHit::Section(i)));
+            }
+        }
+        let gutter = if narrow { 0.0 } else { 32.0 };
+        let mut right = Rect { x: body.x + left_w + gutter, w: body.w - left_w - gutter, ..body };
         let rows = self.rows();
         if self.plugin_box() {
             right.h -= 72.0;
@@ -1752,15 +1916,29 @@ impl SettingsPage {
             if self.plugin_focus || !self.plugin_query.is_empty() {
                 search(cr, s, pr, &self.plugin_query, accent);
             } else {
-                boxed(cr, s, pr, "search", None);
+                search_field(cr, s, pr);
                 let band = (pr.y, pr.h);
-                let pw = text(cr, &layout, &bold, ">", accent, pr.x + 20.0, band);
+                let pw = text(cr, &layout, &bold, prompt(s), accent, pr.x + 20.0, band);
                 text(cr, &layout, &f, "search plugins: yours and GitHub's  (↓ or click)", s.color("colors.name_tag"), pr.x + 34.0 + pw, band);
             }
             hits.push((pr, SettingsHit::PluginSearch));
         }
         let count = if self.plugin_box() && !self.plugin_query.trim().is_empty() { format!("{} plugins", rows.len()) } else { format!("{} settings", rows.len()) };
-        boxed(cr, s, right, &title, Some(&count));
+        if vrex {
+            // Design 002 §11.2: a prompt block names the section, its count and what vvim.lua locks.
+            let block = Rect { h: 44.0, ..right };
+            rgb(cr, s.color("colors.project"));
+            crate::chrome::rounded(cr, block, radius);
+            let _ = cr.fill();
+            let locked = rows.iter().filter(|d| Self::locked(s, d)).count();
+            let line = if locked > 0 { format!("{title} · {count} · {locked} locked by vvim.lua") } else { format!("{title} · {count}") };
+            let pw = text(cr, &layout, &code_font(s), "❯", s.color("colors.bar_text"), block.x + 16.0, (block.y, block.h));
+            clipped(cr, &layout, &code_font(s), &line, s.color("colors.fg"), block.x + 28.0 + pw, (block.y, block.h), block.w - pw - 44.0);
+            right.y += 52.0;
+            right.h -= 52.0;
+        } else {
+            boxed(cr, s, right, &title, Some(&count));
+        }
         let row_h = 64.0;
         let fit = ((right.h - 24.0) / row_h).max(1.0) as usize;
         if self.selected < self.top {
@@ -1778,12 +1956,15 @@ impl SettingsPage {
             let locked = Self::locked(s, d);
             cr.push_group();
             if i == self.selected && !self.plugin_focus {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                selected(cr, rr);
+            } else if vrex {
+                rgb(cr, s.color("colors.gap"));
+                cr.set_line_width(1.0);
+                cr.set_dash(&[4.0, 4.0], 0.0);
+                cr.move_to(rr.x, rr.y + rr.h - 0.5);
+                cr.line_to(rr.x + rr.w, rr.y + rr.h - 0.5);
+                let _ = cr.stroke();
+                cr.set_dash(&[], 0.0);
             }
             text(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + 6.0, 26.0));
             let help = match (locked, d.help.is_empty()) {
@@ -1791,7 +1972,9 @@ impl SettingsPage {
                 (true, false) => format!("{} · set in vvim.lua, locked here", d.help),
                 (false, _) => d.help.to_string(),
             };
-            clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), rr.w * 0.58 - 18.0);
+            // vrex: the control keeps the row's right 42 %, so narrow windows don't overlap it with the help.
+            let help_w = if vrex { rr.w * 0.58 - 30.0 } else { rr.w * 0.58 - 18.0 };
+            clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), help_w);
 
             // The control, right-aligned.
             let band = (rr.y + 14.0, 36.0);
@@ -1805,6 +1988,16 @@ impl SettingsPage {
                 text(cr, &layout, &f, label, ink, c.x + 14.0, band);
                 c
             };
+            // Design 002 §10: bordered controls with no fills.
+            let outlined = |cr: &Context, w: f64, colour: u32| -> Rect {
+                let c = Rect { x: right_edge - w, y: band.0 + 5.0, w, h: 26.0 };
+                rgb(cr, colour);
+                cr.set_line_width(1.0);
+                crate::chrome::rounded(cr, Rect { x: c.x + 0.5, y: c.y + 0.5, w: c.w - 1.0, h: c.h - 1.0 }, 4.0);
+                let _ = cr.stroke();
+                c
+            };
+            let mid = (band.0 + 5.0, 26.0);
             let control = if locked {
                 let value = match d.kind {
                     Kind::Bool => if self.on(s, d) { "on" } else { "off" }.to_string(),
@@ -1830,6 +2023,45 @@ impl SettingsPage {
                 c
             } else {
                 match d.kind {
+                    _ if vrex && self.steps(d) => {
+                        let value = Self::current(s, d);
+                        let c = outlined(cr, (width(&layout, &f, &value) + 2.0 * ARROW_W).max((150.0 + 2.0 * 28.0_f64).min(rr.w * 0.42 - 16.0)), s.color("colors.box"));
+                        let muted = s.color("colors.name_tag");
+                        text(cr, &layout, &f, "‹", muted, c.x + 12.0, mid);
+                        text(cr, &layout, &f, "›", muted, c.x + c.w - 18.0, mid);
+                        text(cr, &layout, &f, &value, s.color("colors.fg"), c.x + (c.w - width(&layout, &f, &value)) / 2.0, mid);
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
+                    Kind::Bool if vrex => {
+                        let on = self.on(s, d);
+                        let ink = s.color(if on { "colors.focus" } else { "colors.box" });
+                        let track = Rect { x: right_edge - 30.0, y: band.0 + band.1 / 2.0 - 8.0, w: 30.0, h: 16.0 };
+                        rgb(cr, ink);
+                        cr.set_line_width(1.0);
+                        crate::chrome::rounded(cr, Rect { x: track.x + 0.5, y: track.y + 0.5, w: track.w - 1.0, h: track.h - 1.0 }, 8.0);
+                        let _ = cr.stroke();
+                        cr.arc(if on { track.x + track.w - 8.0 } else { track.x + 8.0 }, track.y + 8.0, 5.0, 0.0, 2.0 * std::f64::consts::PI);
+                        let _ = cr.fill();
+                        let word = if on { "on" } else { "off" };
+                        let ww = width(&layout, &code_font(s), word);
+                        text(cr, &layout, &code_font(s), word, s.color(if on { "colors.fg" } else { "colors.name_tag" }), track.x - 10.0 - ww, band);
+                        Rect { x: track.x - 14.0 - ww, y: band.0, w: track.w + 14.0 + ww, h: band.1 }
+                    }
+                    Kind::Color if vrex => {
+                        let c = outlined(cr, 200.0, s.color("colors.box"));
+                        rgb(cr, s.color(d.key));
+                        crate::chrome::rounded(cr, Rect { x: c.x + 10.0, y: c.y + 6.0, w: 14.0, h: 14.0 }, 3.0);
+                        let _ = cr.fill();
+                        text(cr, &layout, &code_font(s), &Self::current(s, d), s.color("colors.fg"), c.x + 32.0, mid);
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
+                    Kind::Text | Kind::Font { .. } | Kind::Choice(_) | Kind::List | Kind::Folder | Kind::Path if vrex => {
+                        let value = Self::shown_value(s, d);
+                        let c = outlined(cr, (width(&layout, &f, &value) + 48.0).clamp(200.0_f64.min(rr.w * 0.42 - 16.0), rr.w * 0.42 - 16.0), s.color("colors.box"));
+                        clipped(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 12.0, mid, c.w - 40.0);
+                        text(cr, &layout, &f, "⌄", s.color("colors.name_tag"), c.x + c.w - 22.0, (mid.0 - 3.0, mid.1));
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
                     _ if self.steps(d) => {
                         let c = pill(cr, &format!("◀  {}  ▶", Self::current(s, d)), s.color("colors.select"), s.color("colors.fg"));
                         // The arrows in the accent, over the pill's text.
@@ -1851,10 +2083,12 @@ impl SettingsPage {
                         text(cr, &layout, &f, &value, s.color("colors.fg"), right_edge - width(&layout, &f, &value), band);
                         let cells = 20;
                         let filled = (((v - min) / (max - min)) * cells as f64).round() as usize;
-                        let c = Rect { x: right_edge - vw - 12.0 * cells as f64, y: band.0 + 12.0, w: 12.0 * cells as f64, h: 12.0 };
+                        // Design 002 §10: 10 × 14 cells, 3 px apart.
+                        let (pitch, ch) = if vrex { (((rr.w * 0.42 - vw - 16.0) / cells as f64).clamp(5.0, 13.0), 14.0) } else { (12.0, 12.0) };
+                        let c = Rect { x: right_edge - vw - pitch * cells as f64, y: band.0 + (band.1 - ch) / 2.0, w: pitch * cells as f64, h: ch };
                         for k in 0..cells {
                             rgb(cr, if k < filled { s.color("colors.focus") } else { s.color("colors.box") });
-                            cr.rectangle(c.x + k as f64 * 12.0, c.y, 10.0, c.h);
+                            cr.rectangle(c.x + k as f64 * pitch, c.y, pitch - if vrex { 3.0 } else { 2.0 }, c.h);
                             let _ = cr.fill();
                         }
                         Rect { y: band.0, h: band.1, ..c }
@@ -1952,12 +2186,7 @@ impl Dropdown {
         for (i, (opt, label)) in rows.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: r.x + 4.0, y: list.y + (i - self.top) as f64 * row_h, w: r.w - 12.0, h: row_h };
             if i == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, accent);
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
             }
             let band = (rr.y, rr.h);
             let (mark, chosen) = match opt {
@@ -2172,14 +2401,10 @@ impl Run {
             let bx = if b == RunButton::Close { r.x + r.w - 24.0 - tw } else { x };
             let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
             let ink = if fill {
-                rgb(cr, s.color("colors.run_tag"));
-                cr.rectangle(br.x, br.y, br.w, br.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.run_tag"), None);
                 s.color("colors.on_fill")
             } else {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(br.x, br.y, br.w, br.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.select"), None);
                 if b == RunButton::Stop && self.exit.is_some() { s.color("colors.name_tag") } else { s.color("colors.fg") }
             };
             text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
@@ -2195,6 +2420,8 @@ impl Run {
 pub struct UnsavedFile {
     /// Empty for a buffer that has no file yet.
     pub name: String,
+    /// `workspace 2 · code`: the group it is listed under.
+    pub workspace: String,
     pub added: u64,
     pub removed: u64,
 }
@@ -2202,12 +2429,24 @@ pub struct UnsavedFile {
 /// Unsaved changes (Alt+U, and every quit with modified files): the files and their
 /// changed lines; save all, discard & exit, or cancel. y / n / c answer as Vim's prompt did.
 pub struct Unsaved {
+    /// Grouped by workspace (sorted so).
     pub files: Vec<UnsavedFile>,
-    /// Opened by a quit: once all are saved, VVIM exits.
-    pub quit: bool,
+    pub then: Then,
+}
+
+/// What comes once the unsaved files are saved or discarded.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Then {
+    /// Alt+U: nothing (discard still exits, as before).
+    Close,
+    /// A quit: VVIM exits.
+    Quit,
+    /// A mode (`agent`, `browser`) takes workspace (tabpage) over.
+    Mode(i64, &'static str),
 }
 
 const UNSAVED_BUTTONS: [(&str, &str, &str); 3] = [("save all", "y", "save_all"), ("discard & exit", "n", "discard"), ("cancel", "Esc", "")];
+const MODE_BUTTONS: [(&str, &str, &str); 3] = [("save all", "y", "save_all"), ("discard & continue", "n", "discard"), ("cancel", "Esc", "")];
 
 impl Unsaved {
     pub fn key(key: gdk::Key) -> Outcome {
@@ -2229,48 +2468,146 @@ impl Unsaved {
     /// A frame sized to the list, centred in `area`; returns the buttons' rects.
     pub fn draw(&self, cr: &Context, s: &Settings, dim: Rect, area: Rect) -> Vec<(Rect, usize)> {
         let row_h = 26.0;
-        let rows = self.files.len().min(((area.h - 190.0) / row_h).max(1.0) as usize);
+        // Each workspace's header, then its files.
+        let mut lines: Vec<(Option<&UnsavedFile>, &str)> = Vec::new();
+        for f in &self.files {
+            if lines.last().is_none_or(|(_, w)| *w != f.workspace) {
+                lines.push((None, &f.workspace));
+            }
+            lines.push((Some(f), &f.workspace));
+        }
+        let rows = lines.len().min(((area.h - 190.0) / row_h).max(1.0) as usize);
         let w = area.w.min(760.0);
         let h = 30.0 + 24.0 + rows as f64 * row_h + 32.0 + 24.0 + 32.0 + 16.0;
         let r = Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h).max(0.0) / 3.0, w, h };
         let context = format!("{} {} with unsaved changes", self.files.len(), if self.files.len() == 1 { "file" } else { "files" });
-        let head = Header { tag: "unsaved", tag_colour: s.color("colors.modified"), extra: &[], context: &context, key: if self.quit { "quit" } else { "Alt+U" } };
+        let head = Header { tag: "unsaved", tag_colour: s.color("colors.modified"), extra: &[], context: &context, key: match self.then {
+            Then::Quit => "quit",
+            Then::Mode(_, mode) => mode,
+            Then::Close => "Alt+U",
+        } };
         let body = shell(cr, s, dim, r, &head, &[]);
         let layout = pangocairo::functions::create_layout(cr);
-        let (f, bold) = (font(s, false), font(s, true));
+        let f = font(s, false);
         let list = Rect { h: rows as f64 * row_h + 30.0, ..body };
-        let more = self.files.len() - rows;
+        let more = self.files.len() - lines.iter().take(rows).filter(|(f, _)| f.is_some()).count();
         boxed(cr, s, list, "files", (more > 0).then(|| format!("+{more} more")).as_deref());
-        for (i, file) in self.files.iter().take(rows).enumerate() {
+        for (i, (file, workspace)) in lines.iter().take(rows).enumerate() {
             let band = (list.y + 15.0 + i as f64 * row_h, row_h);
+            let Some(file) = file else {
+                clipped(cr, &layout, &font(s, true), workspace, s.color("colors.name_tag"), list.x + 18.0, band, list.w - 36.0);
+                continue;
+            };
             let counts = format!("+{} −{}", file.added, file.removed);
             let cw = width(&layout, &f, &counts);
             let name = if file.name.is_empty() { "[no name]".to_string() } else { short_path(Path::new(&file.name)) };
-            clipped(cr, &layout, &f, &name, s.color("colors.fg"), list.x + 18.0, band, list.w - cw - 54.0);
+            clipped(cr, &layout, &f, &name, s.color("colors.fg"), list.x + 36.0, band, list.w - cw - 72.0);
             text(cr, &layout, &f, &counts, s.color("colors.name_tag"), list.x + list.w - 18.0 - cw, band);
         }
-        let fy = r.y + r.h - 34.0;
-        let mut x = r.x + 24.0;
-        let mut hits = Vec::new();
-        for (i, (label, key, id)) in UNSAVED_BUTTONS.iter().enumerate() {
-            let t = format!("[ {label}   {key} ]");
-            let fill = i == 0;
-            let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
-            let bx = if id.is_empty() { r.x + r.w - 24.0 - tw } else { x };
-            let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
-            rgb(cr, s.color(if fill { "colors.run_tag" } else { "colors.select" }));
-            cr.rectangle(br.x, br.y, br.w, br.h);
-            let _ = cr.fill();
-            let ink = s.color(match i {
-                0 => "colors.on_fill",
-                1 => "colors.error",
-                _ => "colors.fg",
-            });
-            text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
-            hits.push((br, i));
-            x += tw + 12.0;
+        buttons(cr, s, r, if matches!(self.then, Then::Mode(..)) { &MODE_BUTTONS } else { &UNSAVED_BUTTONS }, "colors.error")
+    }
+}
+
+/// A dialog's bottom row: the first button filled, the second in `second_ink`, one with
+/// an empty id (cancel / quit) on the right. Returns the buttons' rects.
+fn buttons(cr: &Context, s: &Settings, r: Rect, list: &[(&str, &str, &str)], second_ink: &str) -> Vec<(Rect, usize)> {
+    let layout = pangocairo::functions::create_layout(cr);
+    let (f, bold) = (font(s, false), font(s, true));
+    let fy = r.y + r.h - 34.0;
+    let mut x = r.x + 24.0;
+    let mut hits = Vec::new();
+    for (i, (label, key, id)) in list.iter().enumerate() {
+        let t = format!("[ {label}   {key} ]");
+        let fill = i == 0;
+        let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
+        let bx = if id.is_empty() { r.x + r.w - 24.0 - tw } else { x };
+        let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
+        rgb(cr, s.color(if fill { "colors.run_tag" } else { "colors.select" }));
+        cr.rectangle(br.x, br.y, br.w, br.h);
+        let _ = cr.fill();
+        let ink = s.color(match i {
+            0 => "colors.on_fill",
+            1 => second_ink,
+            _ => "colors.fg",
+        });
+        text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
+        hits.push((br, i));
+        x += tw + 12.0;
+    }
+    hits
+}
+
+/// The window shown before Neovim starts when there is none to run: download Neovim
+/// for VVIM (the default), or install it yourself.
+pub enum NeedNeovim {
+    /// `found`: why the system's nvim can't be used (missing, too old).
+    Ask { found: String },
+    Downloading,
+    Failed(String),
+    Myself,
+}
+
+const NEED_ASK: [(&str, &str, &str); 3] = [("download Neovim", "Enter", "download"), ("I'll install it myself", "m", "myself"), ("quit", "Esc", "")];
+const NEED_FAILED: [(&str, &str, &str); 3] = [("try again", "Enter", "download"), ("I'll install it myself", "m", "myself"), ("quit", "Esc", "")];
+const NEED_QUIT: [(&str, &str, &str); 1] = [("quit", "Esc", "")];
+
+impl NeedNeovim {
+    fn buttons(&self) -> &'static [(&'static str, &'static str, &'static str)] {
+        match self {
+            NeedNeovim::Ask { .. } => &NEED_ASK,
+            NeedNeovim::Failed(_) => &NEED_FAILED,
+            NeedNeovim::Downloading | NeedNeovim::Myself => &NEED_QUIT,
         }
-        hits
+    }
+
+    pub fn key(&self, key: gdk::Key) -> Outcome {
+        let i = match key {
+            gdk::Key::Return | gdk::Key::KP_Enter => 0,
+            gdk::Key::m | gdk::Key::M => 1,
+            gdk::Key::Escape | gdk::Key::q => return Outcome::Close,
+            _ => return Outcome::Keep,
+        };
+        if self.buttons().len() > 1 { self.button(i) } else { Outcome::Keep }
+    }
+
+    pub fn button(&self, i: usize) -> Outcome {
+        match self.buttons().get(i) {
+            Some((_, _, "")) | None => Outcome::Close,
+            Some((_, _, id)) => Outcome::Pick(id),
+        }
+    }
+
+    /// Fills `area`; returns the buttons' rects.
+    pub fn draw(&self, cr: &Context, s: &Settings, area: Rect) -> Vec<(Rect, usize)> {
+        let w = area.w.min(760.0);
+        let h = area.h.min(330.0);
+        let r = Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 3.0, w, h };
+        let version = vvim_core::neovim::VERSION;
+        let (tag, colour, context) = match self {
+            NeedNeovim::Failed(_) => ("neovim", s.color("colors.error"), "the download failed"),
+            NeedNeovim::Downloading => ("neovim", s.color("colors.modified"), "downloading…"),
+            _ => ("neovim", s.color("colors.modified"), "VVIM runs on Neovim"),
+        };
+        let head = Header { tag, tag_colour: colour, extra: &[], context, key: "first start" };
+        let body = shell(cr, s, area, r, &head, &[]);
+        let (min, max) = vvim_core::neovim::MINIMUM;
+        let text_body = match self {
+            NeedNeovim::Ask { found } => format!(
+                "{found}\n\nVVIM can download Neovim {version} from Neovim's releases into ~/.local/share/vvim/nvim: about 11 MB, checked against its published checksum, no password. Your system's packages aren't touched; Settings › editor › Neovim switches back to your own later."
+            ),
+            NeedNeovim::Downloading => format!("Downloading Neovim {version} and checking its checksum… VVIM opens by itself when it is done."),
+            NeedNeovim::Failed(e) => format!("{e}\n\nCheck the connection and try again, or install Neovim {min}.{max} or newer yourself."),
+            NeedNeovim::Myself => format!("{}\n\nThen start VVIM again.", vvim_core::neovim::manual_hint()),
+        };
+        let layout = pangocairo::functions::create_layout(cr);
+        layout.set_font_description(Some(&font(s, false)));
+        layout.set_width(((body.w - 48.0).max(1.0) * pango::SCALE as f64) as i32);
+        layout.set_wrap(pango::WrapMode::WordChar);
+        layout.set_text(&text_body);
+        rgb(cr, s.color("colors.fg"));
+        cr.move_to(body.x + 24.0, body.y + 20.0);
+        pangocairo::functions::show_layout(cr, &layout);
+        buttons(cr, s, r, self.buttons(), "colors.fg")
     }
 }
 
@@ -2441,14 +2778,14 @@ impl Menu {
         let x = self.at.0.min(bounds.x + bounds.w - w - 14.0).max(bounds.x);
         let y = if self.at.1 + h > bounds.y + bounds.h { (self.at.1 - h).max(bounds.y) } else { self.at.1 };
         rgb(cr, s.color("colors.popup_shadow"));
-        cr.rectangle(x + 6.0, y + 6.0, w, h);
+        crate::chrome::shape(cr, Rect { x: x + 6.0, y: y + 6.0, w, h }, s.num("rice.radius"));
         let _ = cr.fill();
         rgb(cr, s.color("colors.popup_bg"));
-        cr.rectangle(x, y, w, h);
+        crate::chrome::shape(cr, Rect { x, y, w, h }, s.num("rice.radius"));
         let _ = cr.fill();
         rgb(cr, s.color("colors.box"));
         cr.set_line_width(1.0);
-        cr.rectangle(x + 0.5, y + 0.5, w - 1.0, h - 1.0);
+        crate::chrome::shape(cr, Rect { x: x + 0.5, y: y + 0.5, w: w - 1.0, h: h - 1.0 }, s.num("rice.radius"));
         let _ = cr.stroke();
         let mut hits = Vec::new();
         for (i, (label, id, danger)) in self.items.iter().enumerate() {
@@ -2460,12 +2797,7 @@ impl Menu {
                 continue;
             }
             if i == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
-                rgb(cr, s.color(if *danger { "colors.error" } else { "colors.box_title" }));
-                cr.rectangle(rr.x, rr.y, 2.0, rr.h);
-                let _ = cr.fill();
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(s.color(if *danger { "colors.error" } else { "colors.box_title" })));
             }
             let colour = if *danger { s.color("colors.error") } else { s.color("colors.fg") };
             text(cr, &layout, &f, label, colour, rr.x + 18.0, (rr.y, rr.h));
@@ -2631,6 +2963,12 @@ impl Themes {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn key_labels_take_any_modifier_text() {
+        assert_eq!(super::key_label("alt+shift", "p"), "Alt+Shift+P");
+        assert_eq!(super::key_label("é", "x"), "É+X");
+    }
+
     use super::*;
 
     #[test]

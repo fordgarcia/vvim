@@ -52,9 +52,19 @@ fn bbs() -> Roles {
         ("hit_bg", 0x3a3a1a),
         ("hit_fg", 0xe8ec9a),
         ("shadow", 0x1f2e1f),
+        ("window", 0x0b0d0b),
     ]
     .into_iter()
     .collect()
+}
+
+/// Design 002 §2 ("Rex"): bbs's palette with the editor on the cards' `bg-pane` and the
+/// window behind them a shade darker.
+fn rex() -> Roles {
+    let mut r = bbs();
+    r.insert("bg", 0x0e110e);
+    r.insert("window", 0x0b0d0b);
+    r
 }
 
 /// `name - #rrggbb` lines (or Omarchy's `name = "#rrggbb"`); names lower-cased, spaces
@@ -114,6 +124,7 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
                 ("hit_bg", get("bg_yellow")?),
                 ("hit_fg", fg),
                 ("shadow", mix(get("green")?, bg, 0.75)),
+                ("window", if dark { get("bg_dim")? } else { mix(bg, fg, 0.05) }),
             ]
             .into_iter()
             .collect(),
@@ -155,6 +166,7 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
             ("hit_bg", mix(bg, yellow, 0.25)),
             ("hit_fg", fg),
             ("shadow", mix(green, bg, 0.75)),
+            ("window", if light { mix(bg, fg, 0.05) } else { mix(bg, deep, 0.3) }),
         ]
         .into_iter()
         .collect(),
@@ -163,8 +175,10 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
 
 /// The theme called `name`: `bbs`, a built-in file, or `<themes_dir>/<name>.txt`.
 pub fn load(name: &str, themes_dir: &Path) -> Result<Roles, String> {
-    if name == "bbs" {
-        return Ok(bbs());
+    match name {
+        "bbs" => return Ok(bbs()),
+        "rex" => return Ok(rex()),
+        _ => {}
     }
     let text = match BUILT_IN.iter().find(|(n, _)| *n == name) {
         Some((_, text)) => text.to_string(),
@@ -181,12 +195,12 @@ pub fn valid(text: &str) -> bool {
 
 /// Every theme to pick: `bbs`, the built-in files, then the user's `<dir>/*.txt`.
 pub fn all(themes_dir: &Path) -> Vec<String> {
-    let mut out: Vec<String> = std::iter::once("bbs").chain(names()).map(str::to_string).collect();
+    let mut out: Vec<String> = ["bbs", "rex"].into_iter().chain(names()).map(str::to_string).collect();
     let mut own: Vec<String> = std::fs::read_dir(themes_dir)
         .map(|it| it.filter_map(Result::ok).filter_map(|e| e.path().file_stem().filter(|_| e.path().extension().is_some_and(|x| x == "txt")).map(|s| s.to_string_lossy().into_owned())).collect())
         .unwrap_or_default();
     own.sort();
-    out.extend(own.into_iter().filter(|n| n != "bbs" && !names().contains(&n.as_str())));
+    out.extend(own.into_iter().filter(|n| n != "bbs" && n != "rex" && !names().contains(&n.as_str())));
     let mut omarchy: Vec<String> = omarchy_dirs().iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().filter(|e| e.path().join("colors.toml").is_file()).map(|e| format!("omarchy/{}", e.file_name().to_string_lossy())).collect();
     omarchy.sort();
     omarchy.dedup();
@@ -220,6 +234,7 @@ pub fn chrome_colours(r: &Roles) -> Vec<(&'static str, u32)> {
     let role = |k: &str| r[k];
     [
         ("colors.bg", "bg"),
+        ("colors.window", "window"),
         ("colors.fg", "fg"),
         ("colors.gap", "line"),
         ("colors.bar", "bar"),
@@ -295,6 +310,13 @@ mod tests {
                 assert!(r.contains_key(k), "{name} lacks {k}");
             }
         }
+    }
+
+    #[test]
+    fn rex_puts_the_cards_over_a_darker_window() {
+        let r = load("rex", Path::new("/nonexistent")).unwrap();
+        assert!(bbs().keys().all(|k| r.contains_key(k)));
+        assert!(luminance(r["bg"]) > luminance(r["window"]));
     }
 
     #[test]

@@ -30,8 +30,8 @@ pub struct Rpc {
 impl Rpc {
     /// Starts `nvim --embed args…` with config `NVIM_APPNAME=appname`; `deliver` runs on
     /// the main loop for each message.
-    pub fn spawn(args: &[String], appname: &str, deliver: fn(Incoming)) -> std::io::Result<Rpc> {
-        let mut child = Command::new("nvim").arg("--embed").args(args).env("NVIM_APPNAME", appname).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    pub fn spawn(nvim: &std::path::Path, args: &[String], appname: &str, deliver: fn(Incoming)) -> std::io::Result<Rpc> {
+        let mut child = Command::new(nvim).arg("--embed").args(args).env("NVIM_APPNAME", appname).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let (tx, rx) = mpsc::channel::<Incoming>();

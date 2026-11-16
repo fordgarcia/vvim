@@ -1052,7 +1052,7 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 
 [[package]]
 name = "vvim"
-version = "0.8.0-alpha.26"
+version = "0.8.0-alpha.37"
 dependencies = [
  "adblock",
  "cairo-rs",
@@ -1067,14 +1067,14 @@ dependencies = [
 
 [[package]]
 name = "vvim-core"
-version = "0.8.0-alpha.26"
+version = "0.8.0-alpha.37"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vvim-dap"
-version = "0.8.0-alpha.26"
+version = "0.8.0-alpha.37"
 dependencies = [
  "libc",
  "serde_json",

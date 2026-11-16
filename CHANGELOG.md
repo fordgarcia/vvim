@@ -1,5 +1,105 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.37 (2026-11-16): agents and workspaces fixes, macOS corners on highlights
+
+- **Scrolling a full-screen agent works.** An agent that runs full screen scrolls its own history; the wheel over its tile now always reaches it, even after you clicked another tile.
+- **Closing an agent asks first.** Its tile's ×, Alt+W or its sidebar row's × asks before ending it, since a closed agent can't be brought back (Settings › warnings › closing an agent). Once it ends, its folder row goes too.
+- **Closing a workspace's last tile keeps the workspace:** it shows the welcome instead. A workspace closes with Alt+Shift+W, its × in the sidebar, or, when it has no folder and nothing open, as you leave it.
+- **Fixed: minimize on a page that was the workspace's only tile** didn't minimize and added another sidebar row on each click. Pages and tiles minimized in a workspace without a folder are listed in the sidebar too.
+- **Fixed: Alt+B in an agent workspace** opened change folder; it shows and focuses the agents' rows.
+- **Fixed: a page's bottom ran under the `❯` command row** (vrex) when a notice or command showed.
+- **Fixed: your home folder** showed as a blank row in the recent folders.
+- **macOS corners reach the highlights:** selected rows in the sidebar tree, popups, settings, the debugger and right-click menus (and the menus themselves) are rounded with the macOS corner style.
+
+## VVIM 0.8.0-alpha.36 (2026-11-16): audit fixes
+
+- **Fixed: a closed agent kept running.** Closing an agent's tile (its ×, its row's ×, closing its workspace) left the agent program running unseen, still able to edit your files. It is now stopped.
+- **Fixed: minimizing an agent ended it** as an instance (its row and its file watching went). Agents can't be minimized now: fold their row in the sidebar instead.
+- **Fixed: a workspace switched from agents to the browser** forgot it was in browser mode once its agents closed.
+- **A mode no longer hides running terminals:** when agent or browser mode takes a workspace over, its terminals keep running and are listed in the sidebar as minimized, so you can bring them back or close them (× stops them).
+- **Fixed: "Invalid window handle: N"** could show in the command row when a tile closed while VVIM was resizing it.
+
+## VVIM 0.8.0-alpha.35 (2026-11-16): several folders, minimize, modes own their workspace
+
+- **Several folders in one workspace.** Alt+Shift+D adds a folder to the workspace (Alt+D still replaces or opens one). In the sidebar each folder is a parent row that folds open and shut (▾ / ▸); hover it for its ×, or right-click → remove from workspace. Find file (Alt+P) searches every folder. Terminals and Alt+R start in the focused file's folder.
+- **Pages stay with your files:** settings, find file and the other popup tiles are listed in the sidebar under the folders, instead of replacing the file tree.
+- **New: minimize** (the – button in a pane's header, or bind `minimize`). The tile leaves the layout and stays listed in the sidebar, muted, until you click it back or close it with its ×. A file with unsaved changes isn't closed from there.
+- **Agent mode owns its workspace.** Alt+Shift+A asks about that workspace's unsaved files, closes its tiles and folders, then asks which agent and which folder. The workspace is named ✳ agents (its number stays). Each agent instance is a parent row in the sidebar (its command and folder) that folds to show or hide the folder. Alt+Enter there starts another instance. An instance's header buttons show only while the pointer is on it. With no agent set up, nothing is closed.
+- **Browser mode owns its workspace too** (Alt+Shift+M): the workspace's files close first (unsaved ones asked about), and it is named ◎ browser.
+- **Unsaved changes are grouped by workspace** in the unsaved popup (`workspace 1 · code`, then its files); files no tile shows come last.
+- **Workspaces close from the sidebar:** hover a workspace row for its ×.
+- **Quieter panes (vrex):** the welcome has no header or footer, and the `❯` command row shows only while you type a command or search, or for a few seconds after a message.
+
+## VVIM 0.8.0-alpha.34 (2026-11-16): agent mode, several pages at once, hover info, macOS corners
+
+- **New: agent mode (Alt+Shift+A).** Pick one of your coding-agent programs: it runs in a terminal tile, one per workspace. Every file it writes opens live in a tile on its right, and the tile follows it to the next file. After 10 s without a change the tile closes; the next change opens it again. It stays open while you're in it. Pressing Alt+Shift+A again goes back to the agent's tile. List your agents' commands in Settings › editor › **agent commands** (`agent.commands`, comma separated); the installed ones are offered.
+- New settings in Settings › editor: **agent's files** (`agent.live_tile`) and **agent idle** (`agent.idle`, 2–300 s).
+- **vrex: several pages at once.** Settings, find file, change folder, keys, run, tests and the variables view each keep their own tile. Opening one no longer closes the other. The focused one gets the keys (move with Alt+arrows or click it), and opening a kind that's already open goes back to its tile. The sidebar's panes list names each one.
+- **vrex: unfocused terminals say TERMINAL** in their footer (other unfocused panes say NORMAL, which is their real mode).
+- **Browser pages follow VVIM's zoom** (Alt+Ctrl+= / -), times the page's own zoom (Ctrl+=).
+- **Tree guides off keeps the indent:** with Settings › tree › tree guides off, files still sit indented under their folder, without the lines.
+- **New: hover info.** Rest the mouse on a function, class, variable or library name and its type and docs show beside it (from the language server, as in other IDEs). Alt+I still shows them at the cursor. Setting: Settings › editor › hover info (`editor.hover`).
+- **Completion and signature help can be turned off:** Settings › editor › completion (`editor.completion`, suggestions while typing with their docs, applies at once) and signature help (`editor.signature`, a function's parameters while you type its arguments, applies on restart). Both were already on in VVIM's default config.
+- **New: macOS corners.** Settings › appearance › corner style (`rice.corners`): `rice` (each rice's own, as before), `macos` (smooth continuous corners, as macOS draws its windows) or `square`. **Corner radius** (`rice.radius`, was "pane corners") now goes up to 24 px.
+- **Fixed: HTML had no colours inside PHP files** (and CSS / JavaScript inside HTML): only the file's own language was installed for syntax colours, not the languages inside it. Now those install with it. The first time, VVIM says to restart for them to colour.
+- **Fixed: files lost their line numbers** after a notebook had been open in two tiles: the file opened next in one of them had no numbers. Restart VVIM to fix windows already affected.
+
+## VVIM 0.8.0-alpha.33 (2026-11-16): fixes from your screenshots, workspace numbers
+
+- **Fixed: files lost their line numbers** after a settings or picker tile had been open in their tile. The tile's own options (no numbers, no signs) now go back to yours when it closes.
+- **Fixed: clicking a heading in the notebook outline** turned that Markdown cell raw and shifted the rows. In vrex a Markdown cell stays rendered while the cursor is in it, and shows its Markdown only while you type in it.
+- **Workspace numbers follow the key:** Alt+5 goes to workspace 5, or makes it with the number 5 (not "the next one"). `+` takes the smallest free number. Numbers stay while the workspace lives; the sidebar and top bar list workspaces by number.
+- **New icons:** the browser's back, forward and reload, and the file tree's new file, new folder, refresh and collapse, are now line icons like the pane buttons.
+- The tree's guide lines (├ └ │) can be turned off in Settings › tree › tree guides.
+
+## VVIM 0.8.0-alpha.32 (2026-11-16): zoom, the rex theme, settings as a tile
+
+- **New: zoom** (Settings › appearance › zoom, `ui.scale`): 50–300 % for the whole window, code included, like a browser's zoom. Alt+Ctrl+= / Alt+Ctrl+- / Alt+Ctrl+0. Text stays sharp at any zoom. (Browser pages keep their own zoom, Ctrl+= in browser mode.)
+- **New theme: rex**, design 002's look: the panes are cards a shade lighter than the window behind them, code words aren't bold, headings are rose, `~` marks the lines past a file's end. New colour setting: window (behind the cards).
+- **vrex: settings and pickers are tiles.** Settings, find file, change folder, keys, run, tests and the variables view open in a tile beside your files (or in the empty tile you're on). You can split, maximize, move and close it like any tile, keep working in another tile while it stays open, and Alt+arrows move in and out of it. A file you pick opens in the tile you came from.
+- **vrex sidebar:** with settings focused it lists the workspace's panes (`panes · <workspace>`, click to go there); with a notebook focused it adds the notebook's headings (`outline · N cells`).
+- **vrex settings:** sections grouped as look / work / system; a narrow tile shows the settings alone (Tab goes through the sections).
+- **vrex notebook:** a toolbar under the header (▶ run all, ■ interrupt, ↻ restart, clear outputs, + code, + markdown, and the kernel, which opens the kernel picker), and the focused cell's row has ↑ ↓ + above + below, `code ⌄` (code ↔ markdown) and ×.
+- **vrex frame font** (`rice.font`, Inter by default): the sidebar, pane titles and settings labels, as design 002. Install Inter with `sudo pacman -S inter-font`; without it the default sans is used.
+- The settings sections' order is now appearance, bars, motion, theme editor, editor, layout, tree, keybinds, plugins, share, debug (both rices).
+
+## VVIM 0.8.0-alpha.31 (2026-11-16): vrex, every screen; crash fixes
+
+- **vrex: settings, pickers, keys, run and tests open as a pane** over your tiles (no dimmed backdrop), with a header (title, ×), a `❯` message row and a footer (`▸▸ SETTINGS`, `▸▸ PICKER`). The settings button in the sidebar lights up while settings is open.
+- **vrex settings controls:** switches (`on ●`), `‹ value ›` steppers, slider cells, outlined dropdowns, a `❯ appearance · 21 settings` line and dashed lines between rows.
+- **vrex browser:** back, forward, reload and the address (`❯` in teal, `private` in rose) sit in the browser pane's header; the footer says `▸▸ BROWSER`. No top bar.
+- **vrex notebook:** cells are a transcript: code in `❯` blocks, `cell [n]` with ▶ run / + below / × over the focused cell, then `● Out[n] · time`, `⎿` output, `● Error[n] · NameError`, `✳ Running…`, or `Ran cell [n] · no output`.
+- **New `.pdf` icon** in the tree and pane headers.
+- **Fixed (vrex):** a PDF page, plot or the welcome art drew over the pane's header, message row and footer. Notices were hidden while settings or a picker was open. Zen mode with vrex drew popups half in each look. Dragging the sidebar's edge landed 8 px off.
+- **Fixed crashes:** Alt+K crashed when a `vvim.bind` modifier had a non-English letter; importing a VS Code theme with a broken colour value could crash.
+- Key hints aren't shown in vrex (Alt+K lists the keys), as design 002 asks.
+
+## VVIM 0.8.0-alpha.30 (2026-11-16): the vrex rice
+
+- **New: Settings › appearance › rice.** `default` is VVIM's look as before (top bar, statusline, name tags). **`vrex`** is design 002: a sidebar on the left (VVIM, file search, `+` workspace, your workspaces with their number and pane count, the file tree, theme, settings and the clock) and every tile as a card with its own header, `❯` message row and footer. The rice is saved in state.lua, so an exported rice carries it.
+- **vrex pane header:** the file's icon, its name (in the mode's colour when focused), its folder, and five buttons: split right, split below, pop out (to a new workspace), maximize and close.
+- **vrex message row:** the command line, search and notices show in the focused pane's `❯` row.
+- **vrex footer:** `▸▸ MODE` and the file's path, then the branch, `+ ~ -` lines and `✗ ⚠` counts.
+- **New keys:** Alt+M maximizes the focused tile (again: restore). `pop_out` moves a tile to a new workspace (no default key; bind it in Settings › keybinds).
+- vrex settings: pane corners (0–14 px), pane gap, pane buttons, message row and pane footer.
+- **Not in vrex yet:** settings, pickers and the browser's address bar still open as before (popups, top bar); the notebook keeps its current cells; the statusline's visualizer and Python segment have no place in vrex yet.
+
+## VVIM 0.8.0-alpha.29 (2026-11-15): VVIM gets Neovim for you
+
+- **New: no Neovim, or one that's too old? VVIM offers to download it.** Before, VVIM closed without a word when it couldn't find Neovim 0.10 or newer. Now a window asks: **download Neovim** (the default, Enter) or **I'll install it myself** (m). The download is Neovim 0.12.6 from Neovim's releases, about 11 MB, checked against its published checksum, kept in `~/.local/share/vvim/nvim`. No password, and your system's packages aren't touched. This fixes Ubuntu 24.04, whose own Neovim is 0.9.
+- **New setting: Settings › editor › Neovim** (`neovim.source`): `auto` (your `nvim` when it's 0.10 or newer, else VVIM's own), `system`, or `vvim`. It applies on restart.
+- VVIM's own Neovim is for VVIM only: typing `nvim` in a terminal still runs your system's.
+
+## VVIM 0.8.0-alpha.28 (2026-11-15): apt on Debian and Ubuntu
+
+- **Debian and Ubuntu:** Settings › plugins › browser now installs WebKit and the video codecs with apt, in a terminal tile, as it does with pacman on Arch.
+- Every "install it with" message (running, debugging, a missing Python module, video codecs) gives the apt command and Debian's package names on Debian and Ubuntu.
+
+## VVIM 0.8.0-alpha.27 (2026-11-15): a .deb for Debian and Ubuntu
+
+- **New: install on Debian and Ubuntu (24.04 or newer).** `packaging/debian/build-deb.sh` builds a `.deb` for the release it runs on; install it with `sudo apt install ./packaging/debian/vvim_*.deb`. See the README. Ubuntu 24.04's own Neovim is too old (0.9): install Neovim 0.10 or newer from its releases first.
+- **Known limit:** on Debian and Ubuntu, Settings › plugins › browser can't install WebKit for you (it uses pacman); install `libwebkitgtk-6.0-4` with apt.
+
 ## VVIM 0.8.0-alpha.26 (2026-11-15): Python environments
 
 - **New: the environment menu** (Alt+Shift+E, or click the Python in the bottom bar). It lists the Pythons found for the file's project (its virtualenvs, the one on your PATH, the system one) with their versions, the active one marked. Pick one and everything in that folder uses it: running (Alt+R), tests, debugging and notebook kernels. It can also go back to automatic (the nearest virtualenv), create a `.venv` (with uv when it is installed) and install `requirements.txt` or `pyproject.toml`, install any package, or install Jupyter for notebooks. Installs run in a terminal tile, so you see them.

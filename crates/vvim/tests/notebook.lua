@@ -42,6 +42,20 @@ vim.api.nvim_buf_set_lines(buf, -1, -1, false, { "# %%", "a", "" })
 nb.write(buf, path)
 assert(table.concat(cells(path)[4].source) == "a\n", "a final newline was lost")
 
+-- Moving a cell up keeps its id and its outputs with it.
+local heads = {}
+for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+  if l:match("^# %%%%") then
+    table.insert(heads, i - 1)
+  end
+end
+local was = cells(path)
+nb.cell_action(buf, heads[3], "up")
+nb.write(buf, path)
+local moved = cells(path)
+assert(moved[2].id == was[3].id and moved[3].id == was[2].id, "cells 2 and 3 didn't swap")
+assert(vim.deep_equal(moved[2].outputs, was[3].outputs), "the moved cell lost its outputs")
+
 assert(nb.carriage("10%\r50%\r100%\ndone") == "100%\ndone")
 assert(nb.carriage("a\r") == "a\r")
 

@@ -140,20 +140,47 @@ local plugins = {
         end, css)
         pcall(vim.treesitter.query.set, "css", "highlights", "((plain_value) @constant)\n" .. table.concat(text, "\n"))
       end
-      -- Parsers install on the first file of their language.
+      -- The languages `lang`'s queries inject by name (HTML in PHP, CSS and JavaScript in
+      -- HTML): without their parsers those parts have no colours.
+      -- shortcut: one level only (a PHP file's <script> waits for an HTML file to install JavaScript), until nested injections go uncoloured in practice.
+      local function injected(lang)
+        local names = {}
+        for _, f in ipairs(vim.treesitter.query.get_files(lang, "injections")) do
+          for name in table.concat(vim.fn.readfile(f), "\n"):gmatch('injection%.language "([%w_]+)"') do
+            names[name] = true
+          end
+        end
+        return vim.tbl_keys(names)
+      end
+      -- Parsers install on the first file of their language, with the ones it injects.
       vim.api.nvim_create_autocmd("FileType", {
         callback = function(ev)
           local lang = vim.treesitter.language.get_lang(ev.match)
-          if not lang or pcall(vim.treesitter.start, ev.buf, lang) then
+          if not lang then
             return
           end
+          pcall(vim.treesitter.start, ev.buf, lang)
           local ok, ts = pcall(require, "nvim-treesitter")
-          if ok and vim.tbl_contains(ts.get_available(), lang) then
-            ts.install({ lang }):await(function()
+          -- Floats and scratch buffers (hover docs are Markdown) install nothing.
+          if not ok or vim.bo[ev.buf].buftype ~= "" then
+            return
+          end
+          local available, installed = ts.get_available(), ts.get_installed()
+          local missing = vim.tbl_filter(function(l)
+            return vim.tbl_contains(available, l) and not vim.tbl_contains(installed, l)
+          end, vim.list_extend({ lang }, injected(lang)))
+          if #missing > 0 then
+            -- The install ends in a libuv callback, where buffers can't be touched.
+            ts.install(missing):await(vim.schedule_wrap(function()
               if vim.api.nvim_buf_is_valid(ev.buf) then
                 pcall(vim.treesitter.start, ev.buf, lang)
               end
-            end)
+              -- shortcut: injected parsers installed in this session colour nothing until a restart (Neovim keeps the parts it had no parser for uncoloured, even in new buffers; seen with 0.12), until that is found and reset.
+              local injected_new = vim.tbl_filter(function(l) return l ~= lang end, missing)
+              if #injected_new > 0 then
+                vim.notify("vvim: installed " .. table.concat(injected_new, ", ") .. "; restart VVIM to colour them inside " .. lang .. " files")
+              end
+            end))
           end
         end,
       })
@@ -177,13 +204,20 @@ local plugins = {
     "saghen/blink.cmp",
     version = "1.*",
     event = "InsertEnter",
-    opts = {
-      keymap = { preset = "enter" },
-      completion = { documentation = { auto_show = true } },
-      signature = { enabled = true },
-      -- "kernel": a notebook's Jupyter kernel (vvim.lua), only in notebooks.
-      sources = { default = { "lsp", "path", "snippets", "buffer", "kernel" }, providers = { kernel = { name = "Kernel", module = "vvim.kernel_cmp", score_offset = 5 } } },
-    },
+    opts = function()
+      local vvim = require("vvim")
+      return {
+        -- `editor.completion` is read as you type, so turning it off applies at once.
+        enabled = function()
+          return vvim.get("editor.completion") ~= false and vim.bo.buftype ~= "prompt" and vim.b.completion ~= false
+        end,
+        keymap = { preset = "enter" },
+        completion = { documentation = { auto_show = true } },
+        signature = { enabled = vvim.get("editor.signature") ~= false },
+        -- "kernel": a notebook's Jupyter kernel (vvim.lua), only in notebooks.
+        sources = { default = { "lsp", "path", "snippets", "buffer", "kernel" }, providers = { kernel = { name = "Kernel", module = "vvim.kernel_cmp", score_offset = 5 } } },
+      }
+    end,
   },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
   { "folke/which-key.nvim", event = "VeryLazy", opts = { preset = "helix" } },

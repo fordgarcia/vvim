@@ -598,6 +598,40 @@ end
 
 local report_images
 
+--- Design 002 §12.2: a cell's result under its block. `● Out[n] · time` (or `● Error[n] ·
+--- name`, `✳ Running…`), then the output after `⎿`, indented; or one summary line.
+function M.transcript_output(book, c, rec)
+  local n = rec.count and tostring(rec.count) or " "
+  local took = rec.took and seconds(rec.took) or ""
+  local vl, error = { { { "", "" } } }, nil
+  for _, o in ipairs(rec.outputs) do
+    if o.output_type == "error" then
+      error = o.ename or "error"
+    end
+  end
+  if rec.running then
+    table.insert(vl, { { "✳ Running… ", "VvimNbRun" }, { "(" .. seconds(vim.uv.hrtime() - rec.running) .. " · cell [" .. n .. "])", "VvimNbMuted" } })
+  elseif error then
+    table.insert(vl, { { "● Error[" .. n .. "] · " .. error, "VvimNbErr" } })
+  elseif #rec.outputs > 0 then
+    table.insert(vl, { { "● ", "VvimNbOk" }, { "Out[" .. n .. "]" .. (took ~= "" and " · " .. took or ""), "VvimNbOut" } })
+  else
+    table.insert(vl, { { "Ran cell [" .. n .. "]" .. (took ~= "" and " in " .. took or "") .. " · no output", "VvimNbMuted" } })
+  end
+  local from = #vl
+  for _, o in ipairs(rec.outputs) do
+    add_output(vl, book.images, c.last, o)
+  end
+  for k = from + 1, #vl do
+    -- Image rows stay empty: VVIM draws the plot there.
+    -- A table row with no cells has no first piece.
+    if vl[k][1] and vl[k][1][1] ~= "" then
+      table.insert(vl[k], 1, { k == from + 1 and "  ⎿ " or "    ", "VvimNbMuted" })
+    end
+  end
+  api.nvim_buf_set_extmark(book.buf, ns, c.last, 0, { virt_lines = vl })
+end
+
 -- shortcut: every change redraws every cell's marks (and the run clock does twice a
 -- second), fine up to a few hundred cells; redraw only the changed cells if big notebooks lag.
 local function render(book)
@@ -613,7 +647,9 @@ local function render(book)
   local cursor = win ~= -1 and api.nvim_win_get_cursor(win)[1] - 1 or -1
   -- Boxes round code cells (design 004's mock) need the window's width.
   local info = win ~= -1 and vim.fn.getwininfo(win)[1]
-  book.boxed = info and setting("notebook.boxes", true) and info.width > info.textoff + 4
+  -- The vrex rice (design 002 §12) draws cells as a transcript: prompt blocks, no boxes.
+  book.transcript = setting("rice", "default") == "vrex"
+  book.boxed = not book.transcript and info and setting("notebook.boxes", true) and info.width > info.textoff + 4
   local plots = setting("notebook.plots", true)
   for i, c in ipairs(list) do
     local rec = c.rec
@@ -628,9 +664,20 @@ local function render(book)
     elseif rec.took then
       right = { { seconds(rec.took) .. "  ", "VvimNbMuted" }, { label, "VvimNbMuted" } }
     end
+    if book.transcript then
+      right = rec.running and { { "✳ running " .. seconds(vim.uv.hrtime() - rec.running), "VvimNbRun" } } or {}
+    end
     if here then
       -- The cursor's cell gets clickable buttons (design 004's notebook mock).
-      local buttons = { { "▶ run", "VvimNbButton", "run" }, { "+ below", "VvimNbButton", "below" }, { "×", "VvimNbButton", "delete" } }
+      local buttons = { { "▶ run", book.transcript and "VvimNbOk" or "VvimNbButton", "run" }, { "+ below", "VvimNbButton", "below" }, { "×", "VvimNbButton", "delete" } }
+      if book.transcript then
+        -- Design 002 §12.2's cell action row.
+        buttons = {
+          { "▶ run", "VvimNbOk", "run" }, { "↑", "VvimNbButton", "up" }, { "↓", "VvimNbButton", "down" },
+          { "+ above", "VvimNbButton", "above" }, { "+ below", "VvimNbButton", "below" },
+          { (rec.kind == "code" and "code" or "md") .. " ⌄", "VvimNbButton", "kind" }, { "×", "VvimNbButton", "delete" },
+        }
+      end
       if rec.kind ~= "code" then
         table.remove(buttons, 1)
       end
@@ -656,7 +703,13 @@ local function render(book)
         table.insert(book.buttons.actions, false)
       end
     end
-    api.nvim_buf_set_extmark(buf, ns, c.row, 0, { virt_text = { { string.rep("─", 500), boxed and edge or "VvimNbRule" } }, virt_text_pos = "overlay", priority = 300 })
+    local rule = { { string.rep("─", 500), boxed and edge or "VvimNbRule" } }
+    if book.transcript then
+      -- The header row: blank, or `cell [n]` over the focused cell (design 002 §12.2).
+      local name = here and rec.kind == "code" and ("cell [" .. (rec.count and tostring(rec.count) or " ") .. "]") or ""
+      rule = { { name, "VvimNbMuted" }, { string.rep(" ", 500), "VvimNbText" } }
+    end
+    api.nvim_buf_set_extmark(buf, ns, c.row, 0, { virt_text = rule, virt_text_pos = "overlay", priority = 300 })
     api.nvim_buf_set_extmark(buf, ns, c.row, 0, { virt_text = right, virt_text_pos = "right_align", priority = 310 })
     for row = c.row + 1, c.last do
       if rec.kind == "markdown" then
@@ -666,7 +719,9 @@ local function render(book)
         end
         api.nvim_buf_set_extmark(buf, ns, row, 0, { end_row = row + 1, hl_group = hashes and "VvimNbHeading" or "VvimNbText", priority = 250 })
         -- Rendered unless the cursor is in the cell, so editing shows the Markdown as typed.
-        if not here then
+        -- vrex: only while typing in it (design 002 §12.2), so going there (the sidebar's
+        -- outline) doesn't turn the text raw.
+        if not here or (book.transcript and not book.inserting) then
           for _, m in ipairs(M.markdown_marks(lines[row + 1])) do
             pcall(api.nvim_buf_set_extmark, buf, ns, row, m[1], { end_col = m[2], conceal = m[3], hl_group = m[4], priority = 260 })
           end
@@ -682,13 +737,16 @@ local function render(book)
           end
         end
       elseif rec.kind == "code" then
-        api.nvim_buf_set_extmark(buf, ns, row, 0, { line_hl_group = "VvimNbCell", priority = 50 })
+        local block = book.transcript and (here and "VvimNbBlockFocus" or "VvimNbBlock") or "VvimNbCell"
+        api.nvim_buf_set_extmark(buf, ns, row, 0, { line_hl_group = block, priority = 50 })
         if boxed then
           api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_text = { { "│", edge } }, virt_text_pos = "right_align", priority = 300 })
         end
       end
     end
-    if rec.kind == "code" and #rec.outputs > 0 then
+    if book.transcript and rec.kind == "code" and (#rec.outputs > 0 or rec.running or rec.count) then
+      M.transcript_output(book, c, rec)
+    elseif rec.kind == "code" and #rec.outputs > 0 then
       local vl = { { { "", "" } } }
       local first = #book.images
       for _, o in ipairs(rec.outputs) do
@@ -738,6 +796,14 @@ function M.column()
   local c = i and book.list[i]
   local boxed = book.boxed and c and c.rec.kind == "code"
   local edge = (here and "%#VvimNbBoxFocus#" or "%#VvimNbBox#")
+  if book.transcript then
+    -- A prompt block's left edge: `❯` on its first row, the block's colour below.
+    if vim.v.virtnum ~= 0 or not c or c.rec.kind ~= "code" or lnum == c.row + 1 then
+      return string.rep(" ", 7)
+    end
+    local hl = here and "%#VvimNbPromptFocus#" or "%#VvimNbPrompt#"
+    return "%#Normal#    " .. hl .. (lnum == c.row + 2 and " ❯ " or "   ") .. "%*"
+  end
   if vim.v.virtnum ~= 0 or not c or c.row + 1 ~= lnum or c.rec.kind ~= "code" then
     -- A boxed code cell's source rows: the box's left edge ends the gutter.
     local side = boxed and vim.v.virtnum == 0 and edge .. "│%*" or " "
@@ -756,7 +822,22 @@ function M.status(book)
   if win ~= -1 then
     row = api.nvim_win_get_cursor(win)[1]
   end
+  -- The Markdown headings, for the vrex sidebar's outline (design 002 §5.3): { row, text }.
+  local outline = {}
+  if book.list then
+    for _, c in ipairs(book.list) do
+      if c.rec.kind == "markdown" then
+        for _, line in ipairs(api.nvim_buf_get_lines(buf, c.row + 1, c.last + 1, false)) do
+          local hashes, text = line:match("^(#+)%s+(.+)")
+          if hashes then
+            table.insert(outline, { c.row + 1, string.rep("  ", #hashes - 1) .. text })
+          end
+        end
+      end
+    end
+  end
   vim.b[buf].vvim_nb = {
+    outline = outline,
     kernel = book.display or book.kernel,
     state = book.state,
     cell = book.cell_at and book.cell_at[row] or 0,
@@ -1294,11 +1375,40 @@ local actions = {
 }
 
 --- A header button (`render`'s `book.buttons`) on the cell whose header is `row`.
+--- Swaps two neighbouring cells (`a` above `b`), keeping each one's record (and outputs):
+--- their header marks are dropped and made again at the new rows. Returns `a`'s new row.
+local function swap(book, a, b)
+  local buf = book.buf
+  for _, row in ipairs({ a.row, b.row }) do
+    for _, m in ipairs(api.nvim_buf_get_extmarks(buf, heads, { row, 0 }, { row, 0 }, {})) do
+      api.nvim_buf_del_extmark(buf, heads, m[1])
+    end
+  end
+  local la = api.nvim_buf_get_lines(buf, a.row, a.last + 1, false)
+  local lb = api.nvim_buf_get_lines(buf, b.row, b.last + 1, false)
+  api.nvim_buf_set_lines(buf, a.row, b.last + 1, false, vim.list_extend(vim.list_extend({}, lb), la))
+  book.recs[api.nvim_buf_set_extmark(buf, heads, a.row, 0, { invalidate = true })] = b.rec
+  book.recs[api.nvim_buf_set_extmark(buf, heads, a.row + #lb, 0, { invalidate = true })] = a.rec
+  return a.row + #lb
+end
+
 local function press(book, row, action)
   local list = cells(book)
   for i, c in ipairs(list) do
     if c.row == row then
-      if action == "run" then
+      if action == "up" and i > 1 then
+        swap(book, list[i - 1], c)
+        go(cells(book)[i - 1])
+      elseif action == "down" and i < #list then
+        swap(book, c, list[i + 1])
+        go(cells(book)[i + 1])
+      elseif action == "above" then
+        insert(book, c.row, "code")
+      elseif action == "kind" then
+        -- The header's text alone changes, so its mark (and the cell's record) stays.
+        local old = api.nvim_buf_get_lines(book.buf, c.row, c.row + 1, false)[1]
+        api.nvim_buf_set_text(book.buf, c.row, 0, c.row, #old, { header(c.rec.kind == "code" and "markdown" or "code") })
+      elseif action == "run" then
         go(c)
         M.run(book.buf, false)
       elseif action == "below" then
@@ -1312,6 +1422,48 @@ local function press(book, row, action)
       end
       return schedule_render(book)
     end
+  end
+end
+
+--- The vrex notebook toolbar (design 002 §12.1): `run_all`, `interrupt`, `restart`,
+--- `clear` (outputs), `code` / `markdown` (a new cell at the end), `kernel` (the picker).
+function M.toolbar(buf, action)
+  local book = books[buf]
+  if not book then
+    return
+  end
+  local list = cells(book)
+  if action == "run_all" then
+    for _, c in ipairs(list) do
+      if c.rec.kind == "code" then
+        go(c)
+        M.run(buf, false)
+      end
+    end
+  elseif action == "interrupt" and book.job and book.state == "busy" then
+    send(book, { op = "interrupt" })
+  elseif action == "restart" then
+    M.restart(buf)
+  elseif action == "clear" then
+    for _, c in ipairs(list) do
+      c.rec.outputs, c.rec.count, c.rec.took = {}, nil, nil
+    end
+    -- The file still has them until it is saved.
+    vim.bo[buf].modified = true
+    schedule_render(book)
+  elseif action == "code" or action == "markdown" then
+    insert(book, list[#list] and list[#list].last + 1 or 0, action)
+    schedule_render(book)
+  elseif action == "kernel" then
+    M.kernels(buf)
+  end
+end
+
+--- A cell button's action (`run`, `up`, `down`, `above`, `below`, `kind`, `delete`) on the
+--- cell whose header is `row`.
+function M.cell_action(buf, row, action)
+  if books[buf] then
+    press(books[buf], row, action)
   end
 end
 
@@ -1379,22 +1531,25 @@ local function keys(buf)
 end
 
 -- Windows show the gutter while the notebook is in them, and get their own back after.
-local OWN = { number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0", conceallevel = 2, wrap = false, statuscolumn = "%{%v:lua.require'vvim.notebook'.column()%}" }
+local OWN = { number = false, relativenumber = false, signcolumn = "no", foldcolumn = "0", conceallevel = 2, concealcursor = "nc", wrap = false, statuscolumn = "%{%v:lua.require'vvim.notebook'.column()%}" }
 
+-- Local values only (`:setlocal`): `vim.wo` also set the window's own default, which the
+-- next file opened there copied, so it had no line numbers (BufWinLeave doesn't come while
+-- the notebook is still shown in another window).
 local function enter_window(book, win)
   book.saved[win] = book.saved[win] or {}
   for k, v in pairs(OWN) do
     if book.saved[win][k] == nil then
-      book.saved[win][k] = vim.wo[win][k]
+      book.saved[win][k] = api.nvim_get_option_value(k, { scope = "local", win = win })
     end
-    vim.wo[win][k] = v
+    api.nvim_set_option_value(k, v, { scope = "local", win = win })
   end
 end
 
 local function leave_window(book, win)
   for k, v in pairs(book.saved[win] or {}) do
     if api.nvim_win_is_valid(win) then
-      vim.wo[win][k] = v
+      api.nvim_set_option_value(k, v, { scope = "local", win = win })
     end
   end
   book.saved[win] = nil
@@ -1499,13 +1654,21 @@ function M.read(buf, path, bridge)
     if vim.b[buf].vvim_cell then
       cell_mode(buf, false)
     end
+    book.inserting = true
+    schedule_render(book)
+  end })
+  api.nvim_create_autocmd("InsertLeave", { group = group, buffer = buf, callback = function()
+    book.inserting = false
+    schedule_render(book)
   end })
   api.nvim_create_autocmd("BufWinEnter", { group = group, buffer = buf, callback = function()
     enter_window(book, api.nvim_get_current_win())
     report_images()
   end })
   api.nvim_create_autocmd("BufWinLeave", { group = group, buffer = buf, callback = function()
-    leave_window(book, vim.fn.bufwinid(buf))
+    -- The window it leaves is the current one; `bufwinid` is the first showing it.
+    local win = api.nvim_get_current_win()
+    leave_window(book, api.nvim_win_get_buf(win) == buf and win or vim.fn.bufwinid(buf))
     report_images()
   end })
   api.nvim_create_autocmd({ "BufWipeout", "BufDelete" }, { group = group, buffer = buf, callback = function()
@@ -1601,6 +1764,11 @@ local function colours()
   hl("VvimNbLink", { link = "Underlined" })
   hl("VvimNbBold", { bold = true })
   hl("VvimNbItalic", { italic = true })
+  hl("VvimNbBlock", { link = "CursorLine" })
+  hl("VvimNbBlockFocus", { link = "Visual" })
+  hl("VvimNbPrompt", { link = "CursorLine" })
+  hl("VvimNbPromptFocus", { link = "Visual" })
+  hl("VvimNbOk", { link = "DiagnosticOk" })
 end
 colours()
 api.nvim_create_autocmd("ColorScheme", { callback = colours })

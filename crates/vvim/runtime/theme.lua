@@ -30,7 +30,8 @@ M.colors = c
 --- VVIM sends the chosen theme's roles (`{ bg = "#0b0d0b", … }`); applied now if this
 --- scheme is the one in use. `scheme_file`: a picked Omarchy theme's neovim.lua, whose
 --- colour scheme then draws the code; `following`: Omarchy's current theme does.
-function M.use(roles, scheme_file, following)
+function M.use(roles, scheme_file, following, name)
+  M.name = name
   for k, v in pairs(roles) do
     c[k] = v
   end
@@ -69,6 +70,7 @@ function M.load()
   local hl = function(name, spec)
     vim.api.nvim_set_hl(0, name, spec)
   end
+  local rex = M.name == "rex"
   local groups = {
     Normal = { fg = c.fg, bg = c.bg },
     NormalFloat = { fg = c.fg, bg = c.popup },
@@ -108,15 +110,16 @@ function M.load()
     Todo = { fg = c.black, bg = c.sand, bold = true },
 
     Comment = { fg = c.muted, italic = true },
-    Keyword = { fg = c.rose_text, bold = true },
-    Statement = { fg = c.rose_text, bold = true },
+    -- Design 002 §3 (rex): bold only for headings, never for code words.
+    Keyword = { fg = c.rose_text, bold = not rex },
+    Statement = { fg = c.rose_text, bold = not rex },
     Conditional = { fg = c.rose_text, bold = true },
     Repeat = { fg = c.rose_text, bold = true },
     Include = { fg = c.rose_text, bold = true },
     PreProc = { fg = c.rose_text },
     String = { fg = c.sage },
     Character = { fg = c.sage },
-    Function = { fg = c.sand, bold = true },
+    Function = { fg = c.sand, bold = not rex },
     Number = { fg = c.teal_text },
     Float = { fg = c.teal_text },
     Boolean = { fg = c.teal_text },
@@ -165,7 +168,7 @@ function M.load()
     ["@comment.warning"] = { fg = c.black, bg = c.sand, bold = true },
     ["@comment.note"] = { fg = c.black, bg = c.teal_text, bold = true },
     ["@markup.heading"] = { fg = c.sand, bold = true },
-    ["@markup.heading.1"] = { fg = c.sand, bold = true },
+    ["@markup.heading.1"] = { fg = rex and c.rose_text or c.sand, bold = true },
     ["@markup.heading.2"] = { fg = c.rose_text, bold = true },
     ["@markup.heading.3"] = { fg = c.sage, bold = true },
     ["@markup.heading.4"] = { fg = c.teal_text, bold = true },
@@ -209,7 +212,7 @@ function M.load()
     VvimNbFocus = { fg = c.sage },
     VvimNbOut = { fg = c.fg },
     VvimNbErr = { fg = c.red_text },
-    VvimNbHeading = { fg = c.sand, bold = true },
+    VvimNbHeading = { fg = rex and c.fg or c.sand, bold = true },
     VvimNbText = { fg = c.fg2 },
     VvimNbButton = { fg = c.fg },
     VvimNbBox = { fg = c.line },
@@ -219,6 +222,11 @@ function M.load()
     VvimNbLink = { fg = c.teal, underline = true },
     VvimNbBold = { fg = c.fg, bold = true },
     VvimNbItalic = { fg = c.fg2, italic = true },
+    VvimNbBlock = { bg = c.raised },
+    VvimNbBlockFocus = { bg = c.select },
+    VvimNbPrompt = { fg = c.fg2, bg = c.raised },
+    VvimNbPromptFocus = { fg = c.moss, bg = c.select, bold = true },
+    VvimNbOk = { fg = c.moss },
   }
   for name, spec in pairs(groups) do
     hl(name, spec)

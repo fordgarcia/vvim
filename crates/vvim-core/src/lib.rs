@@ -7,6 +7,7 @@ pub mod grid;
 pub mod java;
 pub mod launch;
 pub mod layout;
+pub mod neovim;
 pub mod python;
 pub mod run;
 pub mod tiles;

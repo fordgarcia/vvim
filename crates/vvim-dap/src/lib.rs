@@ -84,10 +84,10 @@ pub fn plan(file: &Path, out_dir: &Path, host: &Host) -> Result<Plan, String> {
     };
     let native = |compiler: &str, args: &[&str]| -> Result<Plan, String> {
         if !found("gdb") {
-            return Err("gdb is not installed. Install it with: sudo pacman -S gdb".into());
+            return Err(format!("gdb is not installed. Install it with: {}", vvim_core::run::install(&["gdb"])));
         }
         if !found(compiler) {
-            return Err(format!("{compiler} is not installed. Install it with: sudo pacman -S {}", vvim_core::run::package_for(compiler)));
+            return Err(format!("{compiler} is not installed. Install it with: {}", vvim_core::run::install(&[compiler])));
         }
         let mut build = vec![compiler.to_string()];
         build.extend(args.iter().map(|a| a.to_string()));
@@ -100,10 +100,10 @@ pub fn plan(file: &Path, out_dir: &Path, host: &Host) -> Result<Plan, String> {
         "rs" => match vvim_core::run::cargo_root(&cwd, host.folder.as_deref()) {
             Some(root) => {
                 if !found("gdb") {
-                    return Err("gdb is not installed. Install it with: sudo pacman -S gdb".into());
+                    return Err(format!("gdb is not installed. Install it with: {}", vvim_core::run::install(&["gdb"])));
                 }
                 if !found("cargo") {
-                    return Err("cargo is not installed. Install it with: sudo pacman -S rustup".into());
+                    return Err(format!("cargo is not installed. Install it with: {}", vvim_core::run::install(&["cargo"])));
                 }
                 let (package, bin, program) = cargo_binary(&root, file)?;
                 let build = vec!["cargo".into(), "build".into(), "-p".into(), package, "--bin".into(), bin];
@@ -114,7 +114,7 @@ pub fn plan(file: &Path, out_dir: &Path, host: &Host) -> Result<Plan, String> {
         "py" => {
             let Some(python) = host.pythons.iter().find(|p| (host.python_has)(p, "debugpy")) else {
                 let first = host.pythons.first().map_or_else(|| "python3".into(), |p| p.display().to_string());
-                return Err(format!("debugpy is not installed for {first}. Install it with: sudo pacman -S python-debugpy (or {first} -m pip install debugpy in a .venv)"));
+                return Err(format!("debugpy is not installed for {first}. Install it with: {} (or {first} -m pip install debugpy in a .venv)", vvim_core::run::install(&["python-debugpy"])));
             };
             Ok(Plan {
                 adapter: "debugpy".into(),
@@ -130,7 +130,7 @@ pub fn plan(file: &Path, out_dir: &Path, host: &Host) -> Result<Plan, String> {
         // source maps when a launch config points at compiled JavaScript.
         "js" | "mjs" | "cjs" | "ts" | "mts" | "cts" => {
             let Some(node) = &host.node else {
-                return Err("Node.js is not installed. Install it with: sudo pacman -S nodejs".into());
+                return Err(format!("Node.js is not installed. Install it with: {}", vvim_core::run::install(&["nodejs"])));
             };
             let Some(server) = &host.js_debug else {
                 return Err("js-debug is not installed. Install it with: yay -S vscode-js-debug-bin (AUR)".into());
@@ -453,7 +453,7 @@ mod tests {
         let system_only = |p: &Path, _: &str| p == Path::new("python3");
         assert_eq!(plan(Path::new("/w/a.py"), Path::new("/o"), &host(&all, &system_only)).unwrap().cmd[0], "python3");
         assert!(plan(Path::new("/w/a.py"), Path::new("/o"), &host(&all, &|_, _| false)).unwrap_err().contains("debugpy"));
-        assert!(plan(Path::new("/w/m.c"), Path::new("/o"), &host(&|p| p != "gdb", &any)).unwrap_err().contains("pacman -S gdb"));
+        assert!(plan(Path::new("/w/m.c"), Path::new("/o"), &host(&|p| p != "gdb", &any)).unwrap_err().contains(" gdb"));
         assert!(plan(Path::new("/w/a.go"), Path::new("/o"), &host(&all, &any)).unwrap_err().contains(".go"));
         let js = plan(Path::new("/w/a.ts"), Path::new("/o"), &host(&all, &any)).unwrap();
         assert_eq!((js.adapter.as_str(), js.listens), ("js-debug", true));
