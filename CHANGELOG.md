@@ -1,5 +1,37 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.42 (2026-11-17): a new README
+
+- **The README shows instead of tells:** both rices up top, then one picture each for settings, agent mode, browser mode, notebooks and the PDF viewer, and the theme picker for themes. The old grid of layout and theme pictures is gone.
+- Agent mode is now in the README's key table (Alt+Shift+A).
+
+## VVIM 0.8.0-alpha.41 (2026-11-17): browser mode owns its workspace again, settings fit narrow tiles
+
+- **Browser mode closes the workspace's folders again** (as in alpha.35): Alt+Shift+M asks about unsaved files only when there are some, closes that workspace's folders and tiles, names it ◎ browser and opens the browser there. Pressed again with the browser focused, it closes it and the workspace is an ordinary empty one. The browser stays a tile, so settings and other pages still open beside it.
+- **Settings work in a narrow tile:** the `❯` before the section's name opens a dropdown of every section (▾ while open), since the sections column doesn't fit. Rows stack there: the name on top, its control underneath, so every control can be read and clicked (the help line is left out until the tile is wider).
+- **Fixed: colour fields** (theme editor) were wider than a narrow tile and covered their names; **the keys page** ran its keys and descriptions past its box in a small tile (they are cut with … now).
+
+## VVIM 0.8.0-alpha.40 (2026-11-17): the browser is a tile
+
+- **The browser is a tile now.** Alt+Shift+M opens it beside your files in the current workspace; nothing is closed first. Pressed again it goes to the browser's tile, and pressed in that tile it closes it (its tabs are kept for next time). Opening it in another workspace moves it there.
+- **Its keys follow the focus:** while its tile has the focus, the browser's keys (Ctrl+L, Ctrl+T, Ctrl+W…), its address and its tabs in the sidebar apply; move to another tile (Alt+arrows or a click) and your editor keys and file tree are back. A click in the page or its header focuses it.
+- Settings, find file and other pages open as tiles beside the browser too, and an unfocused browser fades like other tiles.
+- The browser can't be minimized: Alt+W closes it, Alt+Shift+M brings it back with its tabs.
+
+## VVIM 0.8.0-alpha.39 (2026-11-17): agent mode finished, narrow pages fixed
+
+- **The agent's file tile jumps to what changed:** each time the agent edits a file, its tile scrolls to the first changed line (centred). For a file not shown before, git tells where the change is.
+- **Your own saves stay yours:** saving a file in another tile no longer shows it in the agent's file tile; only the agent's writes do.
+- **Folders the agent makes are followed:** files written into folders created after the agent started (or deleted and made again, or renamed) open in its tile too, and the sidebar shows them as they appear.
+- **`:q` in an agent's tile ends it** at once, without the "end agent?" question (that stays for Alt+W, its × and its row's ×).
+- **Fixed: find file and change folder in a narrow tile** (vrex) drew their side column's titles over the list.
+- **Fixed: the keys dialog** (Settings › keybinds › press keys) dimmed where it covered its settings page once another tile had the focus.
+
+## VVIM 0.8.0-alpha.38 (2026-11-17): unfocused tiles dim, pages answer the first click
+
+- **Unfocused tiles dim** (design 002): every tile but the focused one fades toward the window colour, pages included, so the one you type in stands out. Settings › tiles › **dim unfocused** (`tiles.unfocused_dim`, 0–1, default 0.25; 0 turns it off).
+- **A click on a page in another tile acts at once** (vrex): clicking a setting's toggle, a row or a button on a page whose tile isn't focused both focuses it and does what you clicked, instead of only focusing it first.
+
 ## VVIM 0.8.0-alpha.37 (2026-11-16): agents and workspaces fixes, macOS corners on highlights
 
 - **Scrolling a full-screen agent works.** An agent that runs full screen scrolls its own history; the wheel over its tile now always reaches it, even after you clicked another tile.

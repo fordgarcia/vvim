@@ -259,7 +259,7 @@ mod tests {
         ext("someone.unknown-1", r#"{ "publisher": "someone", "name": "unknown" }"#);
         ext("x.snips-1", r#"{ "publisher": "x", "name": "snips", "contributes": { "snippets": [{ "language": "python", "path": "./py.json" }] } }"#);
         std::fs::write(exts.join("x.snips-1/py.json"), "{}").unwrap();
-        let report = import(&[exts.clone()], &[], &config).unwrap();
+        let report = import(std::slice::from_ref(&exts), &[], &config).unwrap();
         assert_eq!(report.servers, vec!["ruff"]);
         assert_eq!((report.plugins, report.snippets), (1, 1));
         assert_eq!(report.unmatched, vec!["someone.unknown"]);

@@ -294,10 +294,41 @@ function M.agent_wheel(win, dir, n, grid, row, col)
   end
 end
 
+-- When Neovim last wrote each buffer: the user's saves aren't shown as the agent's writes.
+vim.api.nvim_create_autocmd("BufWritePost", { callback = function(args)
+  vim.b[args.buf].vvim_saved_at = vim.uv.now()
+end })
+
+--- The first line the agent changed in the current buffer: against `old` (its lines before
+--- the reload), else against git's last commit. nil: unknown (a new or untracked file).
+local function agent_first_change(old, path)
+  if old then
+    local new = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+    local hunks = (vim.text and vim.text.diff or vim.diff)(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices" })
+    local first = hunks and hunks[1]
+    -- {start_a, count_a, start_b, count_b}: a deletion's count_b is 0 and its start_b the line before.
+    return first and first[3] + (first[4] == 0 and 1 or 0)
+  end
+  local diff = vim.fn.systemlist({ "git", "-C", vim.fs.dirname(path), "diff", "--no-color", "-U0", "--", path })
+  for _, l in ipairs(vim.v.shell_error == 0 and diff or {}) do
+    local start, count = l:match("^@@ %-%S+ %+(%d+),?(%d*) @@")
+    if start then
+      return tonumber(start) + (count == "0" and 1 or 0)
+    end
+  end
+end
+
 --- Shows `path` in the agent's live tile (made on the agent's right when `live` is gone),
---- reloaded from the disk unless the user changed it there. The focus stays where it is.
---- Returns the live window.
+--- reloaded from the disk unless the user changed it there, at its first changed line. The
+--- focus stays where it is. Returns the live window.
 function M.agent_show(agent, live, path)
+  local b = vim.fn.bufnr(path)
+  -- shortcut: an agent's write within 2 s of the user saving the same file is skipped too, until that race shows up in practice.
+  if b > 0 and vim.b[b].vvim_saved_at and vim.uv.now() - vim.b[b].vvim_saved_at < 2000 then
+    return live
+  end
+  -- A file not loaded before is compared by git (`agent_first_change`).
+  local old = b > 0 and vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_lines(b, 0, -1, false) or nil
   if not vim.api.nvim_win_is_valid(live) then
     if not vim.api.nvim_win_is_valid(agent) then
       return -1
@@ -308,6 +339,11 @@ function M.agent_show(agent, live, path)
     pcall(vim.cmd.edit, vim.fn.fnameescape(path))
     if not vim.bo.modified then
       pcall(vim.cmd, "silent edit!")
+    end
+    local line = agent_first_change(old, path)
+    if line then
+      vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(line, vim.api.nvim_buf_line_count(0))), 0 })
+      vim.cmd("normal! zz")
     end
   end)
   return live
@@ -571,7 +607,7 @@ vim.api.nvim_create_autocmd("TabLeave", {
       return
     end
     vim.schedule(function()
-      if not vim.api.nvim_tabpage_is_valid(tab) or tab == vim.api.nvim_get_current_tabpage() or not vim.t[tab].vvim_nofolder or vim.t[tab].vvim_browser then
+      if not vim.api.nvim_tabpage_is_valid(tab) or tab == vim.api.nvim_get_current_tabpage() or not vim.t[tab].vvim_nofolder then
         return
       end
       for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do

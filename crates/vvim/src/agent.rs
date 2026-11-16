@@ -1,10 +1,12 @@
 //! Agent mode (Alt+Shift+A): a coding agent's CLI in a terminal tile, and the files it
 //! writes opened live in a tile on its right. Edits are noticed by watching the workspace
-//! folder, so every agent works without its own hooks.
+//! folder, so every agent works without its own hooks; the user's own saves are told apart
+//! in `vvim.lua` (`agent_show`).
 
 use gtk4::gio::prelude::*;
 use gtk4::{gio, glib};
 use rmpv::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -40,51 +42,77 @@ pub struct Agent {
     pub edits: u64,
     /// The file last written, shown once a burst of events settles.
     pending: Option<PathBuf>,
-    monitors: Vec<gio::FileMonitor>,
+    monitors: HashMap<PathBuf, gio::FileMonitor>,
 }
 
 impl Agent {
     pub fn new(tab: i64, win: i64, program: String, folder: PathBuf) -> Self {
-        Agent { tab, program, folder, win, live: None, edits: 0, pending: None, monitors: Vec::new() }
+        Agent { tab, program, folder, win, live: None, edits: 0, pending: None, monitors: HashMap::new() }
     }
 
-    /// Watches `root` and its folders; `on_file` gets each file written, created or moved in.
-    /// shortcut: folders made after the agent started aren't watched, until an agent's work in a new folder goes unseen in practice.
-    pub fn watch(&mut self, root: &Path, on_file: impl Fn(PathBuf) + Clone + 'static) {
-        let mut stack = vec![root.to_path_buf()];
+    /// Watches `top` and its folders under the agent's folder; each file written, created or
+    /// moved in, and each folder made, goes to `agent_wrote`. Returns the newest file already
+    /// there: a new folder's files may be written before its watch starts.
+    pub fn watch(&mut self, top: &Path) -> Option<PathBuf> {
+        // At the start nothing is shown, so the files aren't stat'ed.
+        let report = top != self.folder;
+        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+        let mut stack = vec![top.to_path_buf()];
         while let Some(dir) = stack.pop() {
             if self.monitors.len() >= MAX_DIRS {
                 break;
             }
-            self.watch_dir(root, &dir, on_file.clone());
+            self.watch_dir(&dir);
             let Ok(entries) = std::fs::read_dir(&dir) else { continue };
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().into_owned();
                 // Hidden folders' files are never shown (`wanted`), so they aren't watched.
                 if e.file_type().is_ok_and(|t| t.is_dir()) && !skipped(&name) && !name.starts_with('.') {
                     stack.push(e.path());
+                } else if report
+                    && let Ok(at) = e.metadata().and_then(|m| m.modified())
+                    && newest.as_ref().is_none_or(|(t, _)| at > *t)
+                    && wanted(&self.folder, &e.path())
+                {
+                    newest = Some((at, e.path()));
                 }
             }
         }
+        newest.map(|(_, p)| p)
     }
 
-    /// shortcut: every write counts as the agent's, so a file the user saves in another tile shows in the live tile too, until agent hooks (per agent) tell the two apart.
-    fn watch_dir(&mut self, root: &Path, dir: &Path, on_file: impl Fn(PathBuf) + Clone + 'static) {
-        let root = root.to_path_buf();
+    fn watch_dir(&mut self, dir: &Path) {
+        let (root, win) = (self.folder.clone(), self.win);
         let Ok(m) = gio::File::for_path(dir).monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, None::<&gio::Cancellable>) else { return };
         m.connect_changed(move |_, file, other, event| {
             use gio::FileMonitorEvent as E;
+            // A deleted folder's watch goes, so folders made and removed don't fill MAX_DIRS.
+            if matches!(event, E::Deleted | E::MovedOut)
+                && let Some(p) = file.path()
+            {
+                with(|a| a.agent_unwatch(win, &p));
+                return;
+            }
+            // A folder renamed: its old name's watch goes; the new name is watched below.
+            if event == E::Renamed
+                && let Some(p) = file.path()
+            {
+                with(|a| a.agent_unwatch(win, &p));
+            }
             let path = match event {
                 E::ChangesDoneHint | E::Created | E::MovedIn => file.path(),
                 // An atomic write: a temporary file renamed over the real one.
                 E::Renamed => other.and_then(|o| o.path()),
                 _ => None,
             };
-            if let Some(p) = path.filter(|p| wanted(&root, p)) {
-                on_file(p);
+            if let Some(p) = path.filter(|p| wanted(&root, p) || folder_wanted(&root, p)) {
+                with(|a| a.agent_wrote(win, p));
             }
         });
-        self.monitors.push(m);
+        // A folder made again after it was deleted replaces its old watch.
+        if let Some(old) = self.monitors.insert(dir.to_path_buf(), m) {
+            old.cancel();
+        }
     }
 }
 
@@ -121,17 +149,29 @@ impl App {
                 };
                 a.modes.insert(tab, "agent");
                 let mut agent = Agent::new(tab, win, program, root.clone());
-                agent.watch(&root, move |path| {
-                    with(|a| a.agent_wrote(win, path));
-                });
+                agent.watch(&root);
                 a.agents.push(agent);
             });
         })));
     }
 
+    /// `path` is gone from the agent at `win`'s folder: its watch goes (nothing when it was a file).
+    fn agent_unwatch(&mut self, win: i64, path: &Path) {
+        if let Some(m) = self.agents.iter_mut().find(|a| a.win == win).and_then(|a| a.monitors.remove(path)) {
+            m.cancel();
+        }
+    }
+
     /// A file the agent at `win` wrote: shown once its events settle (one write sends several).
+    /// A folder it made is watched from now on.
     fn agent_wrote(&mut self, win: i64, path: PathBuf) {
         let Some(agent) = self.agents.iter_mut().find(|a| a.win == win) else { return };
+        let path = if path.is_dir() {
+            let Some(file) = agent.watch(&path) else { return };
+            file
+        } else {
+            path
+        };
         if agent.pending.replace(path).is_none() {
             glib::timeout_add_local_once(Duration::from_millis(200), move || {
                 with(|a| a.agent_show(win));
@@ -140,6 +180,8 @@ impl App {
     }
 
     fn agent_show(&mut self, win: i64) {
+        // The agent's new files and folders show in the sidebar too.
+        self.refresh_tree(true);
         let live_tile = self.settings.flag("agent.live_tile");
         let idle = Duration::from_secs_f64(self.settings.num("agent.idle"));
         let Some(agent) = self.agents.iter_mut().find(|a| a.win == win) else { return };
@@ -207,6 +249,14 @@ fn skipped(name: &str) -> bool {
     SKIP.contains(&name)
 }
 
+/// A folder under `root` whose files `wanted` would show.
+fn folder_wanted(root: &Path, path: &Path) -> bool {
+    path.is_dir() && path.strip_prefix(root).is_ok_and(|rel| rel.components().all(|c| {
+        let c = c.as_os_str().to_string_lossy();
+        !skipped(&c) && !c.starts_with('.')
+    }))
+}
+
 /// A file an agent wrote under `root`: not a folder, a hidden or skipped folder's file, nor
 /// an editor's swap or backup file.
 pub fn wanted(root: &Path, path: &Path) -> bool {
@@ -237,6 +287,9 @@ mod tests {
         assert!(!wanted(&dir, &dir.join("src/.main.rs.swp")));
         assert!(!wanted(&dir, &dir.join("target/out.rs")));
         assert!(!wanted(&dir, &dir.join("src")));
+        assert!(folder_wanted(&dir, &dir.join("src")));
+        assert!(!folder_wanted(&dir, &dir.join("target")));
+        assert!(!folder_wanted(&dir, &dir.join("src/main.rs")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

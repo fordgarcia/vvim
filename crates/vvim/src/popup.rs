@@ -70,6 +70,9 @@ pub enum Opt {
 /// A setting's dropdown under its control. Typing filters it; `free` rows also offer the
 /// typed text itself (an address, a path, a font not listed); `multi` rows tick names in a
 /// comma-separated list and stay open.
+/// The sections dropdown's key: not a setting (`SettingsPage::picked`).
+const SECTION_PICK: &str = "vvim.section";
+
 pub struct Dropdown {
     key: &'static str,
     options: Vec<(Opt, String)>,
@@ -828,8 +831,9 @@ impl Keys {
                 text(cr, &layout, &f, group, s.color("colors.name_tag"), list.x + 20.0, (y, row_h));
                 y += row_h;
             }
-            text(cr, &layout, &bold, &row.1, s.color("colors.fg"), list.x + 36.0, (y, row_h));
-            text(cr, &layout, &f, &row.2, s.color("colors.bar_text"), list.x + 36.0 + key_w, (y, row_h));
+            // Cut to the box: a narrow tile would run them past its edge.
+            clipped(cr, &layout, &bold, &row.1, s.color("colors.fg"), list.x + 36.0, (y, row_h), key_w - 8.0);
+            clipped(cr, &layout, &f, &row.2, s.color("colors.bar_text"), list.x + 36.0 + key_w, (y, row_h), list.w - 56.0 - key_w);
             y += row_h;
         }
     }
@@ -1060,7 +1064,7 @@ impl Files {
         let (key, enter) = if self.enter == OpenHow::Here { ("Alt+P", "open") } else { ("Alt+E", "open in a new tile") };
         let head = Header { tag: "find file", tag_colour: accent, extra: &[], context: &context, key };
         let body = shell(cr, s, dim, r, &head, &[("Enter", enter), ("Ctrl+N", "new file"), ("Ctrl+V", "split right"), ("Ctrl+S", "split below"), ("Ctrl+T", "new workspace"), ("Esc", "close")]);
-        // A narrow tile (vrex): the list alone }; the info and preview fall outside and are clipped.
+        // A narrow tile (vrex): the list alone; the info and preview are left out.
         let left_w = if narrow(body.w) { body.w } else { (body.w * 0.4).clamp(260.0, 440.0) };
         search(cr, s, Rect { w: left_w, h: 48.0, ..body }, &self.query, accent);
         let list = Rect { y: body.y + 72.0, w: left_w, h: body.h - 72.0, ..body };
@@ -1109,6 +1113,10 @@ impl Files {
             hits.push((rr, n));
         }
 
+        // The side column would have a negative width: its box labels drew over the list.
+        if narrow(body.w) {
+            return hits;
+        }
         let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
         let info = Rect { h: 134.0, ..right };
         boxed(cr, s, info, "info", None);
@@ -1325,7 +1333,7 @@ impl Folder {
         let body = shell(cr, s, dim, r, &head, &[("Enter", "change here"), ("Tab", "go inside"), ("Backspace", "go up"), ("Ctrl+T", "open in new workspace"), ("Esc", "close")]);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
-        // A narrow tile (vrex): the list alone }; the info and preview fall outside and are clipped.
+        // A narrow tile (vrex): the list alone; the info and preview are left out.
         let left_w = if narrow(body.w) { body.w } else { (body.w * 0.45).clamp(260.0, 560.0) };
 
         // Search: the folder searched in, dimmed, before the query.
@@ -1396,6 +1404,10 @@ impl Folder {
         }
         let _ = cr.restore();
 
+        // The side column would have a negative width: its box labels drew over the list.
+        if narrow(body.w) {
+            return hits;
+        }
         let right = Rect { x: body.x + left_w + 32.0, w: body.w - left_w - 32.0, ..body };
         let info = Rect { h: 134.0, ..right };
         let name = self.workspace.split_once(' ').map_or(self.workspace.as_str(), |(_, n)| n);
@@ -1704,7 +1716,7 @@ impl SettingsPage {
             if close {
                 self.drop = None;
             }
-            return outcome;
+            return self.picked(outcome);
         }
         let rows = self.rows();
         if self.plugin_focus && !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
@@ -1774,6 +1786,27 @@ impl SettingsPage {
         self.sec_top = self.sec_top.saturating_add_signed(notches).min(max);
     }
 
+    fn go_section(&mut self, i: usize) {
+        self.section = i;
+        self.query.clear();
+        self.plugin_query.clear();
+        self.selected = 0;
+        self.top = 0;
+    }
+
+    /// A dropdown's pick: the sections dropdown's moves to that section, the rest set a value.
+    fn picked(&mut self, outcome: Outcome) -> Outcome {
+        match outcome {
+            Outcome::Set(SECTION_PICK, crate::settings::Val::Text(v)) => {
+                if let Some(i) = self.sections().iter().position(|n| *n == v) {
+                    self.go_section(i);
+                }
+                Outcome::Keep
+            }
+            other => other,
+        }
+    }
+
     fn show_section(&mut self) {
         if self.section < self.sec_top {
             self.sec_top = self.section;
@@ -1796,18 +1829,19 @@ impl SettingsPage {
             if close {
                 self.drop = None;
             }
-            return outcome;
+            return self.picked(outcome);
         }
         self.plugin_focus = hit == SettingsHit::PluginSearch;
         match hit {
             SettingsHit::Option(_) | SettingsHit::Dropdown => Outcome::Keep,
             SettingsHit::PluginSearch => Outcome::Keep,
+            SettingsHit::Sections => {
+                let options = self.sections().iter().map(|name| (Opt::Value(name.to_string()), name.to_string())).collect();
+                self.drop = Some(Dropdown { key: SECTION_PICK, options, multi: false, free: false, query: String::new(), selected: self.section, top: 0, fonts: false });
+                Outcome::Keep
+            }
             SettingsHit::Section(i) => {
-                self.section = i;
-                self.query.clear();
-                self.plugin_query.clear();
-                self.selected = 0;
-                self.top = 0;
+                self.go_section(i);
                 Outcome::Keep
             }
             SettingsHit::Row(i) => {
@@ -1867,6 +1901,10 @@ impl SettingsPage {
         // A narrow tile (vrex) shows the rows only; Tab still goes through the sections.
         let narrow = narrow(body.w);
         let left_w = if narrow { 0.0 } else { left_w };
+        // The tile grew wide while the sections dropdown was open: the column replaces it.
+        if !narrow && self.drop.as_ref().is_some_and(|d| d.key == SECTION_PICK) {
+            self.drop = None;
+        }
         if narrow {
             self.sections_box = None;
         } else {
@@ -1923,6 +1961,7 @@ impl SettingsPage {
             }
             hits.push((pr, SettingsHit::PluginSearch));
         }
+        let mut section_anchor = None;
         let count = if self.plugin_box() && !self.plugin_query.trim().is_empty() { format!("{} plugins", rows.len()) } else { format!("{} settings", rows.len()) };
         if vrex {
             // Design 002 §11.2: a prompt block names the section, its count and what vvim.lua locks.
@@ -1932,8 +1971,15 @@ impl SettingsPage {
             let _ = cr.fill();
             let locked = rows.iter().filter(|d| Self::locked(s, d)).count();
             let line = if locked > 0 { format!("{title} · {count} · {locked} locked by vvim.lua") } else { format!("{title} · {count}") };
-            let pw = text(cr, &layout, &code_font(s), "❯", s.color("colors.bar_text"), block.x + 16.0, (block.y, block.h));
+            // A narrow tile has no sections column: the `❯` opens them as a dropdown (▾ while open).
+            let open = self.drop.as_ref().is_some_and(|d| d.key == SECTION_PICK);
+            let mark = if narrow && open { "▾" } else { "❯" };
+            let pw = text(cr, &layout, &code_font(s), mark, if narrow { accent } else { s.color("colors.bar_text") }, block.x + 16.0, (block.y, block.h));
             clipped(cr, &layout, &code_font(s), &line, s.color("colors.fg"), block.x + 28.0 + pw, (block.y, block.h), block.w - pw - 44.0);
+            if narrow {
+                hits.push((block, SettingsHit::Sections));
+                section_anchor = Some(block);
+            }
             right.y += 52.0;
             right.h -= 52.0;
         } else {
@@ -1966,7 +2012,10 @@ impl SettingsPage {
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
             }
-            text(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + 6.0, 26.0));
+            // A narrow row (vrex, a narrow tile) stacks: the label, then the control in the
+            // help's line, so every control keeps room to be read and clicked.
+            let stack = vrex && rr.w < 380.0;
+            clipped(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + 6.0, 26.0), rr.w - 36.0);
             let help = match (locked, d.help.is_empty()) {
                 (true, true) => "set in vvim.lua, locked here".to_string(),
                 (true, false) => format!("{} · set in vvim.lua, locked here", d.help),
@@ -1974,10 +2023,13 @@ impl SettingsPage {
             };
             // vrex: the control keeps the row's right 42 %, so narrow windows don't overlap it with the help.
             let help_w = if vrex { rr.w * 0.58 - 30.0 } else { rr.w * 0.58 - 18.0 };
-            clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), help_w);
+            if !stack {
+                clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), help_w);
+            }
 
-            // The control, right-aligned.
-            let band = (rr.y + 14.0, 36.0);
+            // The control, right-aligned; `cap`: the widest a sized control may be.
+            let band = if stack { (rr.y + 28.0, 34.0) } else { (rr.y + 14.0, 36.0) };
+            let cap = if stack { rr.w - 34.0 } else { rr.w * 0.42 - 16.0 };
             let right_edge = rr.x + rr.w - 16.0;
             let pill = |cr: &Context, label: &str, fill: u32, ink: u32| -> Rect {
                 let w = width(&layout, &f, label) + 28.0;
@@ -2025,7 +2077,7 @@ impl SettingsPage {
                 match d.kind {
                     _ if vrex && self.steps(d) => {
                         let value = Self::current(s, d);
-                        let c = outlined(cr, (width(&layout, &f, &value) + 2.0 * ARROW_W).max((150.0 + 2.0 * 28.0_f64).min(rr.w * 0.42 - 16.0)), s.color("colors.box"));
+                        let c = outlined(cr, (width(&layout, &f, &value) + 2.0 * ARROW_W).max((150.0 + 2.0 * 28.0_f64).min(cap)), s.color("colors.box"));
                         let muted = s.color("colors.name_tag");
                         text(cr, &layout, &f, "‹", muted, c.x + 12.0, mid);
                         text(cr, &layout, &f, "›", muted, c.x + c.w - 18.0, mid);
@@ -2048,7 +2100,7 @@ impl SettingsPage {
                         Rect { x: track.x - 14.0 - ww, y: band.0, w: track.w + 14.0 + ww, h: band.1 }
                     }
                     Kind::Color if vrex => {
-                        let c = outlined(cr, 200.0, s.color("colors.box"));
+                        let c = outlined(cr, 200.0_f64.min(cap), s.color("colors.box"));
                         rgb(cr, s.color(d.key));
                         crate::chrome::rounded(cr, Rect { x: c.x + 10.0, y: c.y + 6.0, w: 14.0, h: 14.0 }, 3.0);
                         let _ = cr.fill();
@@ -2057,7 +2109,7 @@ impl SettingsPage {
                     }
                     Kind::Text | Kind::Font { .. } | Kind::Choice(_) | Kind::List | Kind::Folder | Kind::Path if vrex => {
                         let value = Self::shown_value(s, d);
-                        let c = outlined(cr, (width(&layout, &f, &value) + 48.0).clamp(200.0_f64.min(rr.w * 0.42 - 16.0), rr.w * 0.42 - 16.0), s.color("colors.box"));
+                        let c = outlined(cr, (width(&layout, &f, &value) + 48.0).clamp(200.0_f64.min(cap), cap), s.color("colors.box"));
                         clipped(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 12.0, mid, c.w - 40.0);
                         text(cr, &layout, &f, "⌄", s.color("colors.name_tag"), c.x + c.w - 22.0, (mid.0 - 3.0, mid.1));
                         Rect { y: band.0, h: band.1, ..c }
@@ -2084,7 +2136,7 @@ impl SettingsPage {
                         let cells = 20;
                         let filled = (((v - min) / (max - min)) * cells as f64).round() as usize;
                         // Design 002 §10: 10 × 14 cells, 3 px apart.
-                        let (pitch, ch) = if vrex { (((rr.w * 0.42 - vw - 16.0) / cells as f64).clamp(5.0, 13.0), 14.0) } else { (12.0, 12.0) };
+                        let (pitch, ch) = if vrex { (((cap - vw) / cells as f64).clamp(5.0, 13.0), 14.0) } else { (12.0, 12.0) };
                         let c = Rect { x: right_edge - vw - pitch * cells as f64, y: band.0 + (band.1 - ch) / 2.0, w: pitch * cells as f64, h: ch };
                         for k in 0..cells {
                             rgb(cr, if k < filled { s.color("colors.focus") } else { s.color("colors.box") });
@@ -2112,6 +2164,7 @@ impl SettingsPage {
             }
         }
         let _ = cr.restore();
+        let anchor = if self.drop.as_ref().is_some_and(|d| d.key == SECTION_PICK) { section_anchor } else { anchor };
         if let (Some(drop), Some(anchor)) = (&mut self.drop, anchor) {
             hits.extend(drop.draw(cr, s, anchor, body, right.w - 16.0));
         }
@@ -2182,7 +2235,8 @@ impl Dropdown {
         }
         let list = Rect { x: r.x, y: r.y + head_h, w: r.w, h: fit as f64 * row_h };
         scrollbar(cr, s, Rect { x: r.x + r.w - 6.0, y: list.y, w: 3.0, h: list.h }, self.top, fit, rows.len());
-        let current = s.text(self.key);
+        // The sections dropdown isn't a setting: no value to mark.
+        let current = if self.key == SECTION_PICK { "" } else { s.text(self.key) };
         for (i, (opt, label)) in rows.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: r.x + 4.0, y: list.y + (i - self.top) as f64 * row_h, w: r.w - 12.0, h: row_h };
             if i == self.selected {
@@ -2227,6 +2281,8 @@ impl Dropdown {
 /// What a click on the settings page landed on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsHit {
+    /// A narrow tile's section block: its `❯` opens the sections as a dropdown.
+    Sections,
     /// A row of the open dropdown, and the rest of its box.
     Option(usize),
     Dropdown,
@@ -3073,6 +3129,17 @@ mod tests {
             p.key(&Settings::default(), gdk::Key::Tab, gdk::ModifierType::empty());
         }
         assert_eq!((p.section, p.sec_top), (5, 2), "Tab keeps the section in view");
+    }
+
+    #[test]
+    fn narrow_sections_dropdown_moves_to_the_picked_section() {
+        use crate::settings::Settings;
+        let s = Settings::default();
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        assert_eq!(p.click(&s, SettingsHit::Sections, (0.0, 1.0)), Outcome::Keep);
+        assert!(p.drop.is_some(), "the ❯ opens the sections");
+        assert_eq!(p.click(&s, SettingsHit::Option(2), (0.0, 1.0)), Outcome::Keep, "no setting changes");
+        assert_eq!((p.section, p.drop.is_none()), (2, true));
     }
 
     #[test]

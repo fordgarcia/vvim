@@ -74,7 +74,7 @@ pub fn section_group(section: &str) -> &'static str {
 /// The first-start window's sections (`setup_section` fills them).
 pub const SETUP_SECTIONS: &[&str] = &["look", "parts", "plugins", "share"];
 
-/// The browser's own settings page (Alt+, in browser mode); `web_section` fills it.
+/// The browser's own settings page (Alt+, with the browser tile focused); `web_section` fills it.
 pub const WEB_SECTIONS: &[&str] = &["general", "search", "privacy", "permissions", "scripts", "memory", "look", "keybinds"];
 
 /// Filter lists offered in the settings (`browser.blocklists`): (address, name).
@@ -207,6 +207,7 @@ pub const DEFS: &[Def] = &[
     def("tiles.peek_tags", Kind::Bool, "false", "peek tags", "tiles scrolled out of view (niri, vertical) show as a strip at the edge with their name and +N more; a click goes there"),
     def("tiles.title_bar", Kind::Bool, "true", "title bars", "vertical layout: each tile's file, N of M and × on top"),
     def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
+    def("tiles.unfocused_dim", num(0.0, 1.0), "0.25", "dim unfocused", "how far unfocused tiles fade toward the window colour; 0 = off"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
     def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
     def("topbar.wordmark", Kind::Bool, "true", "wordmark", "VVIM in the top bar"),
@@ -244,7 +245,7 @@ pub const DEFS: &[Def] = &[
     def("cmdline.popup", Kind::Bool, "false", "command-line popup", "the : and / line as a popup in the middle, as LazyVim (noice.nvim); restart VVIM to apply"),
     def("plugins.off", Kind::List, "", "plugins off", "names lazy.nvim skips, comma separated (the rows below toggle them); restart VVIM to apply"),
     def("plugins.lsp_install", Kind::Bool, "true", "install language servers", "on a language's first file, its server (completion, lint, hover docs) installs through Mason; others: :Mason"),
-    def("plugins.browser", Kind::Bool, "false", "browser", "web pages in VVIM (Alt+Shift+M), tabs in the tree's place; turning it on installs WebKitGTK (webkitgtk-6.0) and video codecs in a terminal tile when it is missing"),
+    def("plugins.browser", Kind::Bool, "false", "browser", "web pages in a tile (Alt+Shift+M), its tabs in the tree's place while it has the focus; turning it on installs WebKitGTK (webkitgtk-6.0) and video codecs in a terminal tile when it is missing"),
     def("plugins.lazy_load", Kind::Bool, "true", "lazy-load", "heavy parts start on first use and stop when idle: the browser's pages, notebook kernels (their variables go with them)"),
     def("plugins.idle_minutes", num(5.0, 120.0), "30", "idle minutes", "lazy-load stops a part unused this long"),
     def("browser.live_tabs", num(1.0, 20.0), "2", "loaded tabs", "pages kept in memory; older tabs unload and reload when you open them, with their history (unsent form text is lost)"),

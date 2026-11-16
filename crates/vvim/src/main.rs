@@ -131,6 +131,8 @@ struct Page {
     origin: i64,
     /// What its popup last drew for the tile's header (`popup::PAGE_HEAD`).
     head: (String, String, String, u32),
+    /// Its popup's click targets as last drawn while parked, so a click acts at once.
+    hits: Vec<(Rect, PopupHit)>,
 }
 
 /// The popups that open as a tile in vrex; the rest (menus, the themes tray, dialogs) stay over the window.
@@ -246,8 +248,8 @@ struct App {
     cmd_slot: std::cell::Cell<Option<Rect>>,
     /// The message last seen on Neovim's command line, and since when (`command_row`).
     last_message: RefCell<(String, Instant)>,
-    /// The workspace (tabpage) browser mode belongs to; other workspaces show their tiles.
-    browser_tab: Option<i64>,
+    /// The browser's tile: its Neovim window and `vvim://browser` buffer (one browser, in one workspace).
+    browser_tile: Option<(i64, i64)>,
     /// Pointer shape last set (a resize arrow over a gap), so motion only changes it once.
     pointer_shape: Option<&'static str>,
     state_file: PathBuf,
@@ -630,16 +632,6 @@ impl App {
 
     /// Lays tiles out and asks each window grid to take its tile's size in cells.
     fn relayout(&mut self) {
-        // Browser mode shows only on its own workspace; its tabs stay as they are elsewhere.
-        let here = self.browser_tab.is_some() && self.browser_tab == self.workspaces.get(self.current).map(|w| w.tab);
-        if here != self.browser.on {
-            if here {
-                self.browser.show(&self.settings);
-            } else {
-                self.browser.hide();
-                self.area.grab_focus();
-            }
-        }
         let (area, gap) = (self.tiles_area(), self.gap());
         let current = self.current;
         self.workspaces[current].layout.fit(area, gap);
@@ -696,7 +688,9 @@ impl App {
         if !new.flag("plugins.browser") {
             self.browser.hide();
             self.browser.unload();
-            self.set_browser_tab(None);
+            if let Some((win, _)) = self.browser_tile.take() {
+                self.lua("require('vvim').page_close(...)", vec![win.into(), 0.into()]);
+            }
         }
         let themes_dir = self.vvim_lua.with_file_name("themes");
         let roles = themes::load(new.text("theme"), &themes_dir).unwrap_or_else(|e| {
@@ -844,6 +838,8 @@ impl App {
         if relayout {
             self.relayout();
         }
+        // The focus may have moved to or from the browser's tile: its keys follow.
+        self.sync_browser();
     }
 
     /// The Lua side's `state` report: tabpages and the current one's windows.
@@ -937,6 +933,13 @@ impl App {
                     self.close_popup();
                 }
                 self.parked.retain(|(p, _)| Some(p.buf) != buf);
+                if self.browser_tile.is_some_and(|(_, b)| Some(b) == buf) {
+                    self.browser_tile = None;
+                    // Its workspace is an ordinary (folderless) one again.
+                    self.modes.retain(|_, m| *m != "browser");
+                    self.sync_browser();
+                    self.lua("require('vvim').report_state()", vec![]);
+                }
             }
             "agent_closed" => {
                 if let Some(win) = data.first().and_then(|v| screen::handle_number(v).or_else(|| v.as_i64())) {
@@ -1368,15 +1371,7 @@ impl App {
                 self.show(popup::Popup::Settings(page));
                 self.area.queue_draw();
             }
-            // Browser mode is alone in its workspace: entering it closes the workspace's tiles.
-            "browser" if !self.browser.on && browser::available() && self.settings.flag("plugins.browser") && self.modes.get(&self.ws().tab) != Some(&"browser") => self.enter_mode("browser"),
-            "browser" => {
-                if self.browser.on {
-                    let tab = self.ws().tab;
-                    self.modes.retain(|t, m| !(*t == tab && *m == "browser"));
-                }
-                self.toggle_browser();
-            }
+            "browser" => self.toggle_browser(),
             "web_site_adblock" if self.browser.on => self.site_adblock(),
             "web_private" if self.browser.on => {
                 let private = !self.settings.flag("browser.private");
@@ -1486,7 +1481,7 @@ impl App {
     /// Browser mode's keys: popups, the search bar, then Alt binds and the browser's own;
     /// the rest go to the page (`false`), never to Neovim: Vim keys are off.
     fn web_key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
-        if self.popup.is_some() {
+        if self.popup_has_keys() {
             return self.popup_key(key, state);
         }
         let mods = keys::mods(state);
@@ -1536,40 +1531,81 @@ impl App {
         false
     }
 
-    /// Alt+W: browser mode on or off; the plugin is turned on and installed first.
+    /// Alt+Shift+M: browser mode. Its tile is focused, or (focused) closes; else the workspace's
+    /// unsaved files are asked about, its folders and tiles close, and the browser opens there
+    /// (`mode_now` → `open_browser`). The plugin is turned on and installed first.
     fn toggle_browser(&mut self) {
-        if self.browser.on {
-            self.browser.hide();
-            self.set_browser_tab(None);
-        } else if !self.settings.flag("plugins.browser") {
+        if !self.settings.flag("plugins.browser") {
             self.notice = Some("the browser is a plugin: turn it on in Settings › plugins › browser".into());
-        } else if !self.browser.show(&self.settings) {
-            self.install_browser();
-        } else if !["/usr/lib/gstreamer-1.0", &format!("/usr/lib/{}-linux-gnu/gstreamer-1.0", std::env::consts::ARCH)].iter().any(|d| Path::new(d).join("libgstlibav.so").exists()) {
+            return;
+        }
+        if !browser::available() {
+            return self.install_browser();
+        }
+        match self.browser_tile {
+            Some((win, _)) if self.browser_grid().is_some() => {
+                if self.browser.on {
+                    self.lua("require('vvim').page_close(...)", vec![win.into(), 0.into()]);
+                } else {
+                    self.focus_browser();
+                }
+            }
+            _ => self.enter_mode("browser"),
+        }
+    }
+
+    /// The browser's tile opens in this (just cleared) workspace; one in another workspace
+    /// closes there and its mode ends (its tabs stay).
+    fn open_browser(&mut self, tab: i64) {
+        if let Some((win, _)) = self.browser_tile {
+            self.lua("require('vvim').page_close(...)", vec![win.into(), 0.into()]);
+        }
+        self.modes.retain(|_, m| *m != "browser");
+        self.modes.insert(tab, "browser");
+        if !["/usr/lib/gstreamer-1.0", &format!("/usr/lib/{}-linux-gnu/gstreamer-1.0", std::env::consts::ARCH)].iter().any(|d| Path::new(d).join("libgstlibav.so").exists()) {
             // shortcut: Arch's and Debian's x86_64/aarch64 paths; other layouts only miss this hint.
             self.notice = Some(format!("videos (YouTube) need codecs: {}", vvim_core::run::install(&["gst-plugins-bad", "gst-libav"])));
         }
-        if self.browser.on {
-            // shortcut: one browser for all workspaces; Alt+W on another workspace moves it there.
-            self.set_browser_tab(Some(self.ws().tab));
-        } else {
-            self.area.grab_focus();
-        }
-        self.relayout();
+        self.browser_tile = None;
+        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').page_open(...)".into(), Value::Array(vec!["browser".into()])], Some(Box::new(|r| {
+            let ids: Vec<i64> = r.ok().as_ref().and_then(Value::as_array).map_or(Vec::new(), |v| v.iter().filter_map(|v| screen::handle_number(v).or_else(|| v.as_i64())).collect());
+            with(|a| {
+                if let [win, buf, ..] = ids[..] {
+                    a.browser_tile = Some((win, buf));
+                }
+                a.relayout();
+                a.area.queue_draw();
+            });
+        })));
     }
 
-    /// Browser mode moves to tabpage `tab` (or off); the tabpage is marked so a new
-    /// workspace holding the browser isn't closed as empty when left (`vvim.lua` TabLeave).
-    fn set_browser_tab(&mut self, tab: Option<i64>) {
-        if self.browser_tab == tab {
+    /// The browser tile's grid and rect, when it is in this workspace.
+    fn browser_grid(&self) -> Option<(u64, Rect)> {
+        self.win_tile(self.browser_tile?.0)
+    }
+
+    /// Neovim's focus to the browser's tile (a click in its page or its header).
+    fn focus_browser(&mut self) {
+        if let Some((win, _)) = self.browser_tile {
+            self.lua("pcall(vim.api.nvim_set_current_win, ...)", vec![win.into()]);
+        }
+    }
+
+    /// Browser mode (its keys, address and tabs) is on while its tile has the focus.
+    fn sync_browser(&mut self) {
+        let focused = self.browser_grid().is_some_and(|(g, _)| Some(g) == self.focused_grid());
+        if focused == self.browser.on {
             return;
         }
-        // 0 for none: a nil argument reaches Lua as vim.NIL, which is truthy.
-        let lua = "local old, new = ... \
-            if old > 0 and vim.api.nvim_tabpage_is_valid(old) then pcall(vim.api.nvim_tabpage_del_var, old, 'vvim_browser') end \
-            if new > 0 and vim.api.nvim_tabpage_is_valid(new) then vim.api.nvim_tabpage_set_var(new, 'vvim_browser', true) end";
-        self.lua(lua, vec![self.browser_tab.unwrap_or(0).into(), tab.unwrap_or(0).into()]);
-        self.browser_tab = tab;
+        if focused {
+            self.browser.show(&self.settings);
+        } else {
+            self.browser.hide();
+            self.area.grab_focus();
+        }
+        // The sidebar's tabs and (default rice) the top bar's address come and go.
+        self.relayout();
+        self.area.queue_draw();
     }
 
     /// WebKitGTK, in a terminal tile (sudo asks there); Alt+W works once it is done.
@@ -1635,7 +1671,7 @@ impl App {
     /// Repaints at the window's new scale; the cell may change with it, so the grids follow.
     /// The open popup lives in a tile (vrex), not over the window.
     fn paged(&self) -> bool {
-        self.vrex() && !self.browser.on && self.popup.as_ref().and_then(page_kind).is_some()
+        self.vrex() && self.popup.as_ref().and_then(page_kind).is_some()
     }
 
     /// The page's grid and rect, when it shows in this workspace.
@@ -1663,7 +1699,6 @@ impl App {
             self.parked.push((page, old));
         }
         if self.vrex()
-            && !self.browser.on
             && let Some(kind) = page_kind(&p)
             && let Some(i) = self.parked.iter().position(|(pg, _)| pg.kind == kind && self.win_tile(pg.win).is_some())
         {
@@ -1682,10 +1717,12 @@ impl App {
 
     /// Parked page `i` becomes the active one; the active page (if any) is parked.
     fn unpark(&mut self, i: usize) {
-        let (page, popup) = self.parked.remove(i);
+        let (mut page, popup) = self.parked.remove(i);
+        let hits = std::mem::take(&mut page.hits);
         if let Some(old) = self.popup.take() {
             // `can_unpark`: an open popup here is a page with its tile.
-            if let Some(p) = self.page.take() {
+            if let Some(mut p) = self.page.take() {
+                p.hits = std::mem::take(&mut self.popup_hits);
                 self.parked.push((p, old));
             }
         } else {
@@ -1693,6 +1730,7 @@ impl App {
         }
         self.page = Some(page);
         self.popup = Some(popup);
+        self.popup_hits = hits;
     }
 
     /// Keys go to the popup: it is over the window, or its tile has focus.
@@ -1701,6 +1739,29 @@ impl App {
     }
 
     /// A tile's body: between its header and (vrex) its message row and footer.
+    /// Design 002: an unfocused tile fades toward the window colour (`tiles.unfocused_dim`).
+    fn dim_tile(&self, cr: &gtk4::cairo::Context, r: Rect) {
+        let s = &self.settings;
+        let amount = s.num("tiles.unfocused_dim");
+        if amount <= 0.0 {
+            return;
+        }
+        let vrex = self.vrex();
+        let area = self.tiles_area();
+        let _ = cr.save();
+        cr.rectangle(area.x, area.y, area.w, area.h);
+        cr.clip();
+        if vrex {
+            chrome::rounded(cr, r, s.num("rice.radius"));
+        } else {
+            cr.rectangle(r.x, r.y, r.w, r.h);
+        }
+        cr.clip();
+        render::rgb(cr, s.color(if vrex { "colors.window" } else { "colors.gap" }));
+        let _ = cr.paint_with_alpha(amount);
+        let _ = cr.restore();
+    }
+
     fn tile_body(&self, r: Rect) -> Rect {
         let top = self.title_h();
         Rect { y: r.y + top, h: (r.h - top - self.pad_bottom()).max(0.0), ..r }
@@ -1714,7 +1775,7 @@ impl App {
 
     /// Opens or closes the page's tile to match the popup (called before each draw).
     fn sync_page(&mut self) {
-        let on = self.vrex() && !self.browser.on;
+        let on = self.vrex();
         let want = if on { self.popup.as_ref().and_then(page_kind) } else { None };
         if self.page.as_ref().is_some_and(|p| Some(p.kind) != want) {
             self.leave_page();
@@ -1757,7 +1818,7 @@ impl App {
             self.area.queue_draw();
             return;
         };
-        self.page = Some(Page { kind, win, buf, origin, head: Default::default() });
+        self.page = Some(Page { kind, win, buf, origin, head: Default::default(), hits: Vec::new() });
         // The popup changed or closed while the tile was being made.
         if self.popup.as_ref().and_then(page_kind) != Some(kind) {
             self.leave_page();
@@ -1849,7 +1910,7 @@ impl App {
             (Some(_), _) => "picker",
             (_, Some(popup::Popup::Files(_) | popup::Popup::Keys(_) | popup::Popup::Folder(_) | popup::Popup::Variables(_))) => "picker",
             (_, Some(popup::Popup::Settings(_) | popup::Popup::Rebind(_))) => "settings",
-            _ if self.browser.on => "browser",
+            _ if grid.or(self.focused_grid()).is_some_and(|g| self.browser_grid().is_some_and(|(b, _)| b == g)) => "browser",
             // Neovim reports only the focused window's mode; a window it leaves drops back to
             // normal, and a terminal goes back to terminal mode when entered.
             _ if !focused && b.buftype == "terminal" => "terminal",
@@ -1913,6 +1974,7 @@ impl App {
         let title_h = self.title_h();
         let order: Vec<u64> = self.ws().layout.ids().iter().filter_map(|id| self.ws().tiles.get(id).copied()).collect();
         let mut tile_hits = Vec::new();
+        let browser_grid = self.browser_grid().map(|(g, _)| g);
         for (&grid, r) in &rects {
             let _ = cr.save();
             // A scrolled-away column (columns layout) stays inside the tiles' area.
@@ -1935,8 +1997,9 @@ impl App {
             let _ = cr.save();
             cr.rectangle(body.x, body.y, body.w, body.h);
             cr.clip();
-            if self.page_in(grid).is_some() {
-                // The popup draws this tile's body after the tiles (draw_popup).
+            if self.page_in(grid).is_some() || browser_grid == Some(grid) {
+                // The popup draws this tile's body after the tiles (draw_popup); the browser's
+                // page is a widget over it (place_pages).
             } else if info.empty && s.flag("welcome.show") {
                 chrome::welcome(cr, s, body, self.cursor_on);
                 welcome.push(grid);
@@ -1966,7 +2029,26 @@ impl App {
                 }
             }
             let _ = cr.restore();
-            if vrex {
+            if vrex && browser_grid == Some(grid) {
+                // Design 002 §11.4: the browser is a pane with the address in its header.
+                let address = self.web_address().unwrap_or(chrome::Address { text: "", editing: false, selected: false, caret: 0, private: false, progress: 0.0 });
+                let status = chrome::Status { mode: "browser", file: "[no file]".into(), modified: false, errors: 0, warnings: 0, git: None, branch: None, ..self.status_of(Some(grid)) };
+                let pane = chrome::Pane { title: "", context: "", aside: "", page: false, address: Some(&address), file: None, terminal: false, focused: focused == Some(grid), status: &status, bare: false, row: true, bg: self.screen.bg, buttons: true };
+                let (web_hits, slot) = chrome::pane(cr, s, *r, (self.web_header_h(), ch + 18.0), grid, &pane);
+                tile_hits.extend(web_hits);
+                if focused == Some(grid) {
+                    message_slot = slot;
+                    render::rgb(cr, s.color("colors.mode_picker"));
+                    cr.rectangle(r.x, r.y, r.w, s.num("tiles.focus_line"));
+                    let _ = cr.fill();
+                }
+                let _ = cr.restore();
+                let _ = cr.save();
+                render::rgb(cr, s.color("colors.gap"));
+                cr.set_line_width(1.0);
+                chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, s.num("rice.radius"));
+                let _ = cr.stroke();
+            } else if vrex {
                 let status = self.status_of(Some(grid));
                 let terminal = info.buftype == "terminal";
                 let agent_tile = self.screen.wins.get(&grid).and_then(screen::handle_number).is_some_and(|w| self.agents.iter().any(|a| a.win == w));
@@ -2027,6 +2109,10 @@ impl App {
             }
             let _ = cr.restore();
         }
+        // A page's tile is dimmed after its page is drawn (draw_open_popup).
+        for (_, r) in rects.iter().filter(|(g, _)| Some(**g) != focused && self.page_in(**g).is_none()) {
+            self.dim_tile(cr, *r);
+        }
         if s.flag("tiles.peek_tags") && !self.zen() {
             tile_hits.extend(self.peeks(cr, &rects, focused));
         }
@@ -2040,31 +2126,6 @@ impl App {
             cr.rectangle(r.x, r.y, r.w, focus_line);
             let _ = cr.fill();
         }
-        if self.browser.on && vrex {
-            // Design 002 §11.4: browser mode is a pane card with the address in its header;
-            // the page (a widget over the window) fills its body.
-            let r = self.tiles_area();
-            let address = self.web_address().unwrap_or(chrome::Address { text: "", editing: false, selected: false, caret: 0, private: false, progress: 0.0 });
-            let status = chrome::Status { mode: "browser", file: "[no file]".into(), modified: false, errors: 0, warnings: 0, git: None, branch: None, ..self.status_of(None) };
-            let pane = chrome::Pane { title: "", context: "", aside: "", page: false, address: Some(&address), file: None, terminal: false, focused: true, status: &status, bare: false, row: true, bg: self.screen.bg, buttons: true };
-            let _ = cr.save();
-            chrome::rounded(cr, r, s.num("rice.radius"));
-            cr.clip();
-            render::rgb(cr, self.screen.bg);
-            let _ = cr.paint();
-            let (web_hits, slot) = chrome::pane(cr, s, r, (self.web_header_h(), ch + 18.0), 0, &pane);
-            tile_hits.extend(web_hits);
-            self.cmd_slot.set(slot);
-            render::rgb(cr, s.color("colors.mode_picker"));
-            cr.rectangle(r.x, r.y, r.w, s.num("tiles.focus_line"));
-            let _ = cr.fill();
-            let _ = cr.restore();
-            render::rgb(cr, s.color("colors.gap"));
-            cr.set_line_width(1.0);
-            chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, s.num("rice.radius"));
-            let _ = cr.stroke();
-        }
-
         // Bottom: Neovim's statusline row (source = nvim), VVIM's statusline, the message
         // line. Grid 1 ends with `cmdheight` command-line rows, above them Neovim's global
         // statusline when laststatus = 3; it is drawn only when it is the chosen one.
@@ -2139,7 +2200,8 @@ impl App {
             let names: Vec<(usize, String)> = self.workspace_rows().into_iter().map(|(n, _, name)| (n, name)).collect();
             let current = self.workspace_label().0;
             let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
-            let address = self.web_address();
+            // Default rice: the top bar's address is the focused browser's.
+            let address = self.web_address().filter(|_| self.browser.on);
             hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: &names, current, clock, tree_open: self.tree_shown(), address }, w));
         }
         if let Some(r) = self.sidebar_area() {
@@ -2206,11 +2268,11 @@ impl App {
         self.place_pages();
     }
 
-    /// Browser mode's address field, when shown.
+    /// The browser's address field, when shown (its tile's header, or the top bar).
     fn web_address(&self) -> Option<chrome::Address<'_>> {
         let s = &self.settings;
         let tab = self.browser.tab();
-        (self.browser.on && s.flag("browser.address_bar")).then(|| chrome::Address {
+        s.flag("browser.address_bar").then(|| chrome::Address {
             text: self.browser.address.as_deref().unwrap_or_else(|| tab.map_or("", |t| t.uri.as_str())),
             editing: self.browser.address.is_some(),
             selected: self.browser.address_selected,
@@ -2225,28 +2287,40 @@ impl App {
         (self.title_h() * 40.0 / 36.0).round()
     }
 
-    /// Where the browser's page goes: the tiles' area, or (vrex) the browser pane's body.
-    fn web_area(&self) -> Rect {
-        let r = self.tiles_area();
+    /// Where the browser's page goes: its tile, or (vrex) the tile's body under the header.
+    fn web_area(&self) -> Option<Rect> {
+        let (_, r) = self.browser_grid()?;
         if !self.vrex() {
-            return r;
+            return Some(r);
         }
         let top = self.web_header_h();
-        Rect { x: r.x + 1.0, y: r.y + top, w: (r.w - 2.0).max(0.0), h: (r.h - top - self.pad_bottom() - self.row_h()).max(0.0) }
+        Some(Rect { x: r.x + 1.0, y: r.y + top, w: (r.w - 2.0).max(0.0), h: (r.h - top - self.pad_bottom() - self.row_h()).max(0.0) })
     }
 
-    /// The browser's pages over the tiles' area, hidden under a popup (VVIM draws those).
+    /// The browser's pages over its tile (hidden under a popup over the window: VVIM draws
+    /// those), faded like other tiles while another one has the focus.
     fn place_pages(&self) {
-        let (r, z) = (self.web_area(), self.zoom());
+        let z = self.zoom();
+        let a = self.tiles_area();
+        // A tile scrolled partly away (niri, vertical) shows only inside the tiles' area.
+        let r = self.web_area().map(|r| {
+            let (x, y) = (r.x.max(a.x), r.y.max(a.y));
+            Rect { x, y, w: (r.x + r.w).min(a.x + a.w) - x, h: (r.y + r.h).min(a.y + a.h) - y }
+        });
+        let over = self.popup.is_some() && !self.paged();
+        let r = r.filter(|r| r.w > 0.0 && r.h > 0.0 && !over).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+        let shown = r.w > 1.0 && self.browser.tab().is_some();
         // shortcut: the page widget is placed in GTK px and not zoomed with VVIM; its own zoom (Ctrl+=) still works.
         let rect = ((r.x * z) as i32, (r.y * z) as i32, (r.w * z) as i32, (r.h * z) as i32);
-        let shown = self.browser.on && self.popup.is_none();
-        if WEB_RECT.get() != rect || self.browser.host.is_visible() != shown {
+        let opacity = if self.browser.on { 1.0 } else { 1.0 - self.settings.num("tiles.unfocused_dim") };
+        let host = &self.browser.host;
+        if WEB_RECT.get() != rect || host.is_visible() != shown || (host.opacity() - opacity).abs() > 0.001 {
             WEB_RECT.set(rect);
-            let host = self.browser.host.clone();
+            let host = host.clone();
             // Not while GTK is drawing.
             glib::idle_add_local_once(move || {
                 host.set_visible(shown);
+                host.set_opacity(opacity);
                 host.queue_resize();
             });
         }
@@ -2347,6 +2421,15 @@ fn run_script(mut steps: std::collections::VecDeque<String>) {
             let result = with(|a| a.snapshot(arg));
             eprintln!("vvim: snapshot {arg}: {result:?}");
         }
+        // README pictures: the window fills Broadway's page, which a headless browser can
+        // screenshot with the browser's page in it (`snapshot` has only VVIM's own drawing).
+        // Broadway has no fullscreen: no title bar, maximized.
+        "fill" => {
+            with(|a| {
+                a.window.set_decorated(false);
+                a.window.maximize();
+            });
+        }
         // A tile drag: `drag:x1,y1,x2,y2` (a gap: resize), `altdrag:…` (move a tile).
         "drag" | "altdrag" => {
             let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
@@ -2436,10 +2519,11 @@ impl App {
             let (active_page, active_popup) = (self.page.replace(page), self.popup.replace(popup));
             let hits = std::mem::take(&mut self.popup_hits);
             self.draw_open_popup(cr);
-            self.popup_hits = hits;
+            let drawn = std::mem::replace(&mut self.popup_hits, hits);
             let (page, popup) = (std::mem::replace(&mut self.page, active_page), std::mem::replace(&mut self.popup, active_popup));
             if let (Some(mut page), Some(popup)) = (page, popup) {
                 page.head = popup::PAGE_HEAD.with_borrow(Clone::clone);
+                page.hits = drawn;
                 self.parked.insert(i, (page, popup));
             }
         }
@@ -2478,7 +2562,7 @@ impl App {
             cr.rectangle(frame.x, frame.y, (frame.w - 12.0).max(0.0), frame.h);
             cr.clip();
         } else if vrex {
-            // Over the window (browser mode): a pane over the tiles, nothing dimmed.
+            // Over the window (the unsaved dialog): a pane over the tiles, nothing dimmed.
             let a = self.tiles_area();
             // As frame_rect: a popup keeps room for its parts in a tiny window.
             frame = Rect { w: a.w.max(200.0), h: a.h.max(160.0), ..a };
@@ -2509,6 +2593,12 @@ impl App {
         };
         if paged {
             let _ = cr.restore();
+            // The keys dialog is over the window, not in the page's tile: never dimmed.
+            if !matches!(self.popup, Some(popup::Popup::Rebind(_)))
+                && let Some((_, r)) = self.page_tile().filter(|(g, _)| Some(*g) != self.focused_grid())
+            {
+                self.dim_tile(cr, r);
+            }
         }
         popup::IN_TILE.set(false);
         let paned = !matches!(self.popup, None | Some(popup::Popup::Themes(_) | popup::Popup::Menu(_)));
@@ -2774,12 +2864,7 @@ impl App {
             // Agent mode is marked once an agent starts (`agent_start`): a cancelled picker
             // leaves an ordinary, empty workspace.
             "agent" => self.agent_action(),
-            _ => {
-                self.modes.insert(tab, mode);
-                if !self.browser.on {
-                    self.toggle_browser();
-                }
-            }
+            _ => self.open_browser(tab),
         }
         self.area.queue_draw();
     }
@@ -3566,7 +3651,7 @@ impl App {
 
     /// Re-reads the folder now and git status on a thread (`force`: even when shown
     /// less than a second ago).
-    fn refresh_tree(&mut self, force: bool) {
+    pub(crate) fn refresh_tree(&mut self, force: bool) {
         if !self.tree_shown() || (!force && self.tree_scanned.elapsed() < Duration::from_secs(1)) {
             return;
         }
@@ -3700,6 +3785,10 @@ impl App {
         let Some(win) = self.screen.wins.get(&grid).and_then(screen::handle_number) else { return };
         let info = self.win_info(grid).cloned().unwrap_or_default();
         if info.empty && self.page_in(grid).is_none() {
+            return;
+        }
+        if self.browser_tile.is_some_and(|(w, _)| w == win) {
+            self.notice = Some("the browser can't be minimized: Alt+W closes it, Alt+Shift+M brings it back with its tabs".into());
             return;
         }
         // Closing an agent's window ends it (`agent_closed`).
@@ -3855,11 +3944,7 @@ impl App {
                 _ => popup::Outcome::Keep,
             };
             self.outcome(outcome);
-        } else if self.browser.on {
-            if let Some(hit) = chrome::hit_at(&self.hits, x, y) {
-                self.click(hit);
-            }
-        } else if button == "right" && self.tree_area().is_some_and(|r| inside(&r)) {
+        } else if button == "right" && !self.browser.on && self.tree_area().is_some_and(|r| inside(&r)) {
             let path = match chrome::hit_at(&self.hits, x, y) {
                 // Pages and minimized tiles have no file menu.
                 Some(chrome::Hit::Tree(tree::Hit::Row(i))) if self.tree.rows.get(i).is_some_and(|r| matches!(r.kind, tree::Kind::Item(_))) => return,
@@ -4232,6 +4317,7 @@ impl App {
             chrome::Hit::Tree(tree::Hit::Close(i)) => self.tree_close(i),
             chrome::Hit::Debug(h) => self.debug_click(h),
             chrome::Hit::Web(h) => {
+                self.focus_browser();
                 let (b, s) = (&mut self.browser, &self.settings);
                 match h {
                     browser::Hit::Tab(i) => b.select(s, i),
@@ -4647,6 +4733,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
             if a.browser.address.take().is_some() {
                 a.area.queue_draw();
             }
+            a.focus_browser();
         });
     });
     web.add_controller(page_click);
@@ -4725,7 +4812,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         stroke_at: Instant::now(),
         cmd_slot: std::cell::Cell::new(None),
         last_message: RefCell::new((String::new(), Instant::now())),
-        browser_tab: None,
+        browser_tile: None,
         pointer_shape: None,
         state_file: state_file.clone(),
         vvim_lua: config.clone(),
@@ -4821,7 +4908,8 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     glib::timeout_add_seconds_local(20, || {
         with(|a| {
             a.area.queue_draw();
-            if a.settings.flag("plugins.lazy_load") && a.browser.idle(Duration::from_secs_f64(a.settings.num("plugins.idle_minutes") * 60.0)) {
+            // shortcut: pages unloaded here stay blank in an unfocused browser tile until it is focused (`show` reloads), until loading without taking the keys is worth it.
+            if a.settings.flag("plugins.lazy_load") && a.browser_grid().is_none() && a.browser.idle(Duration::from_secs_f64(a.settings.num("plugins.idle_minutes") * 60.0)) {
                 a.browser.unload();
             }
         });
