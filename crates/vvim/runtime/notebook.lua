@@ -345,7 +345,8 @@ local SUB = { ["0"] = "₀", ["1"] = "₁", ["2"] = "₂", ["3"] = "₃", ["4"] 
 --- How a Markdown line shows: marks `{ from, to, conceal?, hl? }` (0-based byte columns,
 --- `to` exclusive, never overlapping). Markers hide (`**`, backticks, `$`, link targets),
 --- bullets become •, and TeX inside `$…$` becomes Unicode where a character exists.
-function M.markdown_marks(line)
+--- `display`: the whole line is TeX (a line inside a `$$` block).
+function M.markdown_marks(line, display)
   local marks, taken = {}, {}
   local function free(a, b)
     for i = a, b - 1 do
@@ -364,7 +365,7 @@ function M.markdown_marks(line)
   local function span(a, b, hl)
     table.insert(marks, { a, b, nil, hl })
   end
-  local bullet = line:match("^%s*()[-*+] ")
+  local bullet = not display and line:match("^%s*()[-*+] ")
   if bullet then
     mark(bullet - 1, bullet, "•")
   end
@@ -378,9 +379,11 @@ function M.markdown_marks(line)
       mark(b - 2, b - 1, "")
     end
   end
-  local function math(a, b, wide)
-    local open = wide and 2 or 1
-    mark(a, a + open, "")
+  -- `open`: the width of the `$` or `$$` at each end (0 for a display block's line).
+  local function math(a, b, open)
+    if open > 0 then
+      mark(a, a + open, "")
+    end
     span(a + open, b - open, "VvimNbMath")
     local i = a + open
     local stop = b - open
@@ -464,16 +467,22 @@ function M.markdown_marks(line)
         i = i + 1
       end
     end
-    mark(b - open, b, "")
+    if open > 0 then
+      mark(b - open, b, "")
+    end
+  end
+  if display then
+    math(0, #line, 0)
+    return marks
   end
   for a, b in line:gmatch("()%$%$.-%$%$()") do
     if free(a - 1, b - 1) then
-      math(a - 1, b - 1, true)
+      math(a - 1, b - 1, 2)
     end
   end
   for a, b in line:gmatch("()%$[^$]+%$()") do
     if free(a - 1, b - 1) then
-      math(a - 1, b - 1, false)
+      math(a - 1, b - 1, 1)
     end
   end
   -- An image shows its alt text (muted); the picture itself is drawn below the line.
@@ -522,6 +531,34 @@ function M.markdown_marks(line)
   return marks
 end
 
+--- How wide `line` shows once its `marks` conceal (display math is centred by it).
+function M.shown_width(line, marks)
+  local w = vim.fn.strdisplaywidth(line)
+  for _, m in ipairs(marks) do
+    if m[3] then
+      w = w - vim.fn.strdisplaywidth(line:sub(m[1] + 1, m[2])) + vim.fn.strdisplaywidth(m[3])
+    end
+  end
+  return w
+end
+
+--- An HTML output that is no table, as text: scripts and styles dropped, blocks and <br>
+--- on their own lines, list items as bullets. "" when nothing readable is left (a
+--- script-only widget), so the plain-text form shows instead.
+function M.html_text(html)
+  html = html:gsub("<!%-%-.-%-%->", ""):gsub("<script.-</script>", ""):gsub("<style.-</style>", "")
+  html = html:gsub("%s+", " "):gsub("<li[^>]*>", "\n• "):gsub("<br%s*/?>", "\n"):gsub("</?[pP][^>]*>", "\n")
+  html = html:gsub("</?div[^>]*>", "\n"):gsub("</?h%d[^>]*>", "\n"):gsub("</?[uo]l[^>]*>", "\n"):gsub("</?pre[^>]*>", "\n")
+  local out = {}
+  for line in html:gmatch("[^\n]+") do
+    line = unhtml(line)
+    if line ~= "" then
+      table.insert(out, line)
+    end
+  end
+  return table.concat(out, "\n")
+end
+
 -- Each output's table, parsed once: re-renders (cursor moves, edits) reuse it.
 local parsed = setmetatable({}, { __mode = "k" })
 
@@ -561,15 +598,16 @@ local function add_output(vl, images, anchor, o)
   else
     local data = o.data or {}
     local png = data["image/png"] and setting("notebook.plots", true) and plot_file(data["image/png"])
-    local grid
+    local grid, html_text
     if not png and data["text/html"] then
       local html = text_of(data["text/html"])
       local memo = parsed[data]
       if not memo or memo.limit ~= limit or memo.size ~= #html then
         memo = { limit = limit, size = #html, grid = M.html_table(html, limit) or false }
+        memo.text = not memo.grid and M.html_text(html) or ""
         parsed[data] = memo
       end
-      grid = memo.grid
+      grid, html_text = memo.grid, memo.text
     end
     if png then
       local rows = image_rows(png.h)
@@ -579,6 +617,8 @@ local function add_output(vl, images, anchor, o)
       end
     elseif grid then
       vim.list_extend(vl, M.table_lines(grid, limit))
+    elseif html_text and html_text ~= "" then
+      add_text(html_text, "VvimNbOut")
     elseif data["text/plain"] then
       add_text(text_of(data["text/plain"]), "VvimNbOut")
     elseif data["text/markdown"] then
@@ -711,6 +751,7 @@ local function render(book)
     end
     api.nvim_buf_set_extmark(buf, ns, c.row, 0, { virt_text = rule, virt_text_pos = "overlay", priority = 300 })
     api.nvim_buf_set_extmark(buf, ns, c.row, 0, { virt_text = right, virt_text_pos = "right_align", priority = 310 })
+    local in_math = false
     for row = c.row + 1, c.last do
       if rec.kind == "markdown" then
         local hashes = lines[row + 1]:match("^#+ ")
@@ -722,8 +763,24 @@ local function render(book)
         -- vrex: only while typing in it (design 002 §12.2), so going there (the sidebar's
         -- outline) doesn't turn the text raw.
         if not here or (book.transcript and not book.inserting) then
-          for _, m in ipairs(M.markdown_marks(lines[row + 1])) do
+          -- `$$` alone on a line opens and closes display math: the lines between are TeX,
+          -- centred, and the fences hide. shortcut: a fence sharing its line with the
+          -- formula's first or last part isn't a fence; handle it if notebooks use it.
+          local text = lines[row + 1]
+          local fence = vim.trim(text) == "$$"
+          local display = in_math and not fence
+          local marks = fence and { { 0, #text, "" } } or M.markdown_marks(text, display)
+          if fence then
+            in_math = not in_math
+          end
+          for _, m in ipairs(marks) do
             pcall(api.nvim_buf_set_extmark, buf, ns, row, m[1], { end_col = m[2], conceal = m[3], hl_group = m[4], priority = 260 })
+          end
+          if info and (display or text:match("^%s*%$%$.+%$%$%s*$")) then
+            local pad = math.floor((info.width - info.textoff - M.shown_width(text, marks)) / 2)
+            if pad > 0 then
+              api.nvim_buf_set_extmark(buf, ns, row, 0, { virt_text = { { string.rep(" ", pad), "VvimNbText" } }, virt_text_pos = "inline" })
+            end
           end
           local image = plots and markdown_image(book, rec, lines[row + 1])
           if image then
@@ -941,7 +998,7 @@ local function on_event(book, ev)
     rec.took = ev.ns or (rec.running and vim.uv.hrtime() - rec.running)
     rec.running = nil
     vim.bo[book.buf].modified = true
-  elseif (ev.ev == "complete" or ev.ev == "variables") and book.asks[ev.id] then
+  elseif (ev.ev == "complete" or ev.ev == "variables" or ev.ev == "debug") and book.asks[ev.id] then
     local ask = book.asks[ev.id]
     book.asks[ev.id] = nil
     ask(ev)
@@ -1061,6 +1118,10 @@ function M.start(buf, python)
     return
   end
   start(book, python)
+  if book.debug_wanted then
+    book.debug_wanted = nil
+    M.debug(buf)
+  end
   for _, msg in ipairs(book.queue) do
     if book.job then
       send(book, msg)
@@ -1311,6 +1372,45 @@ function M.run(buf, advance)
     end
   end
   schedule_render(book)
+end
+
+--- F5 in a notebook: the kernel's debugger listens (starting the kernel first when it is
+--- off), every code cell is written where the kernel compiles it, and VVIM gets the port
+--- and, per cell, `{ file, first buffer line, lines }` to map breakpoints and frames
+--- (`nb_debug`). VVIM attaches, then runs the cell under the cursor.
+function M.debug(buf)
+  local book = books[buf]
+  if not book then
+    return
+  end
+  if not book.job then
+    book.debug_wanted = true
+    if book.state ~= "starting" then
+      book.state = "starting"
+      vvim.notify("python", buf, book.path)
+      M.status(book)
+    end
+    return
+  end
+  local list, codes, spans = cells(book), {}, {}
+  local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+  for _, c in ipairs(list) do
+    if c.rec.kind == "code" and c.last > c.row then
+      table.insert(codes, source(lines, c))
+      table.insert(spans, { c.row + 2, c.last - c.row })
+    end
+  end
+  book.used = vim.uv.now()
+  ask(book, { op = "debug", codes = codes }, function(ev)
+    if ev.error then
+      return vvim.notify("nb_debug", buf, book.path, 0, {}, ev.error)
+    end
+    local map = {}
+    for i, path in ipairs(ev.paths or {}) do
+      map[i] = { path, spans[i][1], spans[i][2] }
+    end
+    vvim.notify("nb_debug", buf, book.path, ev.port, map, "")
+  end)
 end
 
 local function cell_mode(buf, on)

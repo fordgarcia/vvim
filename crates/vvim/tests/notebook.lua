@@ -114,3 +114,30 @@ assert(rendered("$\\sqrt{x+1} \\cdot \\sqrt{2}$") == "√(x+1) · √2", rendere
 assert(rendered("$A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$") == "A = ( a   b ; c   d )", rendered("$A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}$"))
 assert(rendered("$x \\in \\mathbb{R}, \\sin(\\theta)$") == "x ∈ ℝ, sin(θ)", rendered("$x \\in \\mathbb{R}, \\sin(\\theta)$"))
 assert(rendered("$\\frac{\\pi}{2}$") == "π/2", rendered("$\\frac{\\pi}{2}$"))
+
+-- Display math: a line inside a `$$` block is TeX from end to end, and its shown width
+-- (for centring) counts what the marks conceal.
+local function shown(line)
+  local marks = nb.markdown_marks(line, true)
+  local out, at = {}, 0
+  table.sort(marks, function(a, b)
+    return a[1] < b[1]
+  end)
+  for _, m in ipairs(marks) do
+    if m[3] then
+      table.insert(out, line:sub(at + 1, m[1]))
+      table.insert(out, m[3])
+      at = m[2]
+    end
+  end
+  table.insert(out, line:sub(at + 1))
+  return table.concat(out), marks
+end
+local text, marks = shown("E = mc^2 \\cdot \\frac{\\pi}{2}")
+assert(text == "E = mc² · π/2", text)
+assert(nb.shown_width("E = mc^2 \\cdot \\frac{\\pi}{2}", marks) == vim.fn.strdisplaywidth(text))
+assert(shown("- a + b") == "- a + b", "a display line is no bullet")
+
+-- HTML that is no table shows as text; a script-only output leaves nothing.
+assert(nb.html_text("<div><h3>Report</h3><p>Mean &amp; median: <b>4.2</b></p><ul><li>one</li><li>two</li></ul><style>p{}</style></div>") == "Report\nMean & median: 4.2\n• one\n• two", nb.html_text("<div><h3>Report</h3><p>Mean &amp; median: <b>4.2</b></p><ul><li>one</li><li>two</li></ul><style>p{}</style></div>"))
+assert(nb.html_text("<script>require(['x'])</script><div id='a'></div>") == "")

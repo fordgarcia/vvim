@@ -127,13 +127,27 @@ pub fn web_section(key: &str) -> Option<&'static str> {
     })
 }
 
+/// Whether setting `key` does anything in the current rice: the settings page lists only
+/// those. vrex has no top bar or statusline (its panes carry a header and a footer), and
+/// the default rice has no cards.
+pub fn applies(key: &str, vrex: bool) -> bool {
+    let default_only = key.starts_with("topbar.") && key != "topbar.wordmark"
+        || key.starts_with("statusline.visualizer")
+        || matches!(
+            key,
+            "statusline.source" | "statusline.height" | "statusline.project" | "statusline.lsp" | "statusline.filetype" | "statusline.notebook" | "statusline.python" | "statusline.icon_size" | "statusline.commandline" | "tiles.gap" | "tiles.title_bar" | "tiles.name_tags" | "welcome.hint" | "popup.dim" | "ui.font"
+        );
+    let vrex_only = matches!(key, "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.message_row" | "rice.footer");
+    if vrex { !default_only } else { !vrex_only }
+}
+
 pub fn section(key: &str) -> &'static str {
     match key {
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k.starts_with("keystrokes.") => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
-        "cursor.blink" | "motion.smooth_scroll" => "motion",
+        "cursor.blink" | "motion.smooth_scroll" | "motion.popup_fade" => "motion",
         k if k.starts_with("editor.") || k.starts_with("neovim.") || k.starts_with("agent.") || k.starts_with("notebook.") || k.starts_with("pdf.") => "editor",
         k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") || k.starts_with("github:") => "plugins",
@@ -145,9 +159,9 @@ pub fn section(key: &str) -> &'static str {
 }
 
 pub const DEFS: &[Def] = &[
-    def("theme", Kind::Text, "bbs", "theme", "bbs (design 004), rex (design 002), base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
-    def("rice", Kind::Choice(RICES), "default", "rice", "default: top bar, statusline, name tags (design 004) · vrex: sidebar and panes as cards with their own header, message row and footer (design 002)"),
-    def("rice.font", Kind::Font { mono: false }, "Inter", "frame font", "vrex: sidebar, pane titles and settings labels (design 002: Inter; the code stays in the code font)"),
+    def("theme", Kind::Text, "bbs", "theme", "bbs, rex, base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
+    def("rice", Kind::Choice(RICES), "default", "rice", "default: top bar, statusline and name tags · vrex: a sidebar, and panes as cards with their own header, message row and footer"),
+    def("rice.font", Kind::Font { mono: false }, "Inter", "frame font", "vrex: sidebar, pane titles and settings labels (the code stays in the code font)"),
     def("rice.corners", Kind::Choice(CORNERS), "rice", "corner style", "rice: each rice's own (default: square, vrex: round) · macos: smooth continuous corners, as macOS draws them · square: none"),
     def("rice.radius", num(0.0, 24.0), "8", "corner radius", "vrex: px radius of the panes, popups and controls; 0 = square"),
     def("rice.gap", num(0.0, 40.0), "8", "pane gap", "vrex: px between the cards and around the window"),
@@ -155,7 +169,8 @@ pub const DEFS: &[Def] = &[
     def("rice.message_row", Kind::Bool, "true", "message row", "vrex: the command line and notices in the focused pane's ❯ row; off = Neovim's message line at the bottom"),
     def("rice.footer", Kind::Bool, "true", "pane footer", "vrex: mode, file, git and diagnostics under each pane"),
     def("window.opaque", Kind::Bool, "true", "opaque window", "turn off the compositor's transparency and blur (Hyprland/Omarchy) so the theme's background shows"),
-    def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = design 004"),
+    def("window.transparency", num(0.0, 0.9), "0", "transparency", "how see-through the backgrounds are (tiles, bars, tree, popups), with the compositor's blur behind; text, icons and plots stay solid; 0 = off"),
+    def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = the theme set above"),
     def("code.font", Kind::Font { mono: true }, "JetBrains Mono", "code font", "font family of the tiles' text"),
     def("code.size", num(6.0, 48.0), "14", "code size", "px; Alt+= / Alt+- change it"),
     def("code.line_height", num(1.0, 3.0), "1.7", "line height", "times the code size"),
@@ -210,7 +225,7 @@ pub const DEFS: &[Def] = &[
     def("tiles.unfocused_dim", num(0.0, 1.0), "0.25", "dim unfocused", "how far unfocused tiles fade toward the window colour; 0 = off"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
     def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
-    def("topbar.wordmark", Kind::Bool, "true", "wordmark", "VVIM in the top bar"),
+    def("topbar.wordmark", Kind::Bool, "true", "wordmark", "the VVIM name in the top bar (vrex: at the top of the sidebar)"),
     def("topbar.clock", Kind::Bool, "true", "clock", "HH:MM in the top bar"),
     def("topbar.tools", Kind::Bool, "true", "theme + settings", "palette and gear buttons"),
     def("tree.open", Kind::Bool, "true", "file tree", "shown at start; Alt+B or the top bar's tree button toggles it"),
@@ -223,10 +238,12 @@ pub const DEFS: &[Def] = &[
     def("topbar.tree_toggle", Kind::Bool, "true", "tree button", "in the top bar's left corner"),
     def("tiles.name_tags", Kind::Bool, "true", "name tags", "file name in each tile's top-right corner"),
     def("welcome.show", Kind::Bool, "true", "welcome", "art and hints in an empty tile"),
+    def("welcome.logo", Kind::Bool, "true", "welcome logo", "the VVIM art on the welcome; off leaves the quote and the hint"),
     def("welcome.quotes", Kind::Bool, "true", "quotes", "a quote under the art instead of \"versatile vim\", changing every few seconds"),
     def("welcome.quote_seconds", num(3.0, 600.0), "10", "quote time", "seconds each quote shows"),
     def("welcome.hint", Kind::Text, "Alt+F file · Alt+D folder · Alt+1…9 workspace · Alt+B tree · Alt+K keys", "welcome hint", "the line under the art"),
     def("motion.smooth_scroll", num(0.0, 400.0), "120", "smooth scroll", "ms a scroll glides into place; 0 = off; off when the system asks for reduced motion"),
+    def("motion.popup_fade", num(0.0, 400.0), "140", "popup fade", "ms a popup takes to fade in; 0 = off; off when the system asks for reduced motion"),
     def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
     def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
     def("statusline.height", num(16.0, 64.0), "28", "statusline height", "px"),
@@ -1033,6 +1050,16 @@ mod tests {
     fn empty_lua_tables_are_no_settings() {
         let read = map(vec![("state", Value::Array(vec![])), ("config", map(vec![("tiles", Value::Array(vec![]))]))]);
         assert!(Settings::load(&read).1.is_empty());
+    }
+
+    #[test]
+    fn each_rice_lists_its_own_settings() {
+        assert!(applies("topbar.clock", false) && !applies("topbar.clock", true) && applies("topbar.wordmark", true));
+        assert!(applies("rice.gap", true) && !applies("rice.gap", false));
+        assert!(applies("statusline.git", true) && applies("code.font", true) && applies("rice", false));
+        for key in ["topbar.clock", "statusline.source", "tiles.gap", "ui.font", "rice.font", "rice.footer"] {
+            assert!(DEFS.iter().any(|d| d.key == key), "{key} is no setting");
+        }
     }
 
     #[test]

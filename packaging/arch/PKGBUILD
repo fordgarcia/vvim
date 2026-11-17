@@ -4,7 +4,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=vvim
-pkgver=0.8.0alpha42
+pkgver=0.8.0alpha47
 pkgrel=1
 pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
 arch=('x86_64' 'aarch64')

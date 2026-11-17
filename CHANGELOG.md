@@ -1,5 +1,47 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.47 (2026-11-17): see-through backgrounds
+
+- **New: "transparency"** (`window.transparency`, appearance, 0 to 0.9; 0 = off, the default). The backgrounds become see-through, with the compositor's blur behind: tiles, gaps, top bar, statusline, tree, vrex's sidebar and cards, popups, menus and the debug panel. **Text, icons, plots, PDF pages and web pages stay solid**, and so do coloured blocks (mode, workspace, selected rows, the cursor line).
+- On Hyprland the blur comes back by itself while transparency is on; "opaque window" still keeps Omarchy's whole-window fade away, so only the backgrounds are see-through.
+- Neovim's own floats (completion, hover, lazy.nvim) keep their solid colour.
+- With transparency at 0 nothing changes: the window draws exactly as before.
+
+## VVIM 0.8.0-alpha.46 (2026-11-17): debug notebook cells
+
+- **F5 in a notebook debugs the cell under the cursor, in the notebook's own kernel.** Set breakpoints with F9 on any cell's lines (also inside functions defined in other cells), press F5: the kernel starts if it was off, the cell runs and pauses at the first breakpoint. The usual panel shows the call stack and variables (without IPython's own names), and F10 / F11 / Shift+F11 step, F5 continues.
+- The kernel keeps running after the cell: its variables stay, and **F5 again runs the cell under the cursor** with the cells as they are now. **Shift+F5 detaches** and leaves the kernel alone.
+- Cells run by F5 need what they use to exist: run the earlier cells first, as always in a notebook.
+- Needs `debugpy` in the kernel's Python (it comes with ipykernel); the panel says so when it is missing.
+
+## VVIM 0.8.0-alpha.45 (2026-11-17): logo switches, display math, HTML outputs
+
+- **The VVIM name can be hidden in vrex:** "wordmark" (bars) now also hides the name at the top of the sidebar, and it shows on vrex's settings page.
+- **New: "welcome logo"** (`welcome.logo`, both rices): off hides the VVIM art on the welcome and leaves the quote (and the hint).
+- **Notebooks: display math.** A formula between two `$$` lines, or alone on a line as `$$ … $$`, is drawn centred on its own lines; the `$$` lines hide. As with other Markdown, the cell shows as typed while you edit it.
+- **Notebooks: HTML outputs that are no table show as text** (headings, paragraphs and list items on their own lines) instead of `<IPython.core.display.HTML object>`. Outputs that are only scripts (widgets, interactive charts) still show their plain form.
+
+## VVIM 0.8.0-alpha.44 (2026-11-17): settings follow the rice, pages minimize
+
+- **The settings page lists only what the current rice uses.** In vrex the top bar, statusline, name tag, tile gap and popup dim settings are gone (vrex has none of those); in the default rice the vrex-only ones (frame font, pane gap, pane buttons, message row, pane footer) are gone. Switch the rice and the list follows. `vvim.lua` still accepts every setting.
+- **vrex's pane footer obeys the bars' switches:** branch, git changes and diagnostics can each be turned off.
+- **Fixed (vrex): opening a file from the tree while settings (or another page) had the focus closed the page.** It is minimized now: its row stays in the sidebar, and a click brings it back.
+- **vrex: notices** ("saved to state.lua") use the frame font at the footer's size, so the message row and the footer under it match.
+
+## VVIM 0.8.0-alpha.43 (2026-11-17): polish for vrex, crashes leave a log
+
+- **Crashes are written down:** if VVIM crashes, what went wrong and where is appended to `~/.local/state/vvim/crash.log`.
+- **vrex looks calmer:**
+  - Titles, selected rows and headings are semibold instead of bold.
+  - Settings: toggles are a filled switch (no "on"/"off" word), numbers are a thin slider with a round knob, and a setting's help wraps onto a second line instead of being cut.
+  - The pane footer is one line: mode and file on the left, git and diagnostics on the right. It uses the frame font, like the notebook toolbar, the outline and the clock.
+  - Menus, dropdowns and popups float on a soft shadow; dropdowns have round corners.
+- **Popups fade in** (both rices): `motion.popup_fade`, 140 ms; 0 turns it off, and it is off when the system asks for reduced motion.
+- **Icons** share one line weight.
+- **Fixed: dotted, dashed and double underlines** were all drawn as a curly line; each has its own look now.
+- **Fixed: the audio visualizer's bars** barely showed over the dark part of the bottom bar; they carry a wash of the accent colour.
+- Settings no longer mention internal design numbers. Exporting a rice writes `settings.lua` whole or not at all.
+
 ## VVIM 0.8.0-alpha.42 (2026-11-17): a new README
 
 - **The README shows instead of tells:** both rices up top, then one picture each for settings, agent mode, browser mode, notebooks and the PDF viewer, and the theme picker for themes. The old grid of layout and theme pictures is gone.

@@ -19,6 +19,7 @@ mod rice;
 mod rpc;
 mod vscode;
 mod screen;
+mod script;
 mod settings;
 mod themes;
 mod tree;
@@ -237,6 +238,8 @@ struct App {
     hits: Vec<(Rect, chrome::Hit)>,
     cursor_on: bool,
     last_input: Instant,
+    /// When the open popup was shown: it fades in from then (`motion.popup_fade`).
+    popup_at: Instant,
     pointer: (f64, f64),
     /// The mouse button held on a grid, for drags and the release.
     held: Option<(&'static str, u64)>,
@@ -255,8 +258,8 @@ struct App {
     state_file: PathBuf,
     vvim_lua: PathBuf,
     _omarchy_watch: Option<gio::FileMonitor>,
-    /// `window.opaque` as last told to the compositor.
-    opaque_told: Option<bool>,
+    /// `window.opaque` and whether backgrounds are see-through, as last told to the compositor.
+    opaque_told: Option<(bool, bool)>,
     tree: tree::Tree,
     browser: browser::Browser,
     /// `None` until settings arrive (then `tree.open`); toggled by Alt+B.
@@ -685,6 +688,7 @@ impl App {
         self.browser.apply(&new);
         let corners = settings::CORNERS.iter().copied().find(|c| *c == new.text("rice.corners")).unwrap_or("rice");
         chrome::CORNERS.set(corners);
+        chrome::VREX.set(chrome::vrex(&new));
         if !new.flag("plugins.browser") {
             self.browser.hide();
             self.browser.unload();
@@ -710,10 +714,17 @@ impl App {
             self.tree.show_hidden = new.flag("tree.show_hidden");
             self.tree.rebuild();
         }
-        let opaque = new.flag("window.opaque");
+        let see = new.num("window.transparency");
+        if see != self.settings.num("window.transparency") || see > 0.0 && !render::see_through() {
+            render::set_transparency(see);
+            self.painter.forget();
+            // GTK's own window background would show behind the see-through parts.
+            if see > 0.0 { self.window.add_css_class("see-through") } else { self.window.remove_css_class("see-through") }
+        }
+        let opaque = (new.flag("window.opaque"), see > 0.0);
         if self.opaque_told != Some(opaque) {
             self.opaque_told = Some(opaque);
-            hyprland_opaque(opaque);
+            hyprland_opaque(opaque.0, opaque.1);
         }
         let font_keys = ["code.font", "code.size", "code.line_height"];
         let font_changed = font_keys.iter().any(|k| format!("{:?}", new.text_or_num(k)) != format!("{:?}", self.settings.text_or_num(k)));
@@ -1046,6 +1057,15 @@ impl App {
                 let r = self.tiles_area();
                 self.show(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
                 self.area.queue_draw();
+            }
+            // F5 in a notebook: `[buf, file, port, [[cell file, first line, lines]…], error]`.
+            "nb_debug" => {
+                let (Some(buf), Some(file)) = (data.first().and_then(Value::as_i64), data.get(1).and_then(Value::as_str)) else { return };
+                let cells = data.get(3).and_then(Value::as_array).map_or_else(Vec::new, |list| {
+                    list.iter().filter_map(|c| Some((PathBuf::from(c.as_array()?.first()?.as_str()?), c.as_array()?.get(1)?.as_u64()? as u32, c.as_array()?.get(2)?.as_u64()? as u32))).collect()
+                });
+                let (port, error) = (data.get(2).and_then(Value::as_u64).unwrap_or(0), data.get(4).and_then(Value::as_str).unwrap_or("").to_string());
+                self.debug_cells(buf, file, port, cells, &error);
             }
             // A notebook's variables: `[name, type, size, value]` rows.
             "variables" => {
@@ -1707,6 +1727,7 @@ impl App {
             self.page = Some(page);
         }
         self.popup = Some(p);
+        self.popup_at = Instant::now();
     }
 
     /// Whether a parked page may take over now: no popup, or one whose tile exists (a popup
@@ -1960,8 +1981,7 @@ impl App {
         let s = &self.settings;
         let ch = self.painter.cell.1;
         let vrex = self.vrex();
-        render::rgb(cr, s.color(if vrex { "colors.window" } else { "colors.gap" }));
-        let _ = cr.paint();
+        render::back_all(cr, s.color(if vrex { "colors.window" } else { "colors.gap" }));
         let mut message_slot = None;
         let command_row = self.command_row();
         let rects: HashMap<u64, Rect> = self.rects().into_iter().collect();
@@ -1986,8 +2006,7 @@ impl App {
                 cr.rectangle(r.x, r.y, r.w, r.h);
             }
             cr.clip();
-            render::rgb(cr, self.screen.bg);
-            let _ = cr.paint();
+            render::back_all(cr, self.screen.bg);
             let info = self.win_info(grid).cloned().unwrap_or_default();
             // vrex: pages, plots and the welcome stay between the pane's header and its message row.
             let top = title_h + self.toolbar_h(grid);
@@ -2167,9 +2186,8 @@ impl App {
             }
             let _ = cr.restore();
         } else if !vrex && ((s.flag("message_line") && !self.zen()) || commandline) {
-            render::rgb(cr, self.screen.bg);
             cr.rectangle(0.0, h - ch, w, ch);
-            let _ = cr.fill();
+            render::back(cr, self.screen.bg);
             // With cmdheight = 0 Neovim raises it while you type a command (reported on
             // ModeChanged); noice and the like draw their own float instead.
             if cmdheight > 0 {
@@ -2233,11 +2251,14 @@ impl App {
         floats.sort_by_key(|f| (f.1, *f.0));
         for (&grid, _) in floats {
             let backdrop = self.screen.grids.get(&1).zip(self.screen.grids.get(&grid)).is_some_and(|(o, g)| g.w >= o.w && g.h + 1 >= o.h);
-            if let Some((x, y)) = self.origin(grid, &rects)
-                && let Some(surface) = self.painter.surface(grid)
+            let Some((x, y)) = self.origin(grid, &rects) else { continue };
+            if !backdrop {
+                // Replaces what is under it: a see-through float must not show the text below.
+                self.blit(cr, grid, x, y);
+            } else if let Some(surface) = self.painter.surface(grid)
                 && cr.set_source_surface(surface, self.painter.snap(x), self.painter.snap(y)).is_ok()
             {
-                let _ = cr.paint_with_alpha(if backdrop { 0.5 } else { 1.0 });
+                let _ = cr.paint_with_alpha(0.5);
             }
         }
 
@@ -2328,7 +2349,9 @@ impl App {
 
     fn snapshot(&mut self, path: &str) -> Result<(), String> {
         let k = self.display_scale;
-        let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::Rgb24, (self.pixels.0 * k).ceil() as i32, (self.pixels.1 * k).ceil() as i32).map_err(|e| e.to_string())?;
+        // See-through backgrounds keep their alpha in the picture.
+        let format = if render::see_through() { gtk4::cairo::Format::ARgb32 } else { gtk4::cairo::Format::Rgb24 };
+        let surface = gtk4::cairo::ImageSurface::create(format, (self.pixels.0 * k).ceil() as i32, (self.pixels.1 * k).ceil() as i32).map_err(|e| e.to_string())?;
         surface.set_device_scale(k, k);
         self.draw(&gtk4::cairo::Context::new(&surface).map_err(|e| e.to_string())?);
         let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -2377,129 +2400,15 @@ fn deliver(message: Incoming) {
     }
 }
 
-/// `VVIM_SCRIPT="wait:500;:e x.py;keys:ihi<Esc>;action:terminal;click:200,15;snapshot:/tmp/a.png;quit"`:
-/// drives a session without a keyboard, one step after another (tests and screenshots).
-fn run_script(mut steps: std::collections::VecDeque<String>) {
-    let Some(step) = steps.pop_front() else { return };
-    let (kind, arg) = step.split_once(':').unwrap_or((step.as_str(), ""));
-    let mut delay = 150;
-    match kind {
-        "wait" => delay = arg.parse().unwrap_or(500),
-        "" => {
-            with(|a| a.rpc.command(arg));
-        }
-        "keys" => {
-            with(|a| a.rpc.call("nvim_input", vec![arg.into()]));
-        }
-        // One key through VVIM's own handling (binds, tree), e.g. `key:Return`, `key:alt+b`.
-        "key" => {
-            let (mods, name) = arg.rsplit_once('+').unwrap_or(("", arg));
-            let mut state = gdk::ModifierType::empty();
-            for (m, mask) in [("alt", gdk::ModifierType::ALT_MASK), ("ctrl", gdk::ModifierType::CONTROL_MASK), ("shift", gdk::ModifierType::SHIFT_MASK)] {
-                if mods.split('+').any(|p| p == m) {
-                    state |= mask;
-                }
-            }
-            if let Some(key) = gdk::Key::from_name(name) {
-                with(|a| a.key(key, state));
-            }
-        }
-        "action" => {
-            with(|a| a.action(arg));
-        }
-        // Screenshots as a given display shows them (Broadway is 1× at its own size):
-        // `size:1536,864;scale:1.25` gives 1920×1080 PNGs.
-        "size" => {
-            if let Some((w, h)) = arg.split_once(',').and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?))) {
-                with(|a| a.set_size(w, h));
-            }
-        }
-        "scale" => {
-            with(|a| a.rescale(arg.parse().unwrap_or(1.0)));
-        }
-        "snapshot" => {
-            let result = with(|a| a.snapshot(arg));
-            eprintln!("vvim: snapshot {arg}: {result:?}");
-        }
-        // README pictures: the window fills Broadway's page, which a headless browser can
-        // screenshot with the browser's page in it (`snapshot` has only VVIM's own drawing).
-        // Broadway has no fullscreen: no title bar, maximized.
-        "fill" => {
-            with(|a| {
-                a.window.set_decorated(false);
-                a.window.maximize();
-            });
-        }
-        // A tile drag: `drag:x1,y1,x2,y2` (a gap: resize), `altdrag:…` (move a tile).
-        "drag" | "altdrag" => {
-            let v: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-            let state = if kind == "altdrag" { gdk::ModifierType::ALT_MASK } else { gdk::ModifierType::empty() };
-            if let [x1, y1, x2, y2] = v[..] {
-                with(|a| {
-                    a.press("left", x1, y1, state);
-                    match a.tile_drag.take() {
-                        Some(TileDrag::Border { tile, vertical }) => a.drag_border(tile, vertical, x2, y2),
-                        Some(TileDrag::Move { tile }) => a.drop_tile(tile, x2, y2),
-                        Some(TileDrag::Tree) => {
-                            a.drag_tree(x2);
-                            a.save_state("tree.width", Val::Num(a.settings.num("tree.width")));
-                        }
-                        None if a.pdfs.motion(x2, y2) => {
-                            a.pdf_release();
-                        }
-                        None => eprintln!("vvim: drag at {x1},{y1} hit no gap or tile"),
-                    }
-                    a.held = None;
-                });
-            }
-        }
-        "click" | "rclick" => {
-            let xy: Vec<f64> = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect();
-            let button = if kind == "rclick" { "right" } else { "left" };
-            if let [x, y] = xy[..] {
-                with(|a| {
-                    a.press(button, x, y, gdk::ModifierType::empty());
-                    if a.pdf_release() {
-                    } else if let Some((b, _)) = a.held.take()
-                        && let Some(at) = a.cell_at(x, y)
-                    {
-                        a.mouse(b, "release", gdk::ModifierType::empty(), at);
-                    }
-                });
-            }
-        }
-        // `move:x,y`: the pointer rests there (hover info).
-        "move" => {
-            if let [x, y] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
-                with(|a| {
-                    a.pointer = (x, y);
-                    a.hover_at(x, y, gdk::ModifierType::empty());
-                    a.area.queue_draw();
-                });
-            }
-        }
-        // `wheel:x,y,notches` (negative: up).
-        "wheel" => {
-            if let [x, y, dy] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
-                with(|a| a.wheel(x, y, dy, gdk::ModifierType::empty()));
-            }
-        }
-        "quit" => {
-            with(|a| a.rpc.command("qa!"));
-        }
-        _ => eprintln!("vvim: unknown script step {step}"),
-    }
-    glib::timeout_add_local_once(Duration::from_millis(delay), move || run_script(steps));
-}
-
 impl App {
     /// A notice (or the file picker's summary) on one line, `line` tall, over `bg`.
     fn draw_notice(&self, cr: &gtk4::cairo::Context, line: Rect, notice: &str, bg: u32) {
-        render::rgb(cr, bg);
         cr.rectangle(line.x, line.y, line.w, line.h);
-        let _ = cr.fill();
+        render::back(cr, bg);
         let layout = pangocairo::functions::create_layout(cr);
-        layout.set_font_description(Some(&self.painter.font));
+        // vrex: a notice is VVIM's own words, in the frame font like the footer under it.
+        let frame = chrome::frame(&self.settings, self.settings.ui_px("statusline.font_size"), false);
+        layout.set_font_description(Some(if self.vrex() { &frame } else { &self.painter.font }));
         layout.set_text(&notice.split_whitespace().collect::<Vec<_>>().join(" "));
         layout.set_width(((line.w - 16.0).max(0.0) * pango::SCALE as f64) as i32);
         layout.set_ellipsize(pango::EllipsizeMode::End);
@@ -2527,7 +2436,19 @@ impl App {
                 self.parked.insert(i, (page, popup));
             }
         }
+        // A new popup fades in (ease-out); none with reduced motion.
+        let ms = self.settings.num("motion.popup_fade");
+        let t = self.popup_at.elapsed().as_secs_f64() * 1000.0 / ms.max(1.0);
+        if self.popup.is_none() || t >= 1.0 || !gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+            return self.draw_open_popup(cr);
+        }
+        cr.push_group();
         self.draw_open_popup(cr);
+        let _ = cr.pop_group_to_source();
+        let _ = cr.paint_with_alpha(1.0 - (1.0 - t).powi(3));
+        glib::timeout_add_local_once(Duration::from_millis(8), || {
+            with(|a| a.area.queue_draw());
+        });
         if self.paged()
             && let Some(p) = self.page.as_mut()
         {
@@ -3829,6 +3750,10 @@ impl App {
         } else if row.dir {
             self.tree.toggle(self.tree.selected);
         } else {
+            // A page in the focused tile (settings…) is minimized, not replaced by the file.
+            if self.focused_grid().is_some_and(|g| self.page_in(g).is_some()) {
+                self.minimize();
+            }
             let open = "local p, split = ... p = vim.fn.fnameescape(p) if split or vim.bo.buftype == 'terminal' then vim.cmd.vsplit(p) else vim.cmd.edit(p) end";
             self.rpc.call("nvim_exec_lua", vec![open.into(), Value::Array(vec![row.path.display().to_string().into(), split.into()])]);
             self.tree_focus = false;
@@ -4503,8 +4428,10 @@ fn watch_omarchy() -> Option<gio::FileMonitor> {
 
 /// `window.opaque`: Omarchy tags every window `default-opacity` (0.985 / 0.96, blurred by
 /// Hyprland); VVIM drops that tag from its own window and asks for an opaque, unblurred
-/// one, as Omarchy does for video apps. Off puts them back. Nothing outside Hyprland.
-fn hyprland_opaque(on: bool) {
+/// one, as Omarchy does for video apps. Off puts them back. See-through backgrounds
+/// (`window.transparency`) keep the blur: without it the desktop's text shows through.
+/// Nothing outside Hyprland.
+fn hyprland_opaque(on: bool, see_through: bool) {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
         return;
     }
@@ -4516,7 +4443,7 @@ fn hyprland_opaque(on: bool) {
         let run = |arg: String| std::process::Command::new("hyprctl").arg("dispatch").arg(arg).output().map(|o| String::from_utf8_lossy(&o.stdout).trim() == "ok").unwrap_or(false);
         // Hyprland 0.55+ (Lua config), then the older dispatcher form.
         let lua = run(format!("hl.dsp.window.tag({{ tag = \"{tag}\", window = \"{window}\" }})"));
-        for prop in ["opaque", "no_blur"] {
+        for (prop, flag) in [("opaque", flag), ("no_blur", if on && !see_through { "1" } else { "0" })] {
             if lua {
                 run(format!("hl.dsp.window.set_prop({{ prop = \"{prop}\", value = \"{flag}\", window = \"{window}\" }})"));
             } else {
@@ -4738,6 +4665,10 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     });
     web.add_controller(page_click);
     let window = gtk4::ApplicationWindow::builder().application(app).title("VVIM").default_width(1440).default_height(900).child(&overlay).build();
+    // `window.transparency`: without GTK's window background, only what VVIM draws shows.
+    let css = gtk4::CssProvider::new();
+    css.load_from_string("window.see-through { background: none; }");
+    gtk4::style_context_add_provider_for_display(&gtk4::prelude::WidgetExt::display(&window), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
     // VVIM's own Neovim config unless the user picked another (`NVIM_APPNAME=nvim vvim`).
     let appname = std::env::var("NVIM_APPNAME").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "vvim".into());
     let config = xdg("XDG_CONFIG_HOME", ".config").join("vvim/vvim.lua");
@@ -4805,6 +4736,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         hits: Vec::new(),
         cursor_on: true,
         last_input: Instant::now(),
+        popup_at: Instant::now(),
         pointer: (0.0, 0.0),
         held: None,
         tile_drag: None,
@@ -4930,11 +4862,30 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     area.grab_focus();
 
     if let Ok(script) = std::env::var("VVIM_SCRIPT") {
-        run_script(script.split(';').map(str::to_string).collect());
+        script::run_script(script.split(';').map(str::to_string).collect());
     }
 }
 
+/// Appends each panic (message, place, backtrace) to `~/.local/state/vvim/crash.log`:
+/// a panic inside a GTK callback aborts, and a desktop start has no terminal to show it.
+fn log_panics() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")));
+        if let Some(dir) = state.map(|s| s.join("vvim"))
+            && std::fs::create_dir_all(&dir).is_ok()
+            && let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log"))
+        {
+            use std::io::Write;
+            let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            let _ = writeln!(log, "--- vvim {} · unix {secs}\n{info}\n{}", env!("CARGO_PKG_VERSION"), std::backtrace::Backtrace::force_capture());
+        }
+        default(info);
+    }));
+}
+
 fn main() -> glib::ExitCode {
+    log_panics();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         println!("vvim {}", env!("CARGO_PKG_VERSION"));
@@ -5044,6 +4995,19 @@ mod tests {
         assert_eq!(in_popup("new_workspace"), InPopup::Leave);
         assert_eq!(in_popup("toggle_tree"), InPopup::Wait);
         assert_eq!(in_popup("close_workspace"), InPopup::Wait);
+    }
+
+    #[test]
+    fn a_panic_is_written_to_crash_log() {
+        let dir = std::env::temp_dir().join(format!("vvim-crash-{}", std::process::id()));
+        // SAFETY: only this test reads XDG_STATE_HOME, and only through the hook it sets.
+        unsafe { std::env::set_var("XDG_STATE_HOME", &dir) };
+        super::log_panics();
+        let _ = std::panic::catch_unwind(|| panic!("boom for the log"));
+        let _ = std::panic::take_hook();
+        let log = std::fs::read_to_string(dir.join("vvim/crash.log")).unwrap();
+        assert!(log.contains("boom for the log") && log.contains(env!("CARGO_PKG_VERSION")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

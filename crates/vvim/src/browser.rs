@@ -5,7 +5,7 @@
 //! tabs show in the tree's place and the address in the top bar. Privacy defaults follow
 //! LibreWolf and Brave (`Policy`, `configure`).
 
-use crate::render::rgb;
+use crate::render::{back, rgb};
 use crate::settings::Settings;
 use gtk4::cairo::Context;
 use gtk4::glib::translate::{FromGlibPtrFull, FromGlibPtrNone, ToGlibPtr, ToGlibPtrMut, from_glib};
@@ -1270,9 +1270,8 @@ pub enum Hit {
 /// The tabs, in the tree's place: its header, rows and colours.
 pub fn draw_tabs(cr: &Context, s: &Settings, b: &Browser, r: Rect) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    rgb(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     let layout = pangocairo::functions::create_layout(cr);
     let (font, bold) = (crate::tree::ui_font(s, false), crate::tree::ui_font(s, true));
     let header = s.num("tree.header_height");

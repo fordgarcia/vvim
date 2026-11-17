@@ -2,7 +2,7 @@
 //! What VVIM draws around Neovim (design 004): the top bar, the statusline, tile name
 //! tags and the welcome. Every colour and part comes from a setting.
 
-use crate::render::rgb;
+use crate::render::{back, rgb};
 use crate::settings::Settings;
 use gtk4::cairo::Context;
 use gtk4::pango;
@@ -44,9 +44,14 @@ pub enum Hit {
 
 /// The interface font at the size setting `size` (see `Settings::ui_px`).
 fn ui_font(s: &Settings, size: &str, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.ui_family(), s.ui_px(size)));
+    frame(s, s.ui_px(size), bold)
+}
+
+/// The interface font at `px`. vrex's emphasis is Semibold: Bold reads heavy in a proportional face.
+pub fn frame(s: &Settings, px: f64, bold: bool) -> pango::FontDescription {
+    let mut f = pango::FontDescription::from_string(&format!("{} {px}px", s.ui_family()));
     if bold {
-        f.set_weight(pango::Weight::Bold);
+        f.set_weight(if vrex(s) { pango::Weight::Semibold } else { pango::Weight::Bold });
     }
     f
 }
@@ -107,9 +112,8 @@ pub struct Address<'a> {
 pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hit)> {
     let h = s.num("topbar.height");
     let mut hits = Vec::new();
-    rgb(cr, s.color("colors.bar"));
     cr.rectangle(0.0, 0.0, w, h);
-    let _ = cr.fill();
+    back(cr, s.color("colors.bar"));
     let layout = pangocairo::functions::create_layout(cr);
     let (font, bold) = (ui_font(s, "topbar.font_size", false), ui_font(s, "topbar.font_size", true));
     let k = s.num("topbar.icon_size") / 16.0;
@@ -280,7 +284,7 @@ fn tree_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
     cr.rectangle(x + 8.0, cy - 2.0, 6.0, 4.0);
     cr.rectangle(x + 8.0, cy + 4.0, 6.0, 4.0);
     let _ = cr.fill();
-    cr.set_line_width(1.4);
+    cr.set_line_width(1.6);
     cr.move_to(x + 2.5, cy - 2.0);
     cr.line_to(x + 2.5, cy + 6.0);
     cr.line_to(x + 8.0, cy + 6.0);
@@ -310,7 +314,7 @@ pub fn page_icon(cr: &Context, at: Rect, settings: bool, ink: u32) {
         return;
     }
     rgb(cr, ink);
-    cr.set_line_width(1.5);
+    cr.set_line_width(1.6);
     cr.new_path();
     cr.arc(at.x + 7.0, at.y + 7.0, 4.5, 0.0, 2.0 * PI);
     cr.move_to(at.x + 10.5, at.y + 10.5);
@@ -363,17 +367,25 @@ pub fn wave(cr: &Context, s: &Settings, y: f64, w: f64, wave: f64, levels: Optio
     let cw = w / cells.max(1) as f64;
     cr.set_fill_rule(gtk4::cairo::FillRule::EvenOdd);
     cr.rectangle(0.0, y - wave, w, wave);
+    let mut bars = Vec::new();
     if let Some((levels, alpha)) = levels.filter(|(l, _)| !l.is_empty()) {
         for i in 0..cells {
             let band = mirrored(i, cells);
             let bh = levels.get(band).copied().unwrap_or(0.0).clamp(0.0, 1.0) * alpha * wave;
+            bars.push((i as f64 * cw, y - bh, (cw - 1.0).max(1.0), bh));
             cr.rectangle(i as f64 * cw, y - bh, (cw - 1.0).max(1.0), bh);
         }
     }
-    let bg = s.color("colors.bg");
-    cr.set_source_rgba(((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0, if background { 0.65 } else { 1.0 });
+    let rgba = |c: u32, a: f64| cr.set_source_rgba(((c >> 16) & 0xff) as f64 / 255.0, ((c >> 8) & 0xff) as f64 / 255.0, (c & 0xff) as f64 / 255.0, a);
+    rgba(s.color("colors.bg"), if background { 0.65 } else { 1.0 });
     let _ = cr.fill();
     cr.set_fill_rule(gtk4::cairo::FillRule::Winding);
+    // The plain bar is near-black in bbs: a wash of the accent keeps the bars visible over it.
+    rgba(s.color("colors.focus"), 0.45);
+    for (bx, by, bw, bh) in bars {
+        cr.rectangle(bx, by, bw, bh);
+    }
+    let _ = cr.fill();
 }
 
 /// Which band cell `i` of `cells` shows: 0 (the beats) in the middle, higher outward.
@@ -404,9 +416,8 @@ pub fn mode_label(mode: &str) -> (&'static str, &'static str) {
 /// Also returns where the Python segment is, to click.
 pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64, wave: f64) -> (f64, f64, Option<Rect>) {
     let h = s.num("statusline.height");
-    rgb(cr, s.color("colors.bar"));
     cr.rectangle(0.0, y - wave, w, h + wave);
-    let _ = cr.fill();
+    back(cr, s.color("colors.bar"));
     let layout = pangocairo::functions::create_layout(cr);
     let (font, bold) = (ui_font(s, "statusline.font_size", false), ui_font(s, "statusline.font_size", true));
     let pad = 12.0;
@@ -500,7 +511,7 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64, wave:
 
 fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
     rgb(cr, ink);
-    cr.set_line_width(1.5);
+    cr.set_line_width(1.6);
     cr.arc(x + 3.0, cy + 5.0, 2.0, 0.0, 2.0 * PI);
     let _ = cr.stroke();
     cr.arc(x + 3.0, cy - 5.0, 2.0, 0.0, 2.0 * PI);
@@ -604,9 +615,8 @@ pub fn keystrokes(cr: &Context, s: &Settings, keys: &[String], area: Rect) {
 /// The vertical layout's title bar (design/001): a dot (focus colour when focused, the
 /// modified colour when unsaved), the file name, "N of M" and ×. Returns the ×'s rect.
 pub fn title_bar(cr: &Context, s: &Settings, r: Rect, name: &str, place: &str, modified: bool, focused: bool) -> Rect {
-    rgb(cr, s.color("colors.bar"));
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, s.color("colors.bar"));
     rgb(cr, s.color("colors.gap"));
     cr.rectangle(r.x, r.y + r.h - 1.0, r.w, 1.0);
     let _ = cr.fill();
@@ -673,7 +683,9 @@ pub fn welcome(cr: &Context, s: &Settings, r: Rect, cursor_on: bool) {
     // Rows touch, as `line-height: 1` in the design.
     layout.set_line_spacing(0.86);
     let (aw, ah) = layout.pixel_size();
-    let (aw, ah) = (aw as f64, ah as f64);
+    let logo = s.flag("welcome.logo");
+    // Without the logo the text keeps its width and takes the middle.
+    let (aw, ah) = (aw as f64, if logo { ah as f64 } else { 0.0 });
     let stripes = 90.0;
     let text_h = 26.0 * 2.0 + 44.0;
     let k = ((r.w * 0.9) / (aw + stripes)).min((r.h * 0.9) / (ah + text_h)).min(1.0);
@@ -685,27 +697,29 @@ pub fn welcome(cr: &Context, s: &Settings, r: Rect, cursor_on: bool) {
     let _ = cr.save();
     cr.translate(x0, y0);
     cr.scale(k, k);
-    let shear = |cr: &Context| cr.transform(gtk4::cairo::Matrix::new(1.0, 0.0, -(14.0f64.to_radians().tan()), 1.0, 0.0, 0.0));
-    let _ = cr.save();
-    cr.translate(0.0, ah / 2.0 - 45.0);
-    shear(cr);
-    let colours = ["colors.stripe_1", "colors.stripe_2", "colors.stripe_3", "colors.stripe_4", "colors.stripe_5"].map(|k| s.color(k));
-    for (i, (w, c)) in [78.0, 58.0, 78.0, 44.0, 66.0].into_iter().zip(colours).enumerate() {
-        rgb(cr, c);
-        cr.rectangle(stripes - 12.0 - w, i as f64 * 18.0, w, 11.0);
-        let _ = cr.fill();
+    if logo {
+        let shear = |cr: &Context| cr.transform(gtk4::cairo::Matrix::new(1.0, 0.0, -(14.0f64.to_radians().tan()), 1.0, 0.0, 0.0));
+        let _ = cr.save();
+        cr.translate(0.0, ah / 2.0 - 45.0);
+        shear(cr);
+        let colours = ["colors.stripe_1", "colors.stripe_2", "colors.stripe_3", "colors.stripe_4", "colors.stripe_5"].map(|k| s.color(k));
+        for (i, (w, c)) in [78.0, 58.0, 78.0, 44.0, 66.0].into_iter().zip(colours).enumerate() {
+            rgb(cr, c);
+            cr.rectangle(stripes - 12.0 - w, i as f64 * 18.0, w, 11.0);
+            let _ = cr.fill();
+        }
+        let _ = cr.restore();
+        let _ = cr.save();
+        cr.translate(stripes + 20.0, 0.0);
+        shear(cr);
+        rgb(cr, s.color("colors.welcome_shadow"));
+        cr.move_to(5.0, 5.0);
+        pangocairo::functions::show_layout(cr, &layout);
+        rgb(cr, s.color("colors.welcome_art"));
+        cr.move_to(0.0, 0.0);
+        pangocairo::functions::show_layout(cr, &layout);
+        let _ = cr.restore();
     }
-    let _ = cr.restore();
-    let _ = cr.save();
-    cr.translate(stripes + 20.0, 0.0);
-    shear(cr);
-    rgb(cr, s.color("colors.welcome_shadow"));
-    cr.move_to(5.0, 5.0);
-    pangocairo::functions::show_layout(cr, &layout);
-    rgb(cr, s.color("colors.welcome_art"));
-    cr.move_to(0.0, 0.0);
-    pangocairo::functions::show_layout(cr, &layout);
-    let _ = cr.restore();
     let mut italic = pango::FontDescription::from_string(&format!("{} 18px", s.text("code.font")));
     italic.set_style(pango::Style::Italic);
     let mid = (aw + stripes) / 2.0;
@@ -779,6 +793,18 @@ pub fn rounded(cr: &Context, r: Rect, radius: f64) {
     cr.close_path();
 }
 
+/// A soft drop shadow under `r` (vrex's floating boxes): stacked translucent outlines
+/// growing outward, since cairo has no blur. Drawn before the box.
+pub fn soft_shadow(cr: &Context, r: Rect, radius: f64) {
+    const LAYERS: usize = 10;
+    for i in (1..=LAYERS).rev() {
+        let g = i as f64 * 2.0;
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.028);
+        rounded(cr, Rect { x: r.x - g, y: r.y - g + 6.0, w: r.w + 2.0 * g, h: r.h + 2.0 * g }, radius + g);
+        let _ = cr.fill();
+    }
+}
+
 /// The path of a box the rices draw square: rounded with macOS corners.
 pub fn shape(cr: &Context, r: Rect, radius: f64) {
     if CORNERS.get() == "macos" {
@@ -807,6 +833,8 @@ pub fn select_fill(cr: &Context, r: Rect, radius: f64, colour: u32, bar: Option<
 thread_local! {
     /// `rice.corners`, set by `apply_settings`: every rounded shape is drawn through `rounded`.
     pub static CORNERS: std::cell::Cell<&'static str> = const { std::cell::Cell::new("rice") };
+    /// Whether the rice is vrex, set by `apply_settings`: the settings page lists the rice's own settings.
+    pub static VREX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// macOS-style continuous corners: a superellipse (|x|⁴ + |y|⁴ = 1) quarter per corner,
@@ -834,12 +862,12 @@ fn smooth(cr: &Context, r: Rect, radius: f64) {
 }
 
 fn footer_px(s: &Settings) -> f64 {
-    (s.ui_px("statusline.font_size") - 2.0).max(8.0)
+    s.ui_px("statusline.font_size").max(9.0)
 }
 
-/// Design 002 §7.5: the pane footer's height (two lines at 1.7).
+/// The pane footer's height: one line (mode and file left, git and diagnostics right).
 pub fn footer_h(s: &Settings) -> f64 {
-    (2.0 * footer_px(s) * 1.7 + 18.0).round()
+    (footer_px(s) * 1.7 + 12.0).round()
 }
 
 const WORKSPACE_ROW: f64 = 32.0;
@@ -872,14 +900,15 @@ pub struct SideBar<'a> {
 pub fn sidebar(cr: &Context, s: &Settings, r: Rect, bar: &SideBar) -> Vec<(Rect, Hit)> {
     let SideBar { workspaces, current, clock, settings_open, hover } = *bar;
     let mut hits = Vec::new();
-    rgb(cr, s.color("colors.window"));
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, s.color("colors.window"));
     let layout = pangocairo::functions::create_layout(cr);
     let (muted, fg2, fg) = (s.color("colors.name_tag"), s.color("colors.bar_text"), s.color("colors.fg"));
     let mut mark = mono(s, 15.0, true);
     mark.set_style(pango::Style::Italic);
-    label(cr, &layout, &mark, "VVIM", s.color("colors.wordmark"), r.x + 10.0, (r.y, 30.0));
+    if s.flag("topbar.wordmark") {
+        label(cr, &layout, &mark, "VVIM", s.color("colors.wordmark"), r.x + 10.0, (r.y, 30.0));
+    }
     let plus = Rect { x: r.x + r.w - 32.0, y: r.y + 1.0, w: 28.0, h: 28.0 };
     let search = Rect { x: plus.x - 32.0, ..plus };
     let big = mono(s, 18.0, false);
@@ -949,21 +978,20 @@ pub fn sidebar(cr: &Context, s: &Settings, r: Rect, bar: &SideBar) -> Vec<(Rect,
     gear_icon(cr, gear, if settings_open { s.color("colors.on_fill") } else { fg2 });
     hits.push((bottom, Hit::Palette));
     hits.push((gear, Hit::Settings));
-    let cw = width(&layout, &mono(s, 12.0, false), clock);
-    label(cr, &layout, &mono(s, 12.0, false), clock, muted, r.x + r.w - 10.0 - cw, (bottom.y, bottom.h));
+    let cw = width(&layout, &frame(s, 12.0, false), clock);
+    label(cr, &layout, &frame(s, 12.0, false), clock, muted, r.x + r.w - 10.0 - cw, (bottom.y, bottom.h));
     hits
 }
 
 /// Design 002 §5.3: a notebook's Markdown headings under `outline · N cells`; a click goes there.
 pub fn sidebar_outline(cr: &Context, s: &Settings, r: Rect, grid: u64, cells: u64, outline: &[(u64, String)]) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    rgb(cr, s.color("colors.window"));
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, s.color("colors.window"));
     let layout = pangocairo::functions::create_layout(cr);
     label(cr, &layout, &ui_font(s, "tree.font_size", false), &format!("outline · {cells} cells"), s.color("colors.name_tag"), r.x + 10.0, (r.y, 24.0));
     let row_h = s.num("tree.row_height");
-    let font = mono(s, s.ui_px("tree.font_size") - 1.5, false);
+    let font = frame(s, s.ui_px("tree.font_size") - 1.0, false);
     let mut y = r.y + 30.0;
     for (row, heading) in outline {
         if y + row_h > r.y + r.h {
@@ -988,7 +1016,7 @@ pub fn toolbar(cr: &Context, s: &Settings, r: Rect, grid: u64, kernel: &str, sta
     cr.rectangle(r.x, r.y + r.h - 1.0, r.w, 1.0);
     let _ = cr.fill();
     let layout = pangocairo::functions::create_layout(cr);
-    let font = mono(s, 12.5, false);
+    let font = frame(s, 12.5, false);
     let band = (r.y, r.h - 1.0);
     let fg2 = s.color("colors.bar_text");
     let dot = match state {
@@ -1197,40 +1225,49 @@ pub fn pane(cr: &Context, s: &Settings, r: Rect, (header, row_h): (f64, f64), gr
         bottom -= fh;
         rule(cr, bottom);
         let px = footer_px(s);
-        let (font, bold) = (mono(s, px, false), mono(s, px, true));
-        let lh = px * 1.7;
-        let (y1, y2) = ((bottom + 8.0, lh), (bottom + 8.0 + lh, lh));
-        let mut x = r.x + 16.0;
-        if s.flag("editor.vim_keys") {
-            let word = format!("▸▸ {mode}");
-            x += label(cr, &layout, &bold, &word, s.color(mode_key), x, y1) + width(&layout, &font, "  ");
-        }
-        let tail = if p.status.modified { 40.0 } else { 0.0 };
-        let room = (r.x + r.w - 16.0 - tail - x).max(0.0);
-        // Long paths lose their start, so the file name stays.
-        layout.set_width((room * pango::SCALE as f64) as i32);
-        layout.set_ellipsize(pango::EllipsizeMode::Start);
-        x += label(cr, &layout, &font, &p.status.file, fg2, x, y1);
-        layout.set_width(-1);
-        layout.set_ellipsize(pango::EllipsizeMode::None);
-        if p.status.modified {
-            label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, y1);
-        }
-        let mut x = r.x + 16.0;
-        let mut put = |text: &str, colour: u32, gap: f64| x += label(cr, &layout, &font, text, colour, x, y2) + gap;
-        if let Some(branch) = p.status.branch.filter(|b| !b.is_empty()) {
-            put(&format!("⎇ {branch}"), muted, 8.0);
-            if let Some((added, changed, removed)) = p.status.git {
+        let (font, bold) = (frame(s, px, false), frame(s, px, true));
+        let band = (bottom + 1.0, fh - 1.0);
+        // The right side first, so the path knows its room.
+        let mut right: Vec<(String, u32, f64)> = Vec::new();
+        if let Some(branch) = p.status.branch.filter(|b| !b.is_empty() && s.flag("statusline.branch")) {
+            right.push((format!("⎇ {branch}"), muted, 8.0));
+            if let Some((added, changed, removed)) = p.status.git.filter(|_| s.flag("statusline.git")) {
                 for (n, sign, key) in [(added, "+", "colors.added"), (changed, "~", "colors.warning"), (removed, "-", "colors.error")] {
                     if n > 0 {
-                        put(&format!("{sign}{n}"), s.color(key), 6.0);
+                        right.push((format!("{sign}{n}"), s.color(key), 6.0));
                     }
                 }
             }
-            put("·", muted, 8.0);
+            right.push(("·".into(), muted, 8.0));
         }
-        put(&format!("✗ {}", p.status.errors), s.color("colors.error"), 8.0);
-        put(&format!("⚠ {}", p.status.warnings), s.color("colors.warning"), 0.0);
+        if s.flag("statusline.diagnostics") {
+            right.push((format!("✗ {}", p.status.errors), s.color("colors.error"), 8.0));
+            right.push((format!("⚠ {}", p.status.warnings), s.color("colors.warning"), 0.0));
+        }
+        let right_w: f64 = right.iter().map(|(t, _, gap)| width(&layout, &font, t) + gap).sum();
+        // A narrow pane keeps the file and drops the right side.
+        let right_w = if r.w - right_w > 220.0 { right_w } else { 0.0 };
+        let mut x = r.x + 16.0;
+        if s.flag("editor.vim_keys") {
+            x += label(cr, &layout, &bold, mode, s.color(mode_key), x, band) + 12.0;
+        }
+        let tail = if p.status.modified { 40.0 } else { 0.0 };
+        let room = (r.x + r.w - 32.0 - right_w - tail - x).max(0.0);
+        // Long paths lose their start, so the file name stays.
+        layout.set_width((room * pango::SCALE as f64) as i32);
+        layout.set_ellipsize(pango::EllipsizeMode::Start);
+        x += label(cr, &layout, &font, &p.status.file, fg2, x, band);
+        layout.set_width(-1);
+        layout.set_ellipsize(pango::EllipsizeMode::None);
+        if p.status.modified {
+            label(cr, &layout, &font, "[+]", s.color("colors.modified"), x + 8.0, band);
+        }
+        if right_w > 0.0 {
+            let mut x = r.x + r.w - 16.0 - right_w;
+            for (text, colour, gap) in &right {
+                x += label(cr, &layout, &font, text, *colour, x, band) + gap;
+            }
+        }
     }
     let slot = message_row(cr, s, &layout, r, &mut bottom, row_h, p);
     (hits, slot)
@@ -1242,9 +1279,8 @@ fn message_row(cr: &Context, s: &Settings, layout: &pango::Layout, r: Rect, bott
         return None;
     }
     *bottom -= row_h;
-    rgb(cr, p.bg);
     cr.rectangle(r.x, *bottom, r.w, row_h);
-    let _ = cr.fill();
+    back(cr, p.bg);
     rgb(cr, s.color("colors.gap"));
     cr.rectangle(r.x, *bottom, r.w, 1.0);
     let _ = cr.fill();

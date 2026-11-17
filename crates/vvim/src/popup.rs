@@ -3,7 +3,7 @@
 //! with a coloured tag, boxes titled on their border, and a footer of keys. The keys
 //! list (Alt+K), the file picker (Alt+P) and the run output (Alt+R). Esc closes any.
 
-use crate::render::rgb;
+use crate::render::{back, back_all, rgb};
 use crate::settings::Settings;
 use gtk4::cairo::Context;
 use gtk4::{gdk, pango};
@@ -188,11 +188,7 @@ pub(crate) fn code_font(s: &Settings) -> pango::FontDescription {
 }
 
 pub(crate) fn font(s: &Settings, bold: bool) -> pango::FontDescription {
-    let mut f = pango::FontDescription::from_string(&format!("{} {}px", s.ui_family(), s.ui_px("popup.font_size")));
-    if bold {
-        f.set_weight(pango::Weight::Bold);
-    }
-    f
+    crate::chrome::frame(s, s.ui_px("popup.font_size"), bold)
 }
 
 /// Draws `text` centred in the band `(y, h)` from `x`; returns its width.
@@ -290,11 +286,11 @@ fn pane_shell(cr: &Context, s: &Settings, r: Rect, head: &Header, footer: &[(&st
     let layout = pangocairo::functions::create_layout(cr);
     let radius = s.num("rice.radius");
     let (line, muted, fg2) = (s.color("colors.gap"), s.color("colors.name_tag"), s.color("colors.bar_text"));
+    crate::chrome::soft_shadow(cr, r, radius);
     let _ = cr.save();
     crate::chrome::rounded(cr, r, radius);
     cr.clip();
-    rgb(cr, s.color("colors.popup_bg"));
-    let _ = cr.paint();
+    back_all(cr, s.color("colors.popup_bg"));
     rgb(cr, head.tag_colour);
     cr.rectangle(r.x, r.y, r.w, s.num("tiles.focus_line"));
     let _ = cr.fill();
@@ -379,15 +375,13 @@ pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Heade
     rgb(cr, s.color("colors.popup_shadow"));
     cr.rectangle(r.x + 12.0, r.y + 12.0, r.w, r.h);
     let _ = cr.fill();
-    rgb(cr, bg);
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, bg);
     let layout = pangocairo::functions::create_layout(cr);
     let (f, bold) = (font(s, false), font(s, true));
     let hh = 30.0;
-    rgb(cr, s.color("colors.bar"));
     cr.rectangle(r.x, r.y, r.w, hh);
-    let _ = cr.fill();
+    back(cr, s.color("colors.bar"));
     let mut x = r.x;
     let mut tags = vec![(head.tag.to_string(), head.tag_colour)];
     tags.extend(head.extra.iter().cloned());
@@ -458,9 +452,8 @@ pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Opt
     let on_border = |t: &str, colour: u32, x: f64, y: f64| {
         let tw = width(&layout, &f, t) + 16.0;
         let x = if x < 0.0 { r.x + (r.w - tw) / 2.0 } else { x - tw };
-        rgb(cr, s.color("colors.popup_bg"));
         cr.rectangle(x, y - 10.0, tw, 20.0);
-        let _ = cr.fill();
+        back(cr, s.color("colors.popup_bg"));
         text(cr, &layout, &f, t, colour, x + 8.0, (y - 11.0, 22.0));
     };
     on_border(title, s.color(if vrex { "colors.name_tag" } else { "colors.box_title" }), -1.0, r.y);
@@ -1563,6 +1556,7 @@ impl SettingsPage {
             .iter()
             .chain(self.plugins.iter().copied())
             .chain(bind_rows().iter().copied())
+            .filter(|d| crate::settings::applies(d.key, crate::chrome::VREX.get()))
             .filter(|d| self.section_of(d.key).is_some_and(|sec| if q.is_empty() { sec == here } else { found(d) }))
             .collect()
     }
@@ -1883,6 +1877,7 @@ impl SettingsPage {
         let body = shell(cr, s, dim, r, &head, &hints);
         let layout = pangocairo::functions::create_layout(cr);
         let (f, bold) = (font(s, false), font(s, true));
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
         let left_w = (body.w * 0.26).clamp(200.0, 320.0);
         let mut hits = Vec::new();
         let vrex = crate::chrome::vrex(s);
@@ -1975,7 +1970,7 @@ impl SettingsPage {
             let open = self.drop.as_ref().is_some_and(|d| d.key == SECTION_PICK);
             let mark = if narrow && open { "▾" } else { "❯" };
             let pw = text(cr, &layout, &code_font(s), mark, if narrow { accent } else { s.color("colors.bar_text") }, block.x + 16.0, (block.y, block.h));
-            clipped(cr, &layout, &code_font(s), &line, s.color("colors.fg"), block.x + 28.0 + pw, (block.y, block.h), block.w - pw - 44.0);
+            clipped(cr, &layout, &bold, &line, s.color("colors.fg"), block.x + 28.0 + pw, (block.y, block.h), block.w - pw - 44.0);
             if narrow {
                 hits.push((block, SettingsHit::Sections));
                 section_anchor = Some(block);
@@ -1985,7 +1980,8 @@ impl SettingsPage {
         } else {
             boxed(cr, s, right, &title, Some(&count));
         }
-        let row_h = 64.0;
+        // vrex rows are taller: the help wraps onto a second line instead of being cut.
+        let row_h = if vrex { 78.0 } else { 64.0 };
         let fit = ((right.h - 24.0) / row_h).max(1.0) as usize;
         if self.selected < self.top {
             self.top = self.selected;
@@ -2015,7 +2011,7 @@ impl SettingsPage {
             // A narrow row (vrex, a narrow tile) stacks: the label, then the control in the
             // help's line, so every control keeps room to be read and clicked.
             let stack = vrex && rr.w < 380.0;
-            clipped(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + 6.0, 26.0), rr.w - 36.0);
+            clipped(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0, (rr.y + if vrex { 8.0 } else { 6.0 }, 26.0), rr.w - 36.0);
             let help = match (locked, d.help.is_empty()) {
                 (true, true) => "set in vvim.lua, locked here".to_string(),
                 (true, false) => format!("{} · set in vvim.lua, locked here", d.help),
@@ -2023,12 +2019,26 @@ impl SettingsPage {
             };
             // vrex: the control keeps the row's right 42 %, so narrow windows don't overlap it with the help.
             let help_w = if vrex { rr.w * 0.58 - 30.0 } else { rr.w * 0.58 - 18.0 };
-            if !stack {
+            if !stack && vrex {
+                layout.set_attributes(None);
+                layout.set_font_description(Some(&small));
+                layout.set_text(&help);
+                layout.set_width((help_w.max(1.0) * pango::SCALE as f64) as i32);
+                layout.set_wrap(pango::WrapMode::WordChar);
+                layout.set_ellipsize(pango::EllipsizeMode::End);
+                layout.set_height(-2);
+                rgb(cr, s.color("colors.name_tag"));
+                cr.move_to(rr.x + 18.0, rr.y + 34.0);
+                pangocairo::functions::show_layout(cr, &layout);
+                layout.set_height(-1);
+                layout.set_width(-1);
+                layout.set_ellipsize(pango::EllipsizeMode::None);
+            } else if !stack {
                 clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), help_w);
             }
 
             // The control, right-aligned; `cap`: the widest a sized control may be.
-            let band = if stack { (rr.y + 28.0, 34.0) } else { (rr.y + 14.0, 36.0) };
+            let band = if stack { (rr.y + 28.0, 34.0) } else { (rr.y + (row_h - 36.0) / 2.0, 36.0) };
             let cap = if stack { rr.w - 34.0 } else { rr.w * 0.42 - 16.0 };
             let right_edge = rr.x + rr.w - 16.0;
             let pill = |cr: &Context, label: &str, fill: u32, ink: u32| -> Rect {
@@ -2086,18 +2096,15 @@ impl SettingsPage {
                     }
                     Kind::Bool if vrex => {
                         let on = self.on(s, d);
-                        let ink = s.color(if on { "colors.focus" } else { "colors.box" });
-                        let track = Rect { x: right_edge - 30.0, y: band.0 + band.1 / 2.0 - 8.0, w: 30.0, h: 16.0 };
-                        rgb(cr, ink);
-                        cr.set_line_width(1.0);
-                        crate::chrome::rounded(cr, Rect { x: track.x + 0.5, y: track.y + 0.5, w: track.w - 1.0, h: track.h - 1.0 }, 8.0);
-                        let _ = cr.stroke();
-                        cr.arc(if on { track.x + track.w - 8.0 } else { track.x + 8.0 }, track.y + 8.0, 5.0, 0.0, 2.0 * std::f64::consts::PI);
+                        // A filled track with a round knob says on or off by itself: no word beside it.
+                        let track = Rect { x: right_edge - 36.0, y: band.0 + band.1 / 2.0 - 10.0, w: 36.0, h: 20.0 };
+                        rgb(cr, s.color(if on { "colors.focus" } else { "colors.box" }));
+                        crate::chrome::rounded(cr, track, 10.0);
                         let _ = cr.fill();
-                        let word = if on { "on" } else { "off" };
-                        let ww = width(&layout, &code_font(s), word);
-                        text(cr, &layout, &code_font(s), word, s.color(if on { "colors.fg" } else { "colors.name_tag" }), track.x - 10.0 - ww, band);
-                        Rect { x: track.x - 14.0 - ww, y: band.0, w: track.w + 14.0 + ww, h: band.1 }
+                        rgb(cr, s.color(if on { "colors.on_fill" } else { "colors.bar_text" }));
+                        cr.arc(if on { track.x + track.w - 10.0 } else { track.x + 10.0 }, track.y + 10.0, 7.0, 0.0, 2.0 * std::f64::consts::PI);
+                        let _ = cr.fill();
+                        Rect { y: band.0, h: band.1, ..track }
                     }
                     Kind::Color if vrex => {
                         let c = outlined(cr, 200.0_f64.min(cap), s.color("colors.box"));
@@ -2133,17 +2140,31 @@ impl SettingsPage {
                         let value = shown_num(v, st);
                         let vw = 64.0;
                         text(cr, &layout, &f, &value, s.color("colors.fg"), right_edge - width(&layout, &f, &value), band);
+                        if vrex {
+                            // A thin track, filled up to a round knob.
+                            let c = Rect { x: right_edge - vw - (cap - vw).clamp(100.0, 220.0), y: band.0 + band.1 / 2.0 - 2.0, w: (cap - vw).clamp(100.0, 220.0), h: 4.0 };
+                            let at = c.x + ((v - min) / (max - min)).clamp(0.0, 1.0) * c.w;
+                            rgb(cr, s.color("colors.box"));
+                            crate::chrome::rounded(cr, c, 2.0);
+                            let _ = cr.fill();
+                            rgb(cr, s.color("colors.focus"));
+                            crate::chrome::rounded(cr, Rect { w: at - c.x, ..c }, 2.0);
+                            let _ = cr.fill();
+                            cr.arc(at, c.y + 2.0, 7.0, 0.0, 2.0 * std::f64::consts::PI);
+                            let _ = cr.fill();
+                            Rect { y: band.0, h: band.1, ..c }
+                        } else {
                         let cells = 20;
                         let filled = (((v - min) / (max - min)) * cells as f64).round() as usize;
-                        // Design 002 §10: 10 × 14 cells, 3 px apart.
-                        let (pitch, ch) = if vrex { (((cap - vw) / cells as f64).clamp(5.0, 13.0), 14.0) } else { (12.0, 12.0) };
+                        let (pitch, ch) = (12.0, 12.0);
                         let c = Rect { x: right_edge - vw - pitch * cells as f64, y: band.0 + (band.1 - ch) / 2.0, w: pitch * cells as f64, h: ch };
                         for k in 0..cells {
                             rgb(cr, if k < filled { s.color("colors.focus") } else { s.color("colors.box") });
-                            cr.rectangle(c.x + k as f64 * pitch, c.y, pitch - if vrex { 3.0 } else { 2.0 }, c.h);
+                            cr.rectangle(c.x + k as f64 * pitch, c.y, pitch - 2.0, c.h);
                             let _ = cr.fill();
                         }
                         Rect { y: band.0, h: band.1, ..c }
+                        }
                     }
                     Kind::Color => {
                         let c = pill(cr, &format!("[ {} ]", Self::current(s, d)), s.color("colors.select"), s.color("colors.fg"));
@@ -2204,12 +2225,15 @@ impl Dropdown {
         let below = anchor.y + anchor.h + 4.0;
         let y = if below + h <= body.y + body.h { below } else { (anchor.y - 4.0 - h).max(body.y) };
         let r = Rect { x: anchor.x + anchor.w - w, y, w, h };
-        rgb(cr, s.color("colors.popup_bg"));
-        cr.rectangle(r.x, r.y, r.w, r.h);
-        let _ = cr.fill();
+        let radius = if crate::chrome::vrex(s) { s.num("rice.radius") } else { 0.0 };
+        if crate::chrome::vrex(s) {
+            crate::chrome::soft_shadow(cr, r, radius);
+        }
+        crate::chrome::shape(cr, r, radius);
+        back(cr, s.color("colors.popup_bg"));
         rgb(cr, s.color("colors.focus"));
         cr.set_line_width(1.0);
-        cr.rectangle(r.x + 0.5, r.y + 0.5, r.w - 1.0, r.h - 1.0);
+        crate::chrome::shape(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, radius);
         let _ = cr.stroke();
 
         let layout = pangocairo::functions::create_layout(cr);
@@ -2833,12 +2857,15 @@ impl Menu {
         let h = self.items.len() as f64 * row_h + 12.0;
         let x = self.at.0.min(bounds.x + bounds.w - w - 14.0).max(bounds.x);
         let y = if self.at.1 + h > bounds.y + bounds.h { (self.at.1 - h).max(bounds.y) } else { self.at.1 };
-        rgb(cr, s.color("colors.popup_shadow"));
-        crate::chrome::shape(cr, Rect { x: x + 6.0, y: y + 6.0, w, h }, s.num("rice.radius"));
-        let _ = cr.fill();
-        rgb(cr, s.color("colors.popup_bg"));
+        if crate::chrome::vrex(s) {
+            crate::chrome::soft_shadow(cr, Rect { x, y, w, h }, s.num("rice.radius"));
+        } else {
+            rgb(cr, s.color("colors.popup_shadow"));
+            crate::chrome::shape(cr, Rect { x: x + 6.0, y: y + 6.0, w, h }, s.num("rice.radius"));
+            let _ = cr.fill();
+        }
         crate::chrome::shape(cr, Rect { x, y, w, h }, s.num("rice.radius"));
-        let _ = cr.fill();
+        back(cr, s.color("colors.popup_bg"));
         rgb(cr, s.color("colors.box"));
         cr.set_line_width(1.0);
         crate::chrome::shape(cr, Rect { x: x + 0.5, y: y + 0.5, w: w - 1.0, h: h - 1.0 }, s.num("rice.radius"));
@@ -2994,9 +3021,8 @@ impl Themes {
         rgb(cr, s.color("colors.popup_shadow"));
         cr.rectangle(bar.x + 8.0, bar.y + 8.0, bar.w, bar.h);
         let _ = cr.fill();
-        rgb(cr, s.color("colors.bar"));
         cr.rectangle(bar.x, bar.y, bar.w, bar.h);
-        let _ = cr.fill();
+        back(cr, s.color("colors.bar"));
         rgb(cr, s.color("colors.tools"));
         cr.move_to(bar.x, bar.y);
         cr.line_to(bar.x + tag_w, bar.y);

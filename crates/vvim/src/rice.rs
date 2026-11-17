@@ -88,7 +88,7 @@ pub fn install(rice: &Path, config: &Path) -> Result<Imported, String> {
 pub fn export(settings: &str, config: &Path, to: &Path) -> Result<usize, String> {
     let err = |e: std::io::Error| format!("export: {}: {e}", to.display());
     std::fs::create_dir_all(to).map_err(err)?;
-    std::fs::write(to.join("settings.lua"), settings).map_err(err)?;
+    crate::save_file(&to.join("settings.lua"), settings).map_err(err)?;
     let mut written = 1;
     for (from, sub, ext) in [(config.join("themes"), "themes", "txt"), (config.join("lua/plugins"), "plugins", "lua")] {
         for file in files(&from, ext) {

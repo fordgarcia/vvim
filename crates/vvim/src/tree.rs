@@ -2,7 +2,7 @@
 //! The file tree (design 004 §9–10): the workspace folder's entries as rows with guides,
 //! filled icons and git marks. The model is plain data; `draw` paints it.
 
-use crate::render::rgb;
+use crate::render::{back, rgb};
 use crate::settings::Settings;
 use gtk4::cairo::Context;
 use gtk4::pango;
@@ -291,9 +291,8 @@ pub fn visible_rows(s: &Settings, r: Rect) -> usize {
 /// shows its × while the pointer (`hover`) is on it. Returns click targets.
 pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focused: bool, hover: Option<(f64, f64)>) -> Vec<(Rect, Hit)> {
     let mut hits = Vec::new();
-    rgb(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     cr.rectangle(r.x, r.y, r.w, r.h);
-    let _ = cr.fill();
+    back(cr, s.color(if crate::chrome::vrex(s) { "colors.window" } else { "colors.bg" }));
     let layout = pangocairo::functions::create_layout(cr);
     let (font, bold) = (ui_font(s, false), ui_font(s, true));
     let header = s.num("tree.header_height");

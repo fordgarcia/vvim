@@ -100,7 +100,39 @@ def _vvim_variables():
 """
 
 
+# Debugging cells: debugpy listens in the kernel (once), and each cell's code goes to the
+# file ipykernel compiles it as, so breakpoints set on that file hit when the cell runs
+# (JupyterLab's dumpCell does the same).
+DEBUG = """
+def _vvim_debug(codes):
+    import builtins, json, os, debugpy
+    from ipykernel.compiler import get_file_name
+    port = getattr(builtins, "_vvim_debug_port", None)
+    if port is None:
+        # Not following subprocesses: each `!` line would wait on the debugger.
+        debugpy.configure(subProcess=False)
+        port = debugpy.listen(("127.0.0.1", 0))[1]
+        builtins._vvim_debug_port = port
+    paths = []
+    for code in codes:
+        path = get_file_name(code)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(code)
+        paths.append(path)
+    return json.dumps([port, paths])
+"""
+
+
 def answer(what, ask, content):
+    if what == "debug":
+        found = content.get("user_expressions", {}).get("v", {})
+        try:
+            port, paths = json.loads(ast.literal_eval(found["data"]["text/plain"]))
+            out(ev="debug", id=ask, port=port, paths=paths)
+        except (KeyError, ValueError, SyntaxError):
+            out(ev="debug", id=ask, error=f"{found.get('ename', 'error')}: {found.get('evalue', 'the kernel gave no answer')}")
+        return
     if what == "complete":
         found = content.get("metadata", {}).get("_jupyter_types_experimental") or [{"text": m} for m in content.get("matches", [])]
         out(ev="complete", id=ask, items=[[m.get("text", ""), m.get("type", "")] for m in found], start=content.get("cursor_start", 0), end=content.get("cursor_end", 0))
@@ -143,6 +175,8 @@ while True:
                 replies[kc.complete(command["code"], command["pos"])] = ("complete", command["id"])
             elif op == "variables":
                 replies[kc.execute(VARIABLES, silent=True, store_history=False, user_expressions={"v": "_vvim_variables()"})] = ("variables", command["id"])
+            elif op == "debug":
+                replies[kc.execute(DEBUG, silent=True, store_history=False, user_expressions={"v": "_vvim_debug(%r)" % (command["codes"],)})] = ("debug", command["id"])
             elif op == "shutdown":
                 stop()
     except queue.Empty:

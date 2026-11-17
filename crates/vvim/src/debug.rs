@@ -16,7 +16,7 @@ use gtk4::glib;
 use vvim_core::tiles::Rect;
 use vvim_dap::{Incoming, Plan, Session, Value as Json, json};
 
-use crate::render::rgb;
+use crate::render::{back_all, rgb};
 use crate::settings::Settings;
 use crate::{App, with};
 
@@ -74,6 +74,21 @@ pub struct Debug {
     output: String,
     /// Breakpoint lines (1-based) by file, as Neovim reports them.
     breakpoints: BTreeMap<PathBuf, Vec<u32>>,
+    /// Debugging a notebook's cells in its kernel: the buffer and the .ipynb.
+    notebook: Option<(i64, PathBuf)>,
+    /// Its code cells: the file the kernel compiles each as, its first line in the
+    /// notebook's buffer (1-based) and how many lines it has.
+    cells: Vec<(PathBuf, u32, u32)>,
+}
+
+/// A notebook breakpoint or a kernel frame, moved between the notebook's buffer lines and
+/// a cell's own file (whose line 1 is the cell's first line).
+fn cell_lines(cells: &[(PathBuf, u32, u32)], lines: &[u32]) -> Vec<(PathBuf, Vec<u32>)> {
+    cells.iter().map(|(file, first, count)| (file.clone(), lines.iter().filter(|l| (*first..first + count).contains(l)).map(|l| l - first + 1).collect())).collect()
+}
+
+fn notebook_line(cells: &[(PathBuf, u32, u32)], file: &Path, line: u32) -> Option<u32> {
+    cells.iter().find(|(f, ..)| f == file).map(|(_, first, _)| first + line.saturating_sub(1))
 }
 
 /// What a click on the panel landed on.
@@ -146,10 +161,27 @@ impl App {
             self.debug_step("continue");
             return;
         }
+        let file = self.focused_grid().and_then(|g| self.win_info(g)).filter(|i| i.buftype.is_empty() && !i.name.is_empty()).map(|i| PathBuf::from(&i.name));
+        // A notebook: its kernel is the debuggee. F5 again (attached) takes the cells as
+        // they are now and runs the one under the cursor.
+        if let Some(book) = file.as_ref().filter(|f| f.extension().is_some_and(|e| e == "ipynb")) {
+            let attached = self.debug.running.is_some() && self.debug.notebook.as_ref().is_some_and(|(_, p)| p == book);
+            if self.debug.running.is_some() && !attached {
+                return;
+            }
+            if !attached {
+                let breakpoints = std::mem::take(&mut self.debug.breakpoints);
+                self.debug = super::debug::Debug { shown: true, breakpoints, generation: self.debug.generation + 1, ..Default::default() };
+                self.debug.title = book.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                self.relayout();
+                self.debug_state("asking the kernel…", Tone::Plain);
+            }
+            self.lua("require('vvim.notebook').debug(vim.api.nvim_get_current_buf())", vec![]);
+            return;
+        }
         if self.debug.running.is_some() {
             return;
         }
-        let file = self.focused_grid().and_then(|g| self.win_info(g)).filter(|i| i.buftype.is_empty() && !i.name.is_empty()).map(|i| PathBuf::from(&i.name));
         let picked = self.picked_launch(file.as_deref());
         let breakpoints = std::mem::take(&mut self.debug.breakpoints);
         // Each F5 has its own generation: a newer F5 or Shift+F5 makes this one's build moot.
@@ -215,6 +247,64 @@ impl App {
                 self.debug_print(&log);
                 self.debug_launch(plan);
             }
+        }
+    }
+
+    /// The kernel's answer to F5 in a notebook (`notebook.lua` `M.debug`): its debugger's
+    /// port and the cells' files. Attaches (once), sends the breakpoints, runs the cell.
+    pub(crate) fn debug_cells(&mut self, buf: i64, path: &str, port: u64, cells: Vec<(PathBuf, u32, u32)>, error: &str) {
+        if !self.debug.shown {
+            return;
+        }
+        if !error.is_empty() {
+            self.debug_state("can't debug", Tone::Failed);
+            self.debug_print(&format!("{error}\nThe kernel's Python needs debugpy (it comes with ipykernel): pip install debugpy\n"));
+            return;
+        }
+        let path = PathBuf::from(path);
+        self.debug.cells = cells;
+        self.debug.notebook = Some((buf, path.clone()));
+        if self.debug.running.is_some() {
+            self.debug_send_breakpoints(&path);
+            self.debug_run_cell();
+            return;
+        }
+        let generation = self.debug.generation;
+        let deliver = move |m: Incoming| {
+            glib::idle_add_once(move || {
+                with(|a| a.debug_receive(generation, m));
+            });
+        };
+        let session = match Session::connect(&format!("127.0.0.1:{port}"), deliver) {
+            Ok(s) => s,
+            Err(e) => {
+                self.debug_state("can't debug", Tone::Failed);
+                self.debug_print(&format!("{e}\n"));
+                return;
+            }
+        };
+        self.debug.running = Some(Running { session, pending: HashMap::new(), thread: None, generation });
+        self.debug_state("attaching to the kernel…", Tone::Plain);
+        self.debug_print("The cell under the cursor runs in the kernel; cells it needs must have run before.\n");
+        self.debug_request("initialize", vvim_dap::initialize_args(), |a, reply| {
+            if reply["success"] == false {
+                a.debug_fail(&format!("the kernel's debugger refused: {}", reply["message"].as_str().unwrap_or("?")));
+                return;
+            }
+            // debugpy answers `attach` after `configurationDone` (sent on `initialized`).
+            a.debug_request("attach", json!({ "justMyCode": true }), |a, reply| {
+                if reply["success"] == false {
+                    a.debug_fail(&format!("attach failed: {}", reply["message"].as_str().unwrap_or("?")));
+                }
+            });
+        });
+    }
+
+    /// Runs the cell under the cursor in the notebook being debugged.
+    fn debug_run_cell(&mut self) {
+        if let Some((buf, _)) = self.debug.notebook.clone() {
+            self.lua("require('vvim.notebook').run(...)", vec![buf.into(), false.into()]);
+            self.debug_state("attached · F5 runs the cell · Shift+F5 detaches", Tone::Plain);
         }
     }
 
@@ -296,7 +386,9 @@ impl App {
         self.lua("require('vvim').debug_line()", vec![]);
         self.debug.frames.clear();
         self.debug.vars.clear();
-        self.debug_state("running", Tone::Plain);
+        // A kernel doesn't end with its cell: the session stays until Shift+F5.
+        let state = if self.debug.notebook.is_some() { "attached · F5 runs the cell · Shift+F5 detaches" } else { "running" };
+        self.debug_state(state, Tone::Plain);
     }
 
     /// Neovim's breakpoint lines for one file (after F9 or an edit that moved them).
@@ -313,6 +405,15 @@ impl App {
     }
 
     fn debug_send_breakpoints(&mut self, path: &Path) {
+        // A notebook's breakpoints go to each cell's own file (an empty list clears it).
+        if self.debug.notebook.as_ref().is_some_and(|(_, p)| p == path) {
+            let lines = self.debug.breakpoints.get(path).cloned().unwrap_or_default();
+            for (file, lines) in cell_lines(&self.debug.cells, &lines) {
+                let lines: Vec<Json> = lines.iter().map(|l| json!({ "line": l })).collect();
+                self.debug_request("setBreakpoints", json!({ "source": { "path": file }, "breakpoints": lines }), |_, _| {});
+            }
+            return;
+        }
         let lines: Vec<Json> = self.debug.breakpoints.get(path).into_iter().flatten().map(|l| json!({ "line": l })).collect();
         self.debug_request("setBreakpoints", json!({ "source": { "path": path }, "breakpoints": lines }), |_, _| {});
     }
@@ -347,7 +448,8 @@ impl App {
                     self.debug_send_breakpoints(&path);
                 }
                 self.debug_request("setExceptionBreakpoints", json!({ "filters": [] }), |_, _| {});
-                self.debug_request("configurationDone", json!({}), |_, _| {});
+                // A notebook's cell runs once the kernel's debugger has the breakpoints.
+                self.debug_request("configurationDone", json!({}), |a, _| a.debug_run_cell());
                 self.debug_state("running", Tone::Plain);
             }
             Some("output") if body["category"] != "telemetry" => self.debug_print(body["output"].as_str().unwrap_or("")),
@@ -364,6 +466,15 @@ impl App {
                         .iter()
                         .map(|f| Frame { id: f["id"].as_i64().unwrap_or(0), name: f["name"].as_str().unwrap_or("?").to_string(), path: f["source"]["path"].as_str().map(PathBuf::from), line: f["line"].as_u64().unwrap_or(0) as u32 })
                         .collect();
+                    // A frame in a cell's file shows at its line in the notebook.
+                    if let Some((_, book)) = a.debug.notebook.clone() {
+                        let cells = a.debug.cells.clone();
+                        for f in &mut a.debug.frames {
+                            if let Some(line) = f.path.as_deref().and_then(|p| notebook_line(&cells, p, f.line)) {
+                                (f.path, f.line) = (Some(book.clone()), line);
+                            }
+                        }
+                    }
                     let line = a.debug.frames.first().map_or(0, |f| f.line);
                     a.debug_state(&format!("paused · {reason} · line {line}"), Tone::Paused);
                     a.debug_frame(0);
@@ -420,7 +531,10 @@ impl App {
         self.debug.vars[index].expanded = true;
         self.debug_request("variables", json!({ "variablesReference": reference }), move |a, reply| {
             let vars = reply["body"]["variables"].as_array().cloned().unwrap_or_default();
-            let rows = vars.iter().map(|v| Var {
+            // A kernel's top level is full of IPython's own names (In, Out, _i1, exit…).
+            let ipython = |name: &str| name.starts_with('_') || ["In", "Out", "exit", "quit", "get_ipython", "open"].contains(&name);
+            let hide = a.debug.notebook.is_some() && depth == 0;
+            let rows = vars.iter().filter(|v| !(hide && ipython(v["name"].as_str().unwrap_or("")))).map(|v| Var {
                 name: v["name"].as_str().unwrap_or("?").to_string(),
                 // One line: js-debug gives a function's whole source as its value.
                 value: v["value"].as_str().unwrap_or("").lines().map(str::trim).collect::<Vec<_>>().join(" "),
@@ -474,8 +588,7 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
     let _ = cr.save();
     cr.rectangle(r.x, r.y, r.w, r.h);
     cr.clip();
-    rgb(cr, s.color("colors.popup_bg"));
-    let _ = cr.paint();
+    back_all(cr, s.color("colors.popup_bg"));
     rgb(cr, s.color("colors.box"));
     cr.rectangle(r.x, r.y, 1.0, r.h);
     let _ = cr.fill();
@@ -551,4 +664,19 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
     }
     let _ = cr.restore();
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notebook_lines_map_to_cell_files_and_back() {
+        // Two cells: buffer lines 2–4 and 7–8 (line 1 and 6 are their `# %%` headers).
+        let cells = vec![(PathBuf::from("/k/a.py"), 2, 3), (PathBuf::from("/k/b.py"), 7, 2)];
+        let sent = cell_lines(&cells, &[1, 3, 4, 8]);
+        assert_eq!(sent, [(PathBuf::from("/k/a.py"), vec![2, 3]), (PathBuf::from("/k/b.py"), vec![2])]);
+        assert_eq!(notebook_line(&cells, Path::new("/k/b.py"), 2), Some(8));
+        assert_eq!(notebook_line(&cells, Path::new("/usr/lib/x.py"), 2), None);
+    }
 }

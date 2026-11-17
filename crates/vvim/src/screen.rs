@@ -16,6 +16,9 @@ pub struct Attr {
     pub italic: bool,
     pub underline: bool,
     pub undercurl: bool,
+    pub underdouble: bool,
+    /// Dotted or dashed.
+    pub underdotted: bool,
     pub strikethrough: bool,
 }
 
@@ -323,7 +326,9 @@ fn parse_attr(map: Option<&Value>) -> Attr {
             "bold" => attr.bold = true,
             "italic" => attr.italic = true,
             "underline" => attr.underline = true,
-            "undercurl" | "underdouble" | "underdotted" | "underdashed" => attr.undercurl = true,
+            "undercurl" => attr.undercurl = true,
+            "underdouble" => attr.underdouble = true,
+            "underdotted" | "underdashed" => attr.underdotted = true,
             "strikethrough" => attr.strikethrough = true,
             _ => {}
         }
@@ -334,6 +339,15 @@ fn parse_attr(map: Option<&Value>) -> Attr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn underline_styles_stay_apart() {
+        let map = |k: &str| Value::Map(vec![(k.into(), true.into())]);
+        assert!(parse_attr(Some(&map("underdotted"))).underdotted && !parse_attr(Some(&map("underdotted"))).undercurl);
+        assert!(parse_attr(Some(&map("underdashed"))).underdotted);
+        assert!(parse_attr(Some(&map("underdouble"))).underdouble);
+        assert!(parse_attr(Some(&map("undercurl"))).undercurl);
+    }
 
     fn ev(name: &str, args: Vec<Value>) -> Value {
         Value::Array(vec![name.into(), Value::Array(args)])

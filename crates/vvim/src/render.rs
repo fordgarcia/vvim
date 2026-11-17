@@ -7,10 +7,45 @@ use crate::screen::{Attr, Screen, Scroll};
 use gtk4::cairo::{self, Context, ImageSurface};
 use gtk4::pango;
 use std::collections::HashMap;
+use std::cell::Cell;
 use std::time::Instant;
 
 pub fn rgb(cr: &Context, c: u32) {
     cr.set_source_rgb(((c >> 16) & 0xff) as f64 / 255.0, ((c >> 8) & 0xff) as f64 / 255.0, (c & 0xff) as f64 / 255.0);
+}
+
+thread_local! {
+    /// How opaque backgrounds are (`window.transparency` turned around); all drawing is on the GTK thread.
+    static OPACITY: Cell<f64> = const { Cell::new(1.0) };
+}
+
+pub fn set_transparency(share: f64) {
+    OPACITY.set(1.0 - share.clamp(0.0, 0.9));
+}
+
+pub fn see_through() -> bool {
+    OPACITY.get() < 1.0
+}
+
+/// Background `c` as the source, replacing what is under it: backgrounds drawn over each
+/// other (window, tile, bar) then stay one see-through layer instead of adding up.
+fn back_source(cr: &Context, c: u32) {
+    cr.set_source_rgba(((c >> 16) & 0xff) as f64 / 255.0, ((c >> 8) & 0xff) as f64 / 255.0, (c & 0xff) as f64 / 255.0, OPACITY.get());
+    cr.set_operator(cairo::Operator::Source);
+}
+
+/// Fills the current path with background `c`, see-through by `window.transparency`.
+pub fn back(cr: &Context, c: u32) {
+    back_source(cr, c);
+    let _ = cr.fill();
+    cr.set_operator(cairo::Operator::Over);
+}
+
+/// `back` for the whole clip.
+pub fn back_all(cr: &Context, c: u32) {
+    back_source(cr, c);
+    let _ = cr.paint();
+    cr.set_operator(cairo::Operator::Over);
 }
 
 pub struct Painter {
@@ -71,6 +106,11 @@ impl Painter {
         Painter { cell, font, scale, text_y, surfaces: HashMap::new(), outer_skip: 0, glide_ms: 0.0, glides: HashMap::new() }
     }
 
+    /// Drops every picture, so the next `update` paints all rows again (a new transparency).
+    pub fn forget(&mut self) {
+        self.surfaces.clear();
+    }
+
     pub fn surface(&self, grid: u64) -> Option<&ImageSurface> {
         self.surfaces.get(&grid)
     }
@@ -80,15 +120,22 @@ impl Painter {
         let Some(surface) = self.surfaces.get(&grid) else { return };
         let y = if grid == 1 { y + self.outer_skip as f64 * self.cell.1 } else { y };
         let (x, y) = (self.snap(x), self.snap(y));
+        let _ = cr.save();
+        // A see-through picture replaces what is under it (its tile's own background).
+        cr.set_operator(cairo::Operator::Source);
         if cr.set_source_surface(surface, x, y).is_ok() {
-            let _ = cr.paint();
+            cr.rectangle(x, y, surface.width() as f64 / self.scale, surface.height() as f64 / self.scale);
+            let _ = cr.fill();
         }
-        let Some(g) = self.glides.get(&grid) else { return };
+        let Some(g) = self.glides.get(&grid) else {
+            let _ = cr.restore();
+            return;
+        };
         let off = self.snap(g.offset());
         if off.abs() < 0.5 {
+            let _ = cr.restore();
             return;
         }
-        let _ = cr.save();
         cr.rectangle(x, y + g.top, g.width, g.height);
         cr.clip();
         // The new picture shifted by `off`; the old one fills the rows it hasn't reached.
@@ -132,7 +179,7 @@ impl Painter {
         }
         let (x, width) = (s.left as f64 * cw, (s.right - s.left) as f64 * cw);
         let region = |w: f64, h: f64| {
-            let surface = ImageSurface::create(cairo::Format::Rgb24, (w * scale).ceil() as i32, (h * scale).ceil() as i32).ok()?;
+            let surface = ImageSurface::create(cairo::Format::ARgb32, (w * scale).ceil() as i32, (h * scale).ceil() as i32).ok()?;
             surface.set_device_scale(scale, scale);
             Some(surface)
         };
@@ -160,6 +207,7 @@ impl Painter {
         if let Ok(cr) = Context::new(surface)
             && cr.set_source_surface(&tmp, x, to as f64 * ch).is_ok()
         {
+            cr.set_operator(cairo::Operator::Source);
             cr.rectangle(x, to as f64 * ch, width, keep);
             let _ = cr.fill();
         }
@@ -187,12 +235,11 @@ impl Painter {
             let (pw, ph) = ((grid.w as f64 * cw * scale).ceil() as i32, ((grid.h - skip) as f64 * ch * scale).ceil() as i32);
             let fits = self.surfaces.get(&id).is_some_and(|s| s.width() == pw.max(1) && s.height() == ph.max(1));
             if !fits {
-                let Ok(surface) = ImageSurface::create(cairo::Format::Rgb24, pw.max(1), ph.max(1)) else { continue };
+                let Ok(surface) = ImageSurface::create(cairo::Format::ARgb32, pw.max(1), ph.max(1)) else { continue };
                 surface.set_device_scale(scale, scale);
                 // Rounding up leaves a sliver past the last cell: give it the background.
                 if let Ok(cr) = Context::new(&surface) {
-                    rgb(&cr, *bg);
-                    let _ = cr.paint();
+                    back_all(&cr, *bg);
                 }
                 self.surfaces.insert(id, surface);
                 grid.dirty.fill(true);
@@ -223,9 +270,8 @@ impl Painter {
     /// One row as runs of one highlight: backgrounds, then text and lines.
     fn paint_row(&self, cr: &Context, layout: &pango::Layout, row: &[(String, u64)], y: f64, hl: &HashMap<u64, Attr>, defaults: Colours) {
         let (cw, ch) = self.cell;
-        rgb(cr, defaults.bg);
         cr.rectangle(0.0, y, (row.len() + 1) as f64 * cw, ch);
-        let _ = cr.fill();
+        back(cr, defaults.bg);
         let mut c = 0;
         while c < row.len() {
             let id = row[c].1;
@@ -253,6 +299,19 @@ impl Painter {
             };
             if attr.underline {
                 line(cr, ch - 2.0, attr.sp.unwrap_or(fg));
+            }
+            if attr.underdouble {
+                line(cr, ch - 4.0, attr.sp.unwrap_or(fg));
+                line(cr, ch - 2.0, attr.sp.unwrap_or(fg));
+            }
+            if attr.underdotted {
+                rgb(cr, attr.sp.unwrap_or(fg));
+                let mut px = x;
+                while px < x + w {
+                    cr.rectangle(px, y + ch - 2.0, 2.0, 1.0);
+                    px += 4.0;
+                }
+                let _ = cr.fill();
             }
             if attr.strikethrough {
                 line(cr, ch / 2.0, fg);
@@ -359,6 +418,25 @@ mod tests {
         let s = p.surfaces.get_mut(&2).unwrap();
         s.flush();
         s.data().unwrap().to_vec()
+    }
+
+    /// Backgrounds over each other stay one see-through layer; other colours stay solid.
+    #[test]
+    fn layered_backgrounds_do_not_add_up() {
+        set_transparency(0.5);
+        let mut surface = ImageSurface::create(cairo::Format::ARgb32, 2, 1).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        back_all(&cr, 0xffffff);
+        back_all(&cr, 0xffffff);
+        rgb(&cr, 0xffffff);
+        cr.rectangle(1.0, 0.0, 1.0, 1.0);
+        let _ = cr.fill();
+        drop(cr);
+        set_transparency(0.0);
+        surface.flush();
+        let data = surface.data().unwrap();
+        assert!((126..=129).contains(&data[3]), "alpha {}", data[3]);
+        assert_eq!(data[7], 255);
     }
 
     /// A scroll shifts the painted rows; the result must equal painting the moved cells anew,
