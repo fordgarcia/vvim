@@ -49,6 +49,12 @@ const fn num(min: f64, max: f64) -> Kind {
 }
 
 pub const LAYOUTS: &[&str] = &["grid", "niri", "hyprland", "vertical"];
+pub const TOPBAR_EDGES: &[&str] = &["top", "bottom"];
+pub const STATUSLINE_EDGES: &[&str] = &["bottom", "top"];
+pub const TREE_SIDES: &[&str] = &["left", "right"];
+pub const AGENT_FOLLOWS: &[&str] = &["cursor", "line"];
+pub const DEBUG_SIDES: &[&str] = &["right", "left", "bottom"];
+pub const WINDOW_CONTROLS: &[&str] = &["auto", "on", "off"];
 pub const KEYSTROKE_PLACES: &[&str] = &["bottom-right", "bottom-left", "bottom", "top-right", "top-left", "top"];
 /// Theme roles (`colors.<name>`).
 pub const KEYSTROKE_COLORS: &[&str] = &["focus", "fg", "name_tag", "modified", "warning", "added"];
@@ -56,6 +62,7 @@ pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 /// Window styles: `default` is design 004 (BBS), `vrex` is design 002 (Rex).
 pub const RICES: &[&str] = &["default", "vrex"];
 pub const CORNERS: &[&str] = &["rice", "macos", "square"];
+pub const POPUP_STYLES: &[&str] = &["vrex", "default"];
 pub const NEOVIM_SOURCES: &[&str] = &["auto", "system", "vvim"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
@@ -135,10 +142,110 @@ pub fn applies(key: &str, vrex: bool) -> bool {
         || key.starts_with("statusline.visualizer")
         || matches!(
             key,
-            "statusline.source" | "statusline.height" | "statusline.project" | "statusline.lsp" | "statusline.filetype" | "statusline.notebook" | "statusline.python" | "statusline.icon_size" | "statusline.commandline" | "tiles.gap" | "tiles.title_bar" | "tiles.name_tags" | "welcome.hint" | "popup.dim" | "ui.font"
+            "statusline.source" | "statusline.edge" | "statusline.height" | "statusline.project" | "statusline.lsp" | "statusline.filetype" | "statusline.notebook" | "statusline.python" | "statusline.icon_size" | "statusline.commandline" | "tiles.gap" | "tiles.title_bar" | "tiles.name_tags" | "welcome.hint" | "popup.dim" | "ui.font"
         );
-    let vrex_only = matches!(key, "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.message_row" | "rice.footer");
+    let vrex_only = matches!(key, "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.pane_path" | "rice.contents_button" | "rice.preview_button" | "rice.message_row" | "rice.footer" | "rice.popups");
     if vrex { !default_only } else { !vrex_only }
+}
+
+/// Design 003: a setting's named group on its page and the setting it hangs under (drawn
+/// indented, with a guide line). Unlisted settings form one unnamed group per page.
+pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
+    match key {
+        "theme" | "window.opaque" | "window.transparency" => ("colour", None),
+        "theme.omarchy" => ("colour", Some("theme")),
+        "rice" => ("frame", None),
+        "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.pane_path" | "rice.contents_button" | "rice.preview_button" | "rice.message_row" | "rice.footer" | "rice.popups" => ("frame", Some("rice")),
+        "rice.corners" => ("corners", None),
+        "rice.radius" => ("corners", Some("rice.corners")),
+        k if k.starts_with("code.") => ("code", None),
+        "ui.font" | "ui.size" | "ui.scale" | "popup.font_size" => ("interface", None),
+        "welcome.show" => ("welcome", None),
+        k if k.starts_with("welcome.") => ("welcome", Some("welcome.show")),
+        _ => ("", None),
+    }
+}
+
+/// The order of `group`'s groups on a page.
+pub const GROUPS: &[&str] = &["colour", "frame", "corners", "code", "interface", "welcome"];
+
+/// A number's unit, from the first word of its help ("px between…", "ms a scroll…").
+pub fn unit(help: &str) -> &'static str {
+    let first = help.strip_prefix("vrex: ").unwrap_or(help).split([' ', ';', ',']).next().unwrap_or("");
+    match first {
+        "px" => "px",
+        "ms" => "ms",
+        "seconds" => "s",
+        "%" => "%",
+        "MB" => "MB",
+        _ => "",
+    }
+}
+
+/// The settings page's help line for `key`: its own short form when the help's first clause is
+/// too long for a line, else that clause without the rice note or the unit (the number field
+/// shows it), as a sentence. The full help stays in `vvim.lua`.
+pub fn short_help(key: &str, help: &str) -> String {
+    let short = match key {
+        "theme" => "Alt+T shows every theme.",
+        "rice" => "The window's look: bars and tags, or cards and a sidebar.",
+        "rice.corners" => "Rounded, macOS-smooth or square corners.",
+        "rice.popups" => "Design 003 popups, or the earlier boxed ones.",
+        "window.opaque" => "No see-through or blur from the compositor.",
+        "window.transparency" => "How see-through the backgrounds are.",
+        "editor.gutter_match" => "Line numbers and signs on the editor's background.",
+        "neovim.source" => "Which Neovim runs: yours, or VVIM's own.",
+        "notebook.plots" => "Plots and images under their cells.",
+        "notebook.table_scroll" => "Wide tables scroll sideways.",
+        "warn.agent_close" => "Ask before closing an agent: it can't come back.",
+        "agent.commands" => "Agent programs Alt+Shift+A offers, comma separated.",
+        "layout" => "How tiles are arranged.",
+        "tiles.peek_tags" => "Tiles out of view show as strips at the edge.",
+        "topbar.window_controls" => "Minimize, maximize and close in the top bar.",
+        "plugins.lsp_install" => "Install a language's server on its first file.",
+        "plugins.browser" => "Web pages in a tile (Alt+Shift+M).",
+        "plugins.lazy_load" => "Heavy parts start on first use and stop when idle.",
+        "browser.memory_limit" => "MB per page before WebKit frees memory.",
+        "browser.private" => "Nothing is written to disk.",
+        "browser.blocklists" => "Ad block lists, comma separated.",
+        "browser.resist_fingerprinting" => "Pages see a generic Safari on a Mac.",
+        "browser.permission_prompts" => "Ask when a page wants the camera, location or alerts.",
+        "share.import_vscode" => "Themes, snippets and extensions from VS Code.",
+        "statusline.commandline" => "Commands and messages in the statusline's middle.",
+        "rice.pane_actions" => "Split, pop out, maximize and close in each pane's header.",
+        "rice.pane_path" => "The file's folder after its name in each pane's header.",
+        "code.bold" => "Keywords and functions in bold, as the colour scheme asks.",
+        "zen" => "Hides the bars, name tags and tree.",
+        "editor.hover" => "Resting the mouse on a name shows its type and docs.",
+        "agent.live_tile" => "The files the agent writes open in a tile beside it.",
+        "agent.idle" => "Seconds without a change before the file tile closes.",
+        "tiles.peek" => "How much of the next column or row shows at the edge.",
+        "welcome.quotes" => "A changing quote under the welcome art.",
+        "statusline.source" => "VVIM draws it, your config draws it, or none.",
+        "statusline.edge" => "The window's bottom edge, or the top.",
+        "browser.tracking_prevention" => "Cross-site trackers lose their cookies.",
+        "browser.https_only" => "Pages load over https:// when the site has it.",
+        "share.import_rice" => "A folder or git URL with settings, themes and plugins.",
+        "share.export_rice" => "Your settings, themes and plugins, into a folder.",
+        _ => "",
+    };
+    if !short.is_empty() {
+        return short.into();
+    }
+    let h = help.strip_prefix("vrex: ").unwrap_or(help);
+    let unit = unit(h);
+    let h = h.strip_prefix(unit).map_or(h, |r| r.trim_start_matches([' ', ';', ',']));
+    let clause = h.split("; ").next().unwrap_or(h).trim().trim_end_matches('.');
+    // A long clause loses its closing aside "(…)": the full help is in vvim.lua.
+    let clause = match clause.rfind(" (") {
+        Some(i) if clause.len() > 60 && clause.ends_with(')') => &clause[..i],
+        _ => clause,
+    };
+    let mut out: String = clause.chars().take(1).flat_map(char::to_uppercase).chain(clause.chars().skip(1)).collect();
+    if !out.is_empty() {
+        out.push('.');
+    }
+    out
 }
 
 pub fn section(key: &str) -> &'static str {
@@ -148,7 +255,7 @@ pub fn section(key: &str) -> &'static str {
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k.starts_with("keystrokes.") => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" | "motion.popup_fade" => "motion",
-        k if k.starts_with("editor.") || k.starts_with("neovim.") || k.starts_with("agent.") || k.starts_with("notebook.") || k.starts_with("pdf.") => "editor",
+        k if k.starts_with("editor.") || k.starts_with("neovim.") || k.starts_with("agent.") || k.starts_with("notebook.") || k.starts_with("pdf.") || k.starts_with("document.") || k.starts_with("contents.") => "editor",
         k if k.starts_with("debug.") => "debug",
         k if k.starts_with("plugins.") || k.starts_with("plugin:") || k.starts_with("github:") => "plugins",
         k if k.starts_with("share.") => "share",
@@ -165,9 +272,13 @@ pub const DEFS: &[Def] = &[
     def("rice.corners", Kind::Choice(CORNERS), "rice", "corner style", "rice: each rice's own (default: square, vrex: round) · macos: smooth continuous corners, as macOS draws them · square: none"),
     def("rice.radius", num(0.0, 24.0), "8", "corner radius", "vrex: px radius of the panes, popups and controls; 0 = square"),
     def("rice.gap", num(0.0, 40.0), "8", "pane gap", "vrex: px between the cards and around the window"),
+    def("rice.pane_path", Kind::Bool, "false", "pane path", "vrex: the file's folder (a terminal's: its folder) after the name in each pane's header"),
     def("rice.pane_actions", Kind::Bool, "true", "pane buttons", "vrex: split right, split below, pop out, maximize and close in each pane's header"),
+    def("rice.contents_button", Kind::Bool, "true", "contents button", "vrex: a contents button in the header of PDF, Markdown and notebook panes; Alt+Shift+O opens the contents too"),
+    def("rice.preview_button", Kind::Bool, "true", "preview button", "vrex: a preview button in the header of Markdown and HTML panes; Alt+R opens the preview too"),
     def("rice.message_row", Kind::Bool, "true", "message row", "vrex: the command line and notices in the focused pane's ❯ row; off = Neovim's message line at the bottom"),
     def("rice.footer", Kind::Bool, "true", "pane footer", "vrex: mode, file, git and diagnostics under each pane"),
+    def("rice.popups", Kind::Choice(POPUP_STYLES), "vrex", "popup style", "vrex: design 003 (outlined search field, group headings, plain buttons) · default: the earlier vrex popups (boxed lists, [ bracketed ] buttons)"),
     def("window.opaque", Kind::Bool, "true", "opaque window", "turn off the compositor's transparency and blur (Hyprland/Omarchy) so the theme's background shows"),
     def("window.transparency", num(0.0, 0.9), "0", "transparency", "how see-through the backgrounds are (tiles, bars, tree, popups), with the compositor's blur behind; text, icons and plots stay solid; 0 = off"),
     def("theme.omarchy", Kind::Bool, "false", "follow Omarchy", "use Omarchy's current theme and follow its switches; off = the theme set above"),
@@ -209,14 +320,20 @@ pub const DEFS: &[Def] = &[
     def("notebook.plot_rows", num(4.0, 60.0), "16", "plot height", "most text rows a plot takes"),
     def("notebook.plot_theme", Kind::Bool, "true", "themed plots", "matplotlib in the theme's colours on a clear background; restart the kernel to apply"),
     def("notebook.output_lines", num(1.0, 500.0), "40", "output lines", "most lines shown per output; the rest is counted"),
+    def("notebook.table_scroll", Kind::Bool, "true", "wide tables scroll", "a table wider than the tile scrolls sideways (sideways wheel or Shift+wheel) with a bar under it; off: it is cut at the tile's edge"),
     def("warn.agent_close", Kind::Bool, "true", "closing an agent", "ask before an agent's tile or sidebar row ends it: a closed agent can't be brought back"),
     def("agent.commands", Kind::List, "", "agent commands", "coding-agent programs Alt+Shift+A offers, comma separated (each a command, arguments allowed); the installed ones are listed"),
     def("agent.live_tile", Kind::Bool, "true", "agent's files", "agent mode (Alt+Shift+A): the files the agent writes open in a tile beside it"),
+    def("agent.follow", Kind::Choice(AGENT_FOLLOWS), "cursor", "agent follow", "cursor: each save is replayed, the cursor walking through the changed lines (added and changed ones lit) · line: the file tile jumps to the first line the agent changed; line when the system asks for reduced motion"),
+    def("agent.follow_speed", num(0.0, 200.0), "30", "follow speed", "agent follow = cursor: ms per changed line, sped up so a save replays in about 1.5 s at most; 0 = from change to change"),
     def("agent.idle", num(2.0, 300.0), "10", "agent idle", "seconds without a file change before the agent's file tile closes; the next change opens it again"),
     def("debug.width", num(240.0, 900.0), "400", "debug panel width", "px; the panel shows from F5 until Shift+F5 after the session"),
+    def("debug.side", Kind::Choice(DEBUG_SIDES), "right", "debug panel place", "the window's right or left edge, or under the tiles"),
+    def("debug.height", num(120.0, 900.0), "260", "debug panel height", "px, when it is under the tiles"),
     def("layout", Kind::Choice(LAYOUTS), "grid", "layout", "grid: equal cells · niri: scrolling columns · hyprland: dwindle splits · vertical: rows scrolling up and down"),
     def("tiles.gap", num(0.0, 40.0), "1", "gap", "px between tiles"),
     def("tiles.padding_top", num(0.0, 40.0), "10", "top padding", "px above each tile's text"),
+    def("tiles.hscrollbar", Kind::Bool, "true", "sideways scrollbar", "with wrap off (Alt+W), a bar under a tile whose lines are wider than it; drag or click it to scroll sideways (Shift+wheel too)"),
     def("tiles.terminal_padding", num(0.0, 40.0), "12", "terminal padding", "px left and right of a terminal's text"),
     def("tiles.peek", num(0.0, 200.0), "48", "peek", "px of the next column (niri) or row (vertical) showing at the window's edge; 0 = none"),
     def("tiles.peek_tags", Kind::Bool, "false", "peek tags", "tiles scrolled out of view (niri, vertical) show as a strip at the edge with their name and +N more; a click goes there"),
@@ -224,18 +341,22 @@ pub const DEFS: &[Def] = &[
     def("tiles.focus_line", num(0.0, 8.0), "2", "focus line", "px line on the focused tile's top edge; 0 hides it"),
     def("tiles.unfocused_dim", num(0.0, 1.0), "0.25", "dim unfocused", "how far unfocused tiles fade toward the window colour; 0 = off"),
     def("topbar.show", Kind::Bool, "true", "top bar", "wordmark, workspaces, clock, theme and settings"),
+    def("topbar.edge", Kind::Choice(TOPBAR_EDGES), "top", "top bar place", "the window's top or bottom edge (above the statusline there)"),
     def("topbar.height", num(20.0, 60.0), "30", "top bar height", "px"),
     def("topbar.wordmark", Kind::Bool, "true", "wordmark", "the VVIM name in the top bar (vrex: at the top of the sidebar)"),
     def("topbar.clock", Kind::Bool, "true", "clock", "HH:MM in the top bar"),
     def("topbar.tools", Kind::Bool, "true", "theme + settings", "palette and gear buttons"),
     def("tree.open", Kind::Bool, "true", "file tree", "shown at start; Alt+B or the top bar's tree button toggles it"),
     def("tree.width", num(160.0, 600.0), "280", "tree width", "px"),
+    def("tree.side", Kind::Choice(TREE_SIDES), "left", "tree place", "left or right of the tiles; the browser's tab list and vrex's sidebar follow it"),
     def("tree.row_height", num(18.0, 40.0), "26", "tree row height", "px"),
     def("tree.header_height", num(28.0, 64.0), "44", "tree header height", "px"),
     def("tree.guides", Kind::Bool, "true", "tree guides", "├ └ │ lines; off: no lines, children still indented"),
+    def("tree.workspace_tiles", Kind::Bool, "false", "tiles per workspace", "vrex: how many tiles each sidebar workspace has, beside its name"),
     def("tree.git_marks", Kind::Bool, "true", "git marks", "M, A, ? beside files"),
     def("tree.show_hidden", Kind::Bool, "true", "hidden files", "dotfiles in the tree (.git never shows)"),
     def("topbar.tree_toggle", Kind::Bool, "true", "tree button", "in the top bar's left corner"),
+    def("topbar.window_controls", Kind::Choice(WINDOW_CONTROLS), "auto", "window buttons", "minimize, maximize and close in the top bar, in place of the desktop's title bar (drag the bar to move the window) · auto: on desktops with title bars (GNOME, KDE…), off on tiling window managers"),
     def("tiles.name_tags", Kind::Bool, "true", "name tags", "file name in each tile's top-right corner"),
     def("welcome.show", Kind::Bool, "true", "welcome", "art and hints in an empty tile"),
     def("welcome.logo", Kind::Bool, "true", "welcome logo", "the VVIM art on the welcome; off leaves the quote and the hint"),
@@ -246,6 +367,7 @@ pub const DEFS: &[Def] = &[
     def("motion.popup_fade", num(0.0, 400.0), "140", "popup fade", "ms a popup takes to fade in; 0 = off; off when the system asks for reduced motion"),
     def("cursor.blink", Kind::Bool, "true", "blinking cursor", "off when the system asks for reduced motion"),
     def("statusline.source", Kind::Choice(STATUSLINES), "vvim", "statusline", "vvim draws it, nvim lets your config (lualine…) draw it, or off"),
+    def("statusline.edge", Kind::Choice(STATUSLINE_EDGES), "bottom", "statusline place", "the window's bottom edge (above the message line) or the top (under the top bar)"),
     def("statusline.height", num(16.0, 64.0), "28", "statusline height", "px"),
     def("statusline.branch", Kind::Bool, "true", "branch", "git branch segment"),
     def("statusline.project", Kind::Bool, "true", "project", "folder segment"),
@@ -269,7 +391,8 @@ pub const DEFS: &[Def] = &[
     def("browser.memory_limit", num(256.0, 8192.0), "1024", "page memory limit", "MB per page: WebKit frees caches above a third, harder above half, and stops a page at twice this; reloads open pages"),
     def("browser.page_cache", Kind::Bool, "false", "back/forward cache", "keeps pages you left in memory so Back is instant; off saves memory, Back reloads"),
     def("pdf.render", Kind::Bool, "true", "PDF pages", "PDFs show as their pages (poppler); / searches (regex too), j/k and n/N move the cursor, the wheel scrolls, a click puts the cursor there, a drag selects text (Alt+C copies), Alt+= / Alt+- zoom, Shift+wheel pans; off: as their text"),
-    def("pdf.dark", Kind::Bool, "false", "dark PDF pages", "pages drawn inverted: light text on dark paper (pictures too)"),
+    def("contents.width", num(160.0, 480.0), "240", "contents width", "px of the contents panel (Alt+Shift+O): a PDF's, Markdown file's or notebook's headings, and a PDF's pages"),
+    def("document.color_mode", Kind::Choice(crate::pdf::COLOR_MODES), "day", "document color mode", "how document pages are coloured: day (as printed), night (inverted), night_contrast, sepia, sepia_contrast, twilight (dim grey), console (green on black); pictures are recoloured too"),
     def("browser.restore", Kind::Bool, "true", "restore tabs", "reopen the last tabs (never in private mode)"),
     def("browser.home", Kind::Text, "", "new tab page", "an address; empty: a blank page with the search bar ready"),
     def("browser.downloads", Kind::Folder, "~/Downloads", "downloads", "folder downloads are saved to"),
@@ -428,6 +551,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
     ("alt+shift", "r", "test"),
     ("alt+shift", "a", "agent"),
     ("alt+shift", "d", "add_folder"),
+    ("alt+shift", "o", "contents"),
     ("", "f8", "next_failure"),
     ("alt+shift", "m", "browser"),
     ("alt", "m", "maximize"),
@@ -468,7 +592,7 @@ pub const DEFAULT_BINDS: &[(&str, &str, &str)] = &[
 pub const ACTIONS: &[&str] = &[
     "terminal", "split", "vsplit", "close", "focus_left", "focus_right", "focus_up", "focus_down", "resize_left", "resize_right", "resize_up", "resize_down", "move_left", "move_right", "move_up", "move_down",
     "code_bigger", "code_smaller", "zoom_in", "zoom_out", "zoom_reset", "new_workspace", "toggle_omarchy", "toggle_tree", "files", "folder", "open_file", "keys", "run", "settings", "close_workspace", "wrap", "zen", "keystrokes", "next_layout", "themes",
-    "config_workspace", "maximize", "pop_out", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "python", "agent", "minimize", "add_folder", "none",
+    "config_workspace", "maximize", "pop_out", "hover", "quit", "unsaved", "copy", "paste", "plugins", "launch", "test", "next_failure", "debug_start", "debug_stop", "breakpoint", "debug_over", "debug_into", "debug_out", "setup", "browser", "web_address", "web_new_tab", "web_close_tab", "web_next_tab", "web_prev_tab", "web_reload", "web_back", "web_forward", "web_zoom_in", "web_zoom_out", "web_zoom_reset", "web_site_adblock", "web_private", "python", "agent", "minimize", "add_folder", "contents", "none",
 ];
 
 /// A bindable action: one of `ACTIONS` or `workspace_1` … `workspace_10`.
@@ -676,6 +800,12 @@ impl Settings {
                     }
                     continue;
                 }
+                // pdf.dark became document.color_mode (0.8.0-alpha.61): its "on" is night.
+                let (key, value) = if key == "pdf.dark" {
+                    ("document.color_mode".to_string(), Value::from(if as_text(&value).as_deref() == Some("true") { "night" } else { "day" }))
+                } else {
+                    (key, value)
+                };
                 let Some(d) = DEFS.iter().find(|d| d.key == key) else {
                     errors.push(format!("{file}: unknown setting {key}"));
                     continue;
@@ -937,6 +1067,19 @@ pub fn template() -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn help_lines_and_units_for_design_003() {
+        assert_eq!(unit("vrex: px between the cards and around the window"), "px");
+        assert_eq!(short_help("", "vrex: px between the cards and around the window"), "Between the cards and around the window.");
+        assert_eq!(short_help("", "px; 0 = interface size"), "0 = interface size.");
+        assert_eq!(unit("ms a scroll glides into place; 0 = off"), "ms");
+        assert_eq!(short_help("", ""), "");
+        assert_eq!(short_help("", "sidebar, pane titles and settings labels (the code stays in the code font)"), "Sidebar, pane titles and settings labels.");
+        assert_eq!(short_help("window.opaque", "turn off the compositor's transparency"), "No see-through or blur from the compositor.");
+        assert_eq!(group("rice.radius"), ("corners", Some("rice.corners")));
+        assert!(GROUPS.contains(&group("theme").0));
+    }
+
     use super::*;
 
     fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -985,6 +1128,15 @@ mod tests {
         assert!(text.starts_with(SEARCH_SPEC_MARK) && text.ends_with("return { \"nvim-telescope/telescope.nvim\" }\n"));
         assert!(std::ptr::eq(github_def("a/b", "", 0), github_def("a/b", "x", 1)));
         assert_eq!(github_def("nvim-telescope/telescope.nvim", "", 17000).label, "nvim-telescope/telescope.nvim");
+    }
+
+    #[test]
+    fn dark_pdf_pages_become_the_night_mode() {
+        let read = map(vec![("config", map(vec![("pdf", map(vec![("dark", true.into())]))]))]);
+        let (s, errors) = Settings::load(&read);
+        assert_eq!((s.text("document.color_mode"), errors.len()), ("night", 0));
+        let read = map(vec![("state", map(vec![("pdf", map(vec![("dark", false.into())]))]))]);
+        assert_eq!(Settings::load(&read).0.text("document.color_mode"), "day");
     }
 
     #[test]
@@ -1056,8 +1208,9 @@ mod tests {
     fn each_rice_lists_its_own_settings() {
         assert!(applies("topbar.clock", false) && !applies("topbar.clock", true) && applies("topbar.wordmark", true));
         assert!(applies("rice.gap", true) && !applies("rice.gap", false));
+        assert!(applies("rice.popups", true) && !applies("rice.popups", false));
         assert!(applies("statusline.git", true) && applies("code.font", true) && applies("rice", false));
-        for key in ["topbar.clock", "statusline.source", "tiles.gap", "ui.font", "rice.font", "rice.footer"] {
+        for key in ["topbar.clock", "statusline.source", "tiles.gap", "ui.font", "rice.font", "rice.footer", "rice.popups"] {
             assert!(DEFS.iter().any(|d| d.key == key), "{key} is no setting");
         }
     }

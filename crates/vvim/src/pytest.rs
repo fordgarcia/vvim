@@ -5,7 +5,6 @@
 //! written to the runtime folder and found through `PYTHONPATH`, so nothing is
 //! installed into the project.
 
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -186,12 +185,12 @@ impl Run {
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let d = deliver.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            for line in vvim_core::run::lossy_lines(stderr) {
                 d(Event::Output(line));
             }
         });
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in vvim_core::run::lossy_lines(stdout) {
                 if !line.is_empty() {
                     deliver(parse(&line));
                 }

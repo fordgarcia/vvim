@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VVIM popups 003</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Tokens: design 003 DESIGN.md (kanagawa-dragon). VVIM re-maps the roles per theme. */
+:root {
+  --primary: #8a9a7b; --secondary: #a292a3; --tertiary: #8ba4b0; --orange: #b6927b;
+  --warning: #c4b28a; --error: #c4746e;
+  --bg: #0d0c0c; --surface: #181616; --raised: #1d1c19; --line: #282727; --hover: #232120; --select: #2a2826;
+  --boundary: #625e5a; /* 3:1 on --surface, for control edges */
+  --fg: #c5c9c5; --muted: #a6a69c; --label: #9e9b93; --focus: #e6e8e4;
+  --frame: Inter, "Inter Variable", system-ui, sans-serif;
+  --code: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  --r: 8px; --gap: 8px;
+  --t-fast: 120ms; --t-base: 160ms; --t-layout: 220ms; --ease: cubic-bezier(.2,.8,.2,1);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1440px; height: 900px; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.4 var(--frame); }
+.win { position: absolute; inset: 0; display: grid; grid-template-columns: 220px 1fr; gap: var(--gap); padding: var(--gap); }
+.code { font-family: var(--code); font-size: 12px; }
+.mut { color: var(--muted); }
+svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* sidebar */
+.side { display: flex; flex-direction: column; padding: 4px 4px 0; min-height: 0; }
+.logo-row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px; }
+.logo { font: italic 600 15px var(--code); letter-spacing: .5px; }
+.stripes { display: flex; gap: 2px; margin-right: auto; }
+.stripes i { width: 3px; height: 12px; border-radius: 1px; }
+.ibtn { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--muted); }
+.ibtn.on { background: var(--secondary); color: var(--bg); }
+.gh { font: 600 10.5px var(--frame); letter-spacing: .08em; text-transform: uppercase; color: var(--label); padding: 0 8px; }
+.side .gh { margin: 18px 0 6px; }
+.ws { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; }
+.ws.sel { background: var(--select); }
+.ws .n { width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; font: 600 11px var(--code); background: var(--line); color: var(--muted); }
+.ws.sel .n { background: var(--primary); color: var(--bg); }
+.ws .c { margin-left: auto; color: var(--muted); font: 11px var(--code); }
+.tree-h { display: flex; align-items: center; gap: 2px; margin: 18px 0 4px; padding-left: 8px; }
+.tree-h b { font-weight: 600; margin-right: auto; }
+.tr { display: flex; align-items: center; gap: 8px; height: 26px; padding-left: 12px; border-radius: 6px; }
+.tr.d1 { padding-left: 28px; }
+.tr.hl { background: var(--select); }
+.side-foot { margin-top: auto; display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 4px; }
+.side-foot .clock { margin-left: auto; font: 11px var(--code); color: var(--muted); padding-right: 6px; }
+
+/* file badges (VVIM's own) */
+.fb { width: 16px; height: 16px; border-radius: 3px; display: grid; place-items: center; font: 600 7.5px var(--code); color: var(--bg); flex: none; text-transform: uppercase; }
+.fb.py { background: var(--tertiary); } .fb.md { background: var(--muted); } .fb.nb { background: var(--orange); }
+.fb.rs { background: var(--orange); } .fb.lua { background: var(--secondary); } .fb.txt { background: var(--label); } .fb.toml { background: var(--warning); }
+.fold { color: var(--tertiary); }
+
+/* tiles */
+.tiles { display: grid; gap: var(--gap); min-width: 0; min-height: 0; }
+.pane { background: var(--surface); border-radius: var(--r); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; outline: 1px solid var(--line); }
+.pane.dim { opacity: .62; }
+.phead { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 6px 0 12px; border-bottom: 1px solid var(--line); flex: none; }
+.phead .t { font-weight: 600; }
+.phead .acts { margin-left: auto; display: flex; color: var(--muted); }
+.phead .acts span { width: 26px; height: 26px; display: grid; place-items: center; }
+.pbody { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.pfoot { display: flex; align-items: center; gap: 14px; height: 28px; padding: 0 12px; border-top: 1px solid var(--line); font: 11px var(--code); color: var(--muted); flex: none; }
+.mode { color: var(--primary); font-weight: 700; letter-spacing: .04em; }
+.pfoot .r { margin-left: auto; display: flex; gap: 10px; }
+.warn { color: var(--warning); } .err { color: var(--error); } .ok { color: var(--primary); }
+
+/* editor */
+.pbody.ed { display: block; overflow: hidden; }
+.ed { padding: 10px 0; font: 12.5px/20px var(--code); white-space: pre; }
+.ed .ln { display: inline-block; width: 40px; text-align: right; padding-right: 14px; color: #5c5a56; }
+.k { color: #8992a7; } .s { color: #8a9a7b; } .f { color: #8ba4b0; } .nm { color: #a292a3; } .cm { color: #737c73; } .cn { color: #b6927b; }
+
+/* shared page parts */
+.field { display: flex; align-items: center; gap: 8px; height: 34px; margin: 12px 12px 0; padding: 0 10px; border: 1px solid var(--boundary); border-radius: 6px; background: var(--bg); flex: none; }
+.field.focus { box-shadow: 0 0 0 2px var(--surface), 0 0 0 3px var(--focus); }
+.field .q { font-family: var(--code); font-size: 12.5px; }
+.field .caret { width: 1.5px; height: 15px; background: var(--fg); margin-left: -6px; }
+.field .cnt { margin-left: auto; font: 11px var(--code); color: var(--muted); }
+.ctx { margin: 8px 14px 0; color: var(--muted); font-size: 12px; flex: none; }
+.split { flex: 1; min-height: 0; display: grid; gap: 0; margin-top: 10px; border-top: 1px solid var(--line); }
+.list { overflow: hidden; padding: 6px 6px; }
+.row { display: flex; align-items: center; gap: 10px; height: 28px; padding: 0 8px; border-radius: 6px; position: relative; white-space: nowrap; }
+.row.sel { background: var(--select); }
+.row.sel::before { content: ""; position: absolute; left: 0; top: 6px; bottom: 6px; width: 2px; border-radius: 2px; background: var(--primary); }
+.row .p { font: 11.5px var(--code); color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.row .end { margin-left: auto; font: 11px var(--code); color: var(--muted); }
+.list .gh { margin: 12px 0 4px; }
+.list .gh:first-child { margin-top: 6px; }
+mark { background: none; color: var(--primary); font-weight: 600; }
+.aside { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.aside-h { display: flex; align-items: center; gap: 8px; height: 34px; padding: 0 14px; flex: none; }
+.aside-h b { font-weight: 600; }
+.aside-h .end { margin-left: auto; font: 11px var(--code); color: var(--muted); }
+.prev { padding: 2px 0; font: 11.5px/18px var(--code); white-space: pre; overflow: hidden; }
+.prev .ln { display: inline-block; width: 34px; text-align: right; padding-right: 12px; color: #5c5a56; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--boundary); color: var(--fg); font: 500 12.5px var(--frame); background: transparent; white-space: nowrap; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--bg); }
+.btn.danger { color: var(--error); border-color: color-mix(in srgb, var(--error) 70%, var(--surface)); }
+.btn .key { font: 10.5px var(--code); opacity: .75; }
+.empty { margin: auto; text-align: center; color: var(--muted); }
+
+/* overlays */
+.scrim { position: absolute; inset: 0; background: rgba(5,5,5,.55); }
+.pop { position: absolute; background: var(--raised); border-radius: var(--r); outline: 1px solid var(--line); box-shadow: 0 12px 32px rgba(0,0,0,.45); }
+.menu { width: 248px; padding: 5px; }
+.menu .row { height: 28px; }
+.menu .sep { height: 1px; background: var(--line); margin: 5px 6px; }
+.menu .row .end { font-size: 10.5px; }
+.menu .dot { width: 14px; display: grid; place-items: center; }
+.menu .dot i { width: 7px; height: 7px; border-radius: 50%; background: var(--primary); }
+.menu .row.danger { color: var(--error); }
+.legend { position: absolute; right: 20px; bottom: 16px; font: 11px var(--code); color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="win">
+  <aside class="side" id="side"></aside>
+  <main class="tiles" id="tiles"></main>
+</div>
+<div id="over"></div>
+<script>
+const I = {
+  search: '<circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/>',
+  palette: '<circle cx="12" cy="12" r="8.5"/><circle cx="8.5" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="15.5" cy="10" r="1"/><path d="M12 20.5c-1.5 0-2-1.5-1-2.5s.5-2.5 1.5-2.5H15"/>',
+  vsplit: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M12 4.5v15"/>',
+  split: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 12h17"/>',
+  pop: '<rect x="3.5" y="8.5" width="12" height="11" rx="2"/><path d="M9 4.5h10.5V15"/>',
+  min: '<path d="M6 12h12"/>', max: '<path d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5L13 11M4.5 19.5L11 13"/>',
+  close: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 012-2h4l2 2.5h7a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/>',
+  file: '<path d="M7 3.5h7l4.5 4.5v12.5H7z"/><path d="M14 3.5V8h4.5"/>',
+  newfile: '<path d="M7 3.5h7l4.5 4.5v12.5H7z"/><path d="M12.5 11v6M9.5 14h6"/>',
+  newfolder: '<path d="M3.5 7.5a2 2 0 012-2h4l2 2.5h7a2 2 0 012 2v7.5a2 2 0 01-2 2h-13a2 2 0 01-2-2z"/><path d="M12 11v5M9.5 13.5h5"/>',
+  refresh: '<path d="M19 12a7 7 0 11-2.1-5"/><path d="M19.5 4.5V9H15"/>',
+  collapse: '<path d="M7 5l5 5 5-5M7 19l5-5 5 5"/>',
+  keys: '<rect x="2.5" y="6.5" width="19" height="11" rx="2"/><path d="M6 10h.01M9.5 10h.01M13 10h.01M16.5 10h.01M8 14h8"/>',
+  play: '<path d="M7.5 5l11 7-11 7z"/>', stop: '<rect x="6.5" y="6.5" width="11" height="11" rx="1.5"/>',
+  flask: '<path d="M9.5 3.5h5M10.5 3.5v6L5 18.5a1.5 1.5 0 001.3 2h11.4a1.5 1.5 0 001.3-2L13.5 9.5v-6"/><path d="M7.5 15h9"/>',
+  vars: '<path d="M8 4.5c-2 0-2.5 1-2.5 3v2.5L4 12l1.5 2v2.5c0 2 .5 3 2.5 3M16 4.5c2 0 2.5 1 2.5 3v2.5L20 12l-1.5 2v2.5c0 2-.5 3-2.5 3"/><path d="M9.5 9l5 6M14.5 9l-5 6"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>', skip: '<circle cx="12" cy="12" r="6.5"/><path d="M8 16l8-8"/>',
+  branch: '<circle cx="7" cy="6" r="2"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="8" r="2"/><path d="M7 8v8M17 10c0 4-10 2-10 6"/>',
+  term: '<rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M7.5 9.5l3 2.5-3 2.5M12.5 15h4"/>',
+  trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5"/>',
+  copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M15.5 8.5V5.5a1 1 0 00-1-1h-9a1 1 0 00-1 1v9a1 1 0 001 1h3"/>',
+  pencil: '<path d="M4.5 19.5l1-4.5L15.5 5l3.5 3.5-10 10z"/>',
+  ext: '<path d="M14 4.5h5.5V10M19.5 4.5L11 13M17 14v5.5H4.5V7H10"/>',
+  move: '<path d="M4.5 12h15M15.5 8l4 4-4 4"/>',
+  dup: '<rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M5 15.5V5h10.5M14 11.5v5M11.5 14h5"/>',
+  open: '<path d="M3.5 7.5a2 2 0 012-2h4l2 2.5h7a2 2 0 012 2v1.5"/><path d="M3.5 7.5V18a1.5 1.5 0 001.5 1.5h12.5l3-7H8l-3 7"/>',
+  save: '<path d="M5 4.5h11l3.5 3.5v11.5H5z"/><path d="M8 4.5v5h7v-5M8 19.5v-5h8v5"/>',
+};
+const ic = (n, cls = '') => `<svg class="i ${cls}" viewBox="0 0 24 24" aria-hidden="true">${I[n]}</svg>`;
+const fb = (ext) => `<span class="fb ${ext}" aria-hidden="true">${ext === 'nb' ? 'nb' : ext}</span>`;
+const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+const hl = (s, idx) => [...s].map((c, i) => idx.includes(i) ? `<mark>${esc(c)}</mark>` : esc(c)).join('');
+
+const PALETTE = ['#c4746e', '#c4b28a', '#8a9a7b', '#8ba4b0', '#a292a3'];
+function sidebar(opts = {}) {
+  const tree = [
+    ['d', 'stargazer', 0, 'open'], ['f', '.venv', 1], ['f', 'docs', 1], ['f', 'tests', 1],
+    ['t', '.gitignore', 1], ['nb', 'analysis.ipynb', 1], ['py', 'orbits.py', 1], ['md', 'README.md', 1],
+  ];
+  return `
+  <div class="logo-row"><span class="logo">VVIM</span><span class="stripes">${PALETTE.map(c => `<i style="background:${c}"></i>`).join('')}</span>
+    <span class="ibtn" aria-label="search">${ic('search')}</span><span class="ibtn" aria-label="new workspace">${ic('plus')}</span></div>
+  <div class="gh">workspaces</div>
+  <div class="ws sel"><span class="n">1</span><b style="font-weight:600">stargazer</b><span class="c">2</span></div>
+  <div class="ws"><span class="n">2</span>vvim<span class="c">1</span></div>
+  <div class="tree-h"><b>stargazer</b>${['newfile', 'newfolder', 'refresh', 'collapse'].map(n => `<span class="ibtn">${ic(n)}</span>`).join('')}</div>
+  ${tree.map(([k, n, d, o]) => `<div class="tr ${d ? 'd1' : ''} ${opts.hl === n ? 'hl' : ''}">${k === 'd' || k === 'f' ? ic('folder', 'fold') : k === 't' ? ic('file') : fb(k)}<span ${o ? 'style="font-weight:600"' : ''}>${n}</span></div>`).join('')}
+  <div class="side-foot"><span class="ibtn ${opts.themes ? 'on' : ''}" aria-label="themes">${ic('palette')}</span><span class="ibtn" aria-label="settings">${ic('gear')}</span><span class="clock">14:32</span></div>`;
+}
+
+const ORBITS = [
+  ['cm', '"""Tiny orbital mechanics for people who look up."""'], [], ['k', 'from ', '', 'dataclasses ', 'k', 'import ', '', 'dataclass'],
+  ['k', 'from ', '', 'math ', 'k', 'import ', '', 'pi, sqrt'], [], ['cn', 'G', '', ' = ', 'nm', '6.674e-11', 'cm', '  # m^3 kg^-1 s^-2'],
+  ['cn', 'SUN_MASS', '', ' = ', 'nm', '1.989e30', 'cm', '  # kg'], ['cn', 'AU', '', ' = ', 'nm', '1.496e11', 'cm', '  # m'], [], [],
+  ['f', '@dataclass'], ['k', 'class ', 'f', 'Planet', '', ':'], ['', '    name: ', 'f', 'str'], ['', '    distance_au: ', 'f', 'float'], [],
+  ['', '    ', 'f', '@property'], ['k', '    def ', 'f', 'distance_m', '', '(self) -> ', 'f', 'float', '', ':'],
+  ['k', '        return ', '', 'self.distance_au * ', 'cn', 'AU'], [], [],
+  ['cn', 'PLANETS', '', ' = ['], ['', '    Planet(', 's', '"Mercury"', '', ', ', 'nm', '0.387', '', '),'], ['', '    Planet(', 's', '"Venus"', '', ', ', 'nm', '0.723', '', '),'],
+  ['', '    Planet(', 's', '"Earth"', '', ', ', 'nm', '1.0', '', '),'], ['', '    Planet(', 's', '"Mars"', '', ', ', 'nm', '1.524', '', '),'], ['', ']'], [], [],
+  ['k', 'def ', 'f', 'orbital_speed', '', '(planet: Planet) -> ', 'f', 'float', '', ':'], ['s', '    """Circular-orbit speed in km/s."""'],
+  ['k', '    return ', 'f', 'sqrt', '', '(G * SUN_MASS / planet.distance_m) / ', 'nm', '1000'], [], [],
+  ['k', 'if ', '', '__name__ == ', 's', '"__main__"', '', ':'], ['k', '    for ', '', 'p ', 'k', 'in ', '', 'PLANETS:'],
+  ['', '        ', 'f', 'print', '', '(p.name, ', 'f', 'round', '', '(orbital_speed(p), ', 'nm', '1', '', '))'],
+];
+const codeLine = (parts) => { let o = ''; for (let i = 0; i < parts.length; i += 2) o += parts[i] ? `<span class="${parts[i]}">${esc(parts[i + 1])}</span>` : esc(parts[i + 1] ?? ''); return o; };
+function editor(dim) {
+  return `<section class="pane ${dim ? 'dim' : ''}"><div class="phead">${fb('py')}<span class="t">orbits.py</span>${acts()}</div>
+  <div class="pbody ed">${ORBITS.map((l, i) => `<span class="ln">${i + 1}</span>${codeLine(l)}`).join('\n')}</div>
+  <div class="pfoot"><span class="mode">NORMAL</span><span>orbits.py</span><span class="r"><span>${ic('branch')} master</span><span class="err">× 0</span><span class="warn">▲ 1</span></span></div></section>`;
+}
+const acts = () => `<span class="acts">${['vsplit', 'split', 'pop', 'min', 'max', 'close'].map(n => `<span aria-label="${n}">${ic(n)}</span>`).join('')}</span>`;
+function page(icon, title, mode, body, foot = '') {
+  return `<section class="pane"><div class="phead"><span style="color:var(--secondary)">${ic(icon)}</span><span class="t">${title}</span>${acts()}</div>
+  <div class="pbody">${body}</div><div class="pfoot"><span class="mode">${mode}</span>${foot}</div></section>`;
+}
+function field(q, ph, cnt, focus = true) {
+  return `<div class="field ${focus ? 'focus' : ''}" role="search">${ic('search', 'mut')}${q ? `<span class="q">${q}</span>` : `<span class="mut">${ph}</span>`}<span class="caret"></span>${cnt ? `<span class="cnt">${cnt}</span>` : ''}</div>`;
+}
+const layout = (cols, html) => { const t = document.getElementById('tiles'); t.style.gridTemplateColumns = cols; t.innerHTML = html; };
+
+/* ---------- screens ---------- */
+const S = {};
+
+S.files = () => {
+  const rows = [
+    ['py', 'orbits.py', '', [0, 1, 2], 'M'], ['py', 'test_orbits.py', 'tests/', [5, 6, 7], ''], ['md', 'orbits.md', 'docs/', [0, 1, 2], 'A'],
+    ['nb', 'orbit_plots.ipynb', 'docs/notebooks/', [0, 1, 2], ''], ['py', 'orbitals.py', '.venv/lib/python3.13/site-packages/astro/', [0, 1, 2], ''],
+    ['toml', 'pyproject.toml', '', [7, 9, 12], ''], ['txt', 'requirements.txt', '', [9, 11, 13], '?'],
+  ];
+  const prev = ORBITS.slice(0, 26);
+  layout('1fr', page('search', 'find file', 'FILES', `
+    ${field('orb', '', '7 of 2,340 files')}
+    <div class="split" style="grid-template-columns: 1fr 1fr">
+      <div class="list" role="listbox">${rows.map(([e, n, p, m, g], i) => `<div class="row ${i === 0 ? 'sel' : ''}" role="option">${fb(e)}<span>${hl(n, m)}</span><span class="p">${p}</span>${g ? `<span class="end ${g === 'M' ? 'warn' : g === 'A' ? 'ok' : ''}" title="git">${g}</span>` : ''}</div>`).join('')}</div>
+      <div class="aside"><div class="aside-h">${fb('py')}<b>orbits.py</b><span class="end">37 lines · 1.2 KB</span></div>
+        <div class="prev">${prev.map((l, i) => `<span class="ln">${i + 1}</span>${codeLine(l)}`).join('\n')}</div></div>
+    </div>`, `<span>~/code/stargazer</span><span class="r"><span>${ic('branch')} master</span></span>`));
+};
+
+S.folder = () => {
+  const recent = [['~/code/stargazer', '', 'now', 'current'], ['~/code/vvim', '', '2 h ago'], ['~/school/astro-201', '', 'yesterday'], ['~/code/dotfiles', '', '4 days ago']];
+  const under = ['~/code/orbit-sim', '~/code/notebooks', '~/code/tileide', '~/Documents/thesis'];
+  const inside = [['d', 'src'], ['d', 'tests'], ['d', 'notebooks'], ['f', 'pyproject.toml'], ['f', 'README.md'], ['f', 'LICENSE']];
+  layout('1fr', page('folder', 'change folder', 'FOLDER', `
+    ${field('', 'type a folder name or a path…', '')}
+    <p class="ctx">for workspace <b style="color:var(--fg);font-weight:600">1 stargazer</b> only</p>
+    <div class="split" style="grid-template-columns: 1.15fr 1fr">
+      <div class="list">
+        <div class="gh">recent</div>
+        ${recent.map(([p, , t, cur], i) => `<div class="row ${i === 1 ? 'sel' : ''}">${ic('folder', 'fold')}<span class="code" style="font-size:12px">${p}</span>${cur ? '<span class="p">· current</span>' : ''}<span class="end">${t}</span></div>`).join('')}
+        <div class="gh" style="margin-top:18px">in ~/code and ~/Documents</div>
+        ${under.map(p => `<div class="row">${ic('folder', 'fold')}<span class="code" style="font-size:12px">${p}</span></div>`).join('')}
+      </div>
+      <div class="aside"><div class="aside-h">${ic('folder', 'fold')}<b>vvim</b><span class="end">6 items</span></div>
+        <div class="list" style="padding-top:0">${inside.map(([k, n]) => `<div class="row" style="height:26px">${k === 'd' ? ic('folder', 'fold') : ic('file', 'mut')}<span>${n}</span></div>`).join('')}</div>
+        <div style="margin:auto 14px 14px; display:flex; gap:8px"><span class="btn primary">open here</span><span class="btn">new workspace</span></div>
+      </div>
+    </div>`, `<span>~/code/stargazer</span>`));
+};
+
+S.keys = () => {
+  const G = [
+    ['workspaces', [['go to workspace 1–9', 'Alt+1 … 9'], ['close workspace', 'Alt+Shift+W'], ['change folder', 'Alt+O'], ['add a folder', 'Alt+Shift+D']]],
+    ['tiles', [['terminal', 'Alt+Enter'], ['split below', 'Alt+S'], ['close tile', 'Alt+W'], ['maximize', 'Alt+M'], ['focus', 'Alt+←↓↑→'], ['resize', 'Alt+Shift+←↓↑→'], ['move', 'Alt+Ctrl+Shift+←↓↑→'], ['next layout', 'Alt+Shift+V']]],
+    ['files', [['find file', 'Alt+P'], ['open file', 'Alt+E'], ['file tree', 'Alt+B'], ['unsaved changes', 'Alt+U']]],
+    ['run & debug', [['run', 'Alt+R'], ['launch configs', 'Alt+L'], ['tests', 'Alt+Shift+R'], ['next failure', 'F8'], ['debug / stop', 'F5  Shift+F5'], ['breakpoint', 'F9'], ['step over / into / out', 'F10  F11  Shift+F11']]],
+    ['look', [['themes', 'Alt+T'], ['settings', 'Alt+,'], ['zen mode', 'Alt+Shift+Z'], ['wrap lines', 'Alt+Z'], ['code size', 'Alt+=  Alt+-'], ['zoom', 'Alt+Ctrl+=  Alt+Ctrl+-']]],
+    ['modes & tools', [['agent mode', 'Alt+Shift+A'], ['browser mode', 'Alt+Shift+M'], ['plugins', 'Alt+Shift+P'], ['python environment', 'Alt+Shift+E'], ['hover info', 'Alt+I'], ['keys pressed', 'Alt+Shift+K'], ['copy / paste', 'Alt+C  Alt+V']]],
+  ];
+  const grp = ([h, rows]) => `<div style="break-inside:avoid; margin-bottom:16px"><div class="gh" style="margin:0 0 4px">${h}</div>${rows.map(([a, k]) => `<div class="row" style="height:26px"><span>${a}</span><span class="end code" style="color:var(--fg);font-size:11.5px">${k}</span></div>`).join('')}</div>`;
+  layout('1fr', page('keys', 'keys', 'KEYS', `
+    ${field('', 'search keys or actions…', `${G.reduce((n, g) => n + g[1].length, 0)} actions`)}
+    <div class="split"><div class="list" style="column-width:280px; column-gap:40px; padding:14px 14px 0">${G.map(grp).join('')}</div></div>
+    <div style="padding:0 14px 12px; display:flex"><span class="btn">${ic('gear')} change keys in settings</span></div>`, `<span>~/.config/vvim/vvim.lua</span>`));
+};
+
+S.run = () => {
+  const out = [
+    ['Mercury 47.9'], ['Venus 35.0'], ['Earth 29.8'], ['Mars 24.1'],
+    ['Traceback (most recent call last):', 1], ['  File "/home/me/code/stargazer/orbits.py", line 37, in <module>', 1],
+    ['    print(p.name, round(orbital_speed(p), 1))', 1], ['  File "/home/me/code/stargazer/orbits.py", line 33, in orbital_speed', 1],
+    ['    return sqrt(G * SUN_MASS / planet.distance_m) / 1000', 1], ['ZeroDivisionError: float division by zero', 1],
+  ];
+  layout('1fr', page('play', 'run', 'RUN', `
+    <div style="display:flex; align-items:center; gap:12px; padding:12px 14px">
+      <div style="min-width:0"><div class="code" style="font-size:12.5px">python orbits.py</div><div class="mut" style="font-size:11.5px; margin-top:2px">in ~/code/stargazer · .venv (3.13.1)</div></div>
+      <span style="margin-left:auto" class="err">${ic('x')}</span><span><b style="font-weight:600" class="err">exited 1</b> <span class="mut code" style="font-size:11px">· 0.41 s</span></span>
+      <span class="btn primary">${ic('play')} run again <span class="key">Alt+R</span></span>
+    </div>
+    <div class="split"><div class="prev" style="font-size:12px; line-height:20px; padding:10px 0">${out.map(([t, e]) => `<div style="display:flex">${e ? '<span style="width:3px;background:var(--error);margin:0 11px 0 12px;border-radius:2px"></span>' : '<span style="width:26px"></span>'}<span class="${e ? 'err' : ''}">${esc(t)}</span></div>`).join('')}</div></div>`,
+    `<span>orbits.py</span><span>10 lines · 6 on stderr</span>`));
+};
+
+S.tests = () => {
+  const T = [
+    ['tests/test_orbits.py', [['test_distance_m', 'p', '2 ms'], ['test_earth_speed', 'p', '1 ms'], ['test_mercury_faster_than_mars', 'p', '1 ms'], ['test_zero_distance', 'f', '3 ms'], ['test_plot_orbit', 's', 'needs matplotlib']]],
+    ['tests/test_units.py', [['test_au_in_metres', 'p', '1 ms'], ['test_g_constant', 'p', '1 ms']]],
+  ];
+  const mark = { p: ['check', 'ok', 'passed'], f: ['x', 'err', 'failed'], s: ['skip', 'mut', 'skipped'] };
+  layout('1fr', page('flask', 'tests', 'TESTS', `
+    <div style="display:flex; align-items:center; gap:16px; padding:12px 14px">
+      <span><b style="font-weight:600">5</b> <span class="mut">passed</span></span><span class="err"><b style="font-weight:600">1</b> failed</span><span><b style="font-weight:600">1</b> <span class="mut">skipped</span></span>
+      <span class="mut code" style="font-size:11px">0.38 s</span>
+      <span class="btn primary" style="margin-left:auto">${ic('play')} run again <span class="key">Alt+Shift+R</span></span>
+    </div>
+    <div class="split" style="grid-template-columns: 1fr 1.05fr">
+      <div class="list">${T.map(([f, ts]) => `<div class="row" style="margin-top:6px">${fb('py')}<span style="font-weight:600">${f}</span></div>
+        ${ts.map(([n, s, t]) => `<div class="row ${n === 'test_zero_distance' ? 'sel' : ''}" style="padding-left:34px" aria-label="${mark[s][2]}"><span class="${mark[s][1]}">${ic(mark[s][0])}</span><span class="code" style="font-size:12px">${n}</span><span class="end">${t}</span></div>`).join('')}`).join('')}</div>
+      <div class="aside"><div class="aside-h"><span class="err">${ic('x')}</span><b class="code" style="font-size:12px">test_zero_distance</b><span class="end">line 24</span></div>
+        <div class="prev" style="padding:4px 14px; font-size:11.5px; line-height:19px">${esc(`    def test_zero_distance():
+        p = Planet("Sun", 0.0)
+>       assert orbital_speed(p) == 0
+E       ZeroDivisionError: float division by zero
+
+orbits.py:33: in orbital_speed
+    return sqrt(G * SUN_MASS / planet.distance_m) / 1000`).replace(/^(E .*)$/m, '<span class="err">$1</span>').replace(/^(&gt;.*)$/m, '<span style="color:var(--fg)">$1</span>')}</div>
+        <div style="margin:auto 14px 14px"><span class="btn">${ic('ext')} open line 24</span></div>
+      </div>
+    </div>`, `<span>tests/</span><span class="r"><span class="err">× 1</span></span>`));
+};
+
+S.variables = () => {
+  const V = [['df', 'DataFrame', '120 × 6', 'name  distance_au  mass_kg  …'], ['speeds', 'ndarray', '(8,)', '[47.9 35.0 29.8 24.1 13.1 …]'], ['planets', 'list', '8', '[Planet(name=\'Mercury\', …), …]'],
+    ['G', 'float', '', '6.674e-11'], ['AU', 'float', '', '149600000000.0'], ['fig', 'Figure', '', '<Figure size 640x480 with 1 Axes>'], ['model', 'LinearRegression', '', 'LinearRegression()'], ['n', 'int', '', '8']];
+  const nbEd = `<section class="pane dim"><div class="phead">${fb('nb')}<span class="t">analysis.ipynb</span>${acts()}</div><div class="pbody ed" style="padding:14px">${['import pandas as pd', 'from orbits import PLANETS, orbital_speed', '', 'df = pd.read_csv("planets.csv")', 'speeds = np.array([orbital_speed(p) for p in PLANETS])'].map(esc).join('\n')}</div><div class="pfoot"><span class="mode">CELL</span><span>analysis.ipynb</span></div></section>`;
+  const th = (t, w, r) => `<th style="text-align:${r ? 'right' : 'left'}; width:${w}; font:600 10.5px var(--frame); letter-spacing:.08em; text-transform:uppercase; color:var(--label); padding:0 10px 6px">${t}</th>`;
+  layout('1fr', page('vars', 'variables', 'VARIABLES', `
+    ${field('', 'filter by name or type…', '8 variables')}
+    <div class="split" style="align-content:start"><table style="border-collapse:separate; border-spacing:0; margin:12px 6px; font:12px var(--code); width:calc(100% - 12px)">
+      <thead><tr>${th('name', '16%')}${th('type', '22%')}${th('size', '12%', 1)}${th('value', 'auto')}</tr></thead>
+      <tbody>${V.map((r, i) => `<tr style="height:28px; ${i === 0 ? 'background:var(--select)' : ''}">${r.map((c, j) => `<td style="padding:0 10px; ${j === 0 && i === 0 ? 'box-shadow:inset 2px 0 var(--primary); border-radius:6px 0 0 6px;' : ''} ${j === 3 && i === 0 ? 'border-radius:0 6px 6px 0;' : ''} ${j === 2 ? 'text-align:right;' : ''} color:${j === 1 ? 'var(--tertiary)' : j === 3 || j === 2 ? 'var(--muted)' : 'var(--fg)'}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:260px">${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`,
+    `<span>kernel python3 (.venv)</span>`));
+};
+
+S.menu = () => {
+  layout('1fr', editor(false));
+  document.getElementById('side').innerHTML = sidebar({ hl: 'orbits.py' });
+  const items = [['open', 'open'], ['dup', 'open in a split'], ['plus', 'open in a new workspace'], '-', ['pencil', 'rename…'], ['move', 'move…'], ['dup', 'duplicate'], '-',
+    ['copy', 'copy path'], ['copy', 'copy relative path'], ['term', 'terminal here'], ['ext', 'show in file manager'], '-', ['trash', 'delete (to trash)', 1]];
+  const py = [['.venv', 'python 3.13.1', 1], ['python3', 'python 3.13.1'], ['/usr/bin/python3.11', 'python 3.11.9'], '-', ['automatic (the nearest virtualenv)'], ['install Jupyter here'], ['install a package…']];
+  document.getElementById('over').innerHTML = `
+  <div class="pop menu" role="menu" style="left:150px; top:300px">${items.map((it, i) => it === '-' ? '<div class="sep"></div>' : `<div class="row ${i === 0 ? 'sel' : ''} ${it[2] ? 'danger' : ''}" role="menuitem"><span class="${it[2] ? '' : 'mut'}">${ic(it[0])}</span><span>${it[1]}</span></div>`).join('')}</div>
+  <div class="pop menu" role="menu" style="left:900px; top:560px; width:300px">
+    <div class="gh" style="padding:6px 8px 4px">python for ~/code/stargazer</div>
+    ${py.map((it, i) => it === '-' ? '<div class="sep"></div>' : `<div class="row ${i === 0 ? 'sel' : ''}" role="menuitemradio" aria-checked="${!!it[2]}">${it.length > 1 ? `<span class="dot">${it[2] ? '<i></i>' : ''}</span>` : '<span class="dot"></span>'}<span class="${it.length > 1 ? 'code' : ''}" style="${it.length > 1 ? 'font-size:12px' : ''}">${it[0]}</span>${it[1] ? `<span class="end">${it[1]}</span>` : ''}</div>`).join('')}
+  </div>
+  <div style="position:absolute; left:1085px; top:869px; font:11px var(--code); color:var(--fg); background:var(--select); padding:2px 8px; border-radius:4px">.venv 3.13</div>`;
+  document.querySelector('.pfoot .r').insertAdjacentHTML('afterbegin', '<span style="visibility:hidden">.venv 3.13</span>');
+};
+
+S.themes = () => {
+  layout('1fr 1fr', editor(false) + editor(false).replace('orbits.py', 'README.md'));
+  document.getElementById('side').innerHTML = sidebar({ themes: true });
+  const T = [['bbs', ['#1b1a17', '#e1d4b8', '#d08b5b', '#8fa36c', '#6f8faf']], ['rex', ['#101113', '#d6d6d6', '#7aa2f7', '#9ece6a', '#bb9af7']],
+    ['kanagawa-dragon', ['#0d0c0c', '#c5c9c5', '#8a9a7b', '#8ba4b0', '#a292a3']], ['everforest', ['#2d353b', '#d3c6aa', '#a7c080', '#7fbbb3', '#d699b6']],
+    ['gruvbox', ['#282828', '#ebdbb2', '#fabd2f', '#83a598', '#fb4934']], ['catppuccin', ['#1e1e2e', '#cdd6f4', '#cba6f7', '#89b4fa', '#f38ba8']],
+    ['omarchy/solitude', ['#141414', '#bdbdbd', '#a3be8c', '#81a1c1', '#b48ead']], ['nord', ['#2e3440', '#eceff4', '#88c0d0', '#a3be8c', '#b48ead']]];
+  const sel = 2;
+  document.getElementById('over').innerHTML = `<div class="scrim"></div>
+  <div style="position:absolute; left:0; right:0; bottom:44px; display:flex; justify-content:center; align-items:flex-end; gap:14px">
+    ${T.map(([n, c], i) => `<div style="display:flex; flex-direction:column; align-items:center; gap:8px; ${i === sel ? '' : 'opacity:.8'}">
+      <div style="display:flex; border-radius:8px; overflow:hidden; width:${i === sel ? 170 : 96}px; height:${i === sel ? 104 : 60}px; ${i === sel ? 'box-shadow:0 0 0 2px var(--bg), 0 0 0 4px var(--primary)' : 'outline:1px solid #ffffff22'}">${c.map(x => `<i style="flex:1; background:${x}"></i>`).join('')}</div>
+      <span style="font:${i === sel ? '600 13px' : '12px'} var(--frame); color:${i === sel ? 'var(--fg)' : 'var(--muted)'}">${n}</span></div>`).join('')}
+  </div>
+  <div style="position:absolute; left:0; right:0; bottom:14px; text-align:center; font:11px var(--code); color:var(--muted)">←/→ preview · Enter keep · Esc back to omarchy/solitude</div>`;
+};
+
+S.unsaved = () => {
+  layout('1fr 1fr', editor(false) + editor(false).replace('orbits.py', 'README.md'));
+  const W = [['1 stargazer', [['py', 'orbits.py', '', 12, 3], ['md', 'README.md', '', 4, 0], ['py', 'test_orbits.py', 'tests/', 8, 1]]], ['2 vvim', [['rs', 'main.rs', 'crates/vvim/src/', 1, 1]]]];
+  document.getElementById('over').innerHTML = `<div class="scrim"></div>
+  <div class="pop" role="alertdialog" aria-labelledby="uh" style="left:50%; top:50%; transform:translate(-50%,-50%); width:520px; padding:20px 20px 16px">
+    <h2 id="uh" style="font:600 15px var(--frame)">4 files have unsaved changes</h2>
+    <p class="mut" style="margin-top:4px; font-size:12.5px">Quitting closes them. Save them first, or discard the changes.</p>
+    <div style="margin-top:14px; border-top:1px solid var(--line); padding-top:6px">${W.map(([w, fs]) => `<div class="gh" style="margin:10px 0 2px; padding:0">workspace ${w}</div>
+      ${fs.map(([e, n, p, a, r]) => `<div class="row" style="padding-left:0">${fb(e)}<span>${n}</span><span class="p">${p}</span><span class="end"><span class="ok">+${a}</span>  <span class="err">−${r}</span></span></div>`).join('')}`).join('')}</div>
+    <div style="display:flex; gap:8px; margin-top:18px; border-top:1px solid var(--line); padding-top:14px">
+      <span class="btn danger">${ic('trash')} discard &amp; quit <span class="key">n</span></span>
+      <span class="btn" style="margin-left:auto">cancel <span class="key">c</span></span>
+      <span class="btn primary" style="box-shadow:0 0 0 2px var(--raised), 0 0 0 3px var(--focus)">${ic('save')} save all &amp; quit <span class="key">y</span></span>
+    </div>
+  </div>`;
+};
+
+S.rebind = () => {
+  const rows = [['terminal', 'Alt+Enter'], ['split below', 'Alt+S', 1], ['split right', 'none'], ['close tile', 'Alt+W'], ['maximize', 'Alt+M'], ['next layout', 'Alt+Shift+V'], ['move left', 'Alt+Ctrl+Shift+←']];
+  const cats = [['look', [['palette', 'appearance', 'secondary'], ['palette', 'bars', 'secondary']]], ['work', [['file', 'editor', 'tertiary'], ['vsplit', 'layout', 'tertiary'], ['folder', 'tree', 'tertiary'], ['keys', 'keybinds', 'tertiary', 1]]], ['system', [['plus', 'plugins', 'orange'], ['ext', 'share', 'orange']]]];
+  layout('1fr', page('gear', 'settings', 'SETTINGS', `
+    <div style="display:grid; grid-template-columns:200px 1fr; flex:1; min-height:0">
+      <nav style="padding:12px 8px; border-right:1px solid var(--line)">${field('', 'search settings', '', false).replace('<span class="caret"></span>', '')}
+        ${cats.map(([g, it]) => `<div class="gh" style="margin:16px 0 4px">${g}</div>${it.map(([icn, n, c, s]) => `<div class="row ${s ? 'sel' : ''}"><span style="width:20px;height:20px;border-radius:5px;display:grid;place-items:center;background:color-mix(in srgb, var(--${c}) 22%, transparent);color:var(--${c})">${ic(icn)}</span>${n}</div>`).join('')}`).join('')}</nav>
+      <div style="padding:16px 18px; position:relative">
+        <div class="gh" style="padding:0">tiles</div>
+        ${rows.map(([a, k, s]) => `<div style="display:grid; grid-template-columns:200px auto; align-items:center; height:34px; ${s ? 'background:var(--select); margin:0 -10px; padding:0 10px; border-radius:6px 6px 0 0; font-weight:600' : ''}"><span>${a}</span><span class="code" style="font-size:12px; ${s ? 'color:var(--muted); font-weight:400' : ''}">${s ? 'now ' + k : k}</span></div>${s ? `
+        <div role="group" aria-label="new keys for split below" style="background:var(--select); margin:0 -10px 6px; padding:4px 10px 12px 210px; border-radius:0 0 6px 6px">
+          <div class="field focus" style="margin:0; height:40px; width:260px; justify-content:center"><span class="code" style="font-size:14px; font-weight:600">Alt+Shift+V</span></div>
+          <p class="warn" style="font-size:12px; margin-top:8px; max-width:340px">▲ Alt+Shift+V is on “next layout”: it moves here, and “next layout” is left without keys.</p>
+          <div style="display:flex; gap:8px; margin-top:12px"><span class="btn primary">done <span class="key">Enter</span></span><span class="btn">cancel <span class="key">Esc</span></span></div>
+        </div>` : ''}`).join('')}
+      </div>
+    </div>`, `<span>~/.config/vvim/vvim.lua</span>`));
+};
+
+const s = new URLSearchParams(location.search).get('s') || 'files';
+document.getElementById('side').innerHTML = sidebar();
+S[s]();
+</script>
+</body>
+</html>

@@ -27,6 +27,11 @@ pub fn see_through() -> bool {
     OPACITY.get() < 1.0
 }
 
+/// Whether `share` is what the backgrounds are drawn with now.
+pub fn transparency_is(share: f64) -> bool {
+    (OPACITY.get() - (1.0 - share.clamp(0.0, 0.9))).abs() < 1e-9
+}
+
 /// Background `c` as the source, replacing what is under it: backgrounds drawn over each
 /// other (window, tile, bar) then stay one see-through layer instead of adding up.
 fn back_source(cr: &Context, c: u32) {
@@ -401,6 +406,16 @@ fn colours(attr: &Attr, defaults: Colours) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn back_to_no_transparency_is_a_change() {
+        super::set_transparency(0.4);
+        assert!(super::transparency_is(0.4));
+        // A slider saved 0 before applying: the painter still draws 0.4, so 0 must apply.
+        assert!(!super::transparency_is(0.0));
+        super::set_transparency(0.0);
+        assert!(super::transparency_is(0.0) && !super::see_through());
+    }
+
     use super::*;
     use rmpv::Value;
     use pangocairo::prelude::FontMapExt;

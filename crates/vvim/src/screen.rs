@@ -199,7 +199,11 @@ impl Screen {
                 }
             }
             "grid_destroy" => {
-                self.grids.remove(&u(0));
+                let grid = u(0);
+                self.grids.remove(&grid);
+                self.viewports.remove(&grid);
+                self.floats.remove(&grid);
+                self.hidden.remove(&grid);
             }
             "grid_line" => self.grid_line(u(0), u(1) as usize, u(2) as usize, a.get(3)),
             "grid_scroll" => self.grid_scroll(u(0), u(1) as usize, u(2) as usize, u(3) as usize, u(4) as usize, i(5)),

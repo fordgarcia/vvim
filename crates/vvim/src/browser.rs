@@ -70,6 +70,8 @@ struct Lib {
     bf_current: unsafe extern "C" fn(Obj) -> Obj,
     go_to_item: unsafe extern "C" fn(Obj, Obj),
     editing_command: unsafe extern "C" fn(Obj, *const c_char),
+    load_html: unsafe extern "C" fn(Obj, *const c_char, *const c_char),
+    evaluate: unsafe extern "C" fn(Obj, *const c_char, isize, *const c_char, *const c_char, Ptr, Ready, Ptr),
 }
 
 /// GAsyncReadyCallback.
@@ -153,6 +155,8 @@ fn open_lib() -> Option<Lib> {
         bf_current: sym!("webkit_back_forward_list_get_current_item"),
         go_to_item: sym!("webkit_web_view_go_to_back_forward_list_item"),
         editing_command: sym!("webkit_web_view_execute_editing_command"),
+        load_html: sym!("webkit_web_view_load_html"),
+        evaluate: sym!("webkit_web_view_evaluate_javascript"),
     })
 }
 
@@ -1113,6 +1117,39 @@ impl Browser {
             let list: Vec<&str> = self.tabs.iter().map(|t| t.uri.as_str()).filter(|u| !u.is_empty()).collect();
             let _ = crate::save_file(&self.tabs_file, list.join("\n"));
         }
+    }
+}
+
+/// A view for previews (Markdown, HTML): no cookies or storage kept, the browser's page
+/// settings, and scripts on (the page is the user's own file; previews scroll with them).
+pub fn preview_view(s: &Settings) -> Option<gtk4::Widget> {
+    let lib = lib()?;
+    let raw = unsafe { (lib.session_ephemeral)() };
+    if raw.is_null() {
+        return None;
+    }
+    let session: glib::Object = unsafe { glib::Object::from_glib_full(raw) };
+    let ty: glib::Type = unsafe { from_glib((lib.view_type)()) };
+    let view = glib::Object::builder_with_type(ty).property("network-session", session).build();
+    configure(&view, s);
+    if let Some(raw) = Some(unsafe { (lib.view_settings)(ptr(&view)) }).filter(|p| !p.is_null()) {
+        let ws: glib::Object = unsafe { glib::Object::from_glib_none(raw) };
+        set(&ws, "enable-javascript", true);
+    }
+    view.downcast::<gtk4::Widget>().ok()
+}
+
+/// Shows `html` in `view`, its relative links and pictures read from `base` (a file:// URI).
+pub fn load_html(view: &gtk4::Widget, html: &str, base: &str) {
+    if let Some(lib) = lib() {
+        unsafe { (lib.load_html)(ptr(view), c(html).as_ptr(), c(base).as_ptr()) };
+    }
+}
+
+/// Runs `script` in `view`'s page, its result unused.
+pub fn run_script(view: &gtk4::Widget, script: &str) {
+    if let Some(lib) = lib() {
+        unsafe { (lib.evaluate)(ptr(view), c(script).as_ptr(), -1, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), None, std::ptr::null_mut()) };
     }
 }
 

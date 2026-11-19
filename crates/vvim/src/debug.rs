@@ -567,12 +567,20 @@ impl App {
         }
     }
 
-    /// Right of the tiles while the panel shows.
+    /// At the window's edge (`debug.side`) while the panel shows, between the bars.
     pub(crate) fn debug_area(&self) -> Option<Rect> {
         let (w, h) = self.size;
-        let top = self.top_h();
+        let (top, bottom) = (self.above(), h - self.below());
         let width = self.settings.num("debug.width").min(w / 2.0);
-        self.debug.shown.then(|| Rect { x: w - width, y: top, w: width, h: (h - top - self.status_h() - self.message_h()).max(0.0) })
+        let side = Rect { x: 0.0, y: top, w: width, h: (bottom - top).max(0.0) };
+        self.debug.shown.then(|| match self.settings.text("debug.side") {
+            "left" => side,
+            "bottom" => {
+                let tall = self.settings.num("debug.height").min(side.h / 2.0);
+                Rect { x: 0.0, y: bottom - tall, w, h: tall }
+            }
+            _ => Rect { x: w - width, ..side },
+        })
     }
 }
 
@@ -590,7 +598,12 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
     cr.clip();
     back_all(cr, s.color("colors.popup_bg"));
     rgb(cr, s.color("colors.box"));
-    cr.rectangle(r.x, r.y, 1.0, r.h);
+    // The 1px line on the side facing the tiles.
+    match s.text("debug.side") {
+        "left" => cr.rectangle(r.x + r.w - 1.0, r.y, 1.0, r.h),
+        "bottom" => cr.rectangle(r.x, r.y, r.w, 1.0),
+        _ => cr.rectangle(r.x, r.y, 1.0, r.h),
+    }
     let _ = cr.fill();
 
     let mut y = r.y + 10.0;
@@ -606,11 +619,22 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
 
     let keys_h = row * 2.0 + 8.0;
     let room = (r.y + r.h - keys_h - y).max(0.0);
-    let stack_h = ((d.frames.len().max(1) as f64) * row + 24.0).min(room * 0.3);
-    let output_h = room * 0.3;
-    let vars_h = (room - stack_h - output_h - 32.0).max(row + 24.0);
+    // A column at the side; under the tiles (wide, short) the boxes sit side by side.
+    let (stack, vars, out) = if s.text("debug.side") == "bottom" {
+        let gap = 16.0;
+        let unit = (inner - 2.0 * gap) / 10.0;
+        let stack = Rect { x: r.x + pad, y, w: 3.0 * unit, h: room - 8.0 };
+        let vars = Rect { x: stack.x + stack.w + gap, w: 4.0 * unit, ..stack };
+        (stack, vars, Rect { x: vars.x + vars.w + gap, w: 3.0 * unit, ..stack })
+    } else {
+        let stack_h = ((d.frames.len().max(1) as f64) * row + 24.0).min(room * 0.3);
+        let output_h = room * 0.3;
+        let vars_h = (room - stack_h - output_h - 32.0).max(row + 24.0);
+        let stack = Rect { x: r.x + pad, y, w: inner, h: stack_h };
+        let vars = Rect { y: y + stack_h + 16.0, h: vars_h, ..stack };
+        (stack, vars, Rect { y: vars.y + vars_h + 16.0, h: output_h, ..stack })
+    };
 
-    let stack = Rect { x: r.x + pad, y, w: inner, h: stack_h };
     crate::popup::boxed(cr, s, stack, "call stack", (!d.frames.is_empty()).then(|| d.frames.len().to_string()).as_deref());
     let fit = ((stack.h - 20.0) / row).max(0.0) as usize;
     let top = d.frames_top.min(d.frames.len().saturating_sub(fit));
@@ -623,9 +647,7 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
         crate::popup::clipped(cr, &layout, &f, &format!("{}  ·  {file}:{}", fr.name, fr.line), s.color("colors.fg"), rr.x + 10.0, (rr.y, rr.h), rr.w - 20.0);
         hits.push((rr, Hit::Frame(i)));
     }
-    y += stack_h + 16.0;
 
-    let vars = Rect { x: r.x + pad, y, w: inner, h: vars_h };
     crate::popup::boxed(cr, s, vars, "variables", None);
     let fit = ((vars.h - 20.0) / row).max(0.0) as usize;
     let top = d.vars_top.min(d.vars.len().saturating_sub(fit));
@@ -648,9 +670,7 @@ pub fn draw(cr: &Context, s: &Settings, d: &Debug, r: Rect) -> Vec<(Rect, Hit)> 
         }
         hits.push((rr, Hit::Var(i)));
     }
-    y += vars_h + 16.0;
 
-    let out = Rect { x: r.x + pad, y, w: inner, h: output_h };
     crate::popup::boxed(cr, s, out, "output", None);
     let fit = ((out.h - 20.0) / row).max(0.0) as usize;
     let lines: Vec<&str> = d.output.lines().collect();

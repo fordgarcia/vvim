@@ -4,7 +4,7 @@
 #   cd packaging/arch && makepkg -si
 
 pkgname=vvim
-pkgver=0.8.0alpha47
+pkgver=0.8.0alpha63
 pkgrel=1
 pkgdesc="Versatile vim: Neovim in a tiling, riceable window"
 arch=('x86_64' 'aarch64')
@@ -58,4 +58,6 @@ package() {
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 crates/vvim/data/codicon.ttf "$pkgdir/usr/share/fonts/vvim/codicon.ttf"
+  install -Dm644 crates/vvim/data/codicon.LICENSE "$pkgdir/usr/share/licenses/$pkgname/codicons-CC-BY-4.0"
 }

@@ -8,9 +8,11 @@ mod blocklist;
 mod audio;
 mod browser;
 mod chrome;
+mod contents;
 mod debug;
 mod keys;
 mod pdf;
+mod preview;
 mod popup;
 mod pytest;
 mod testing;
@@ -79,6 +81,13 @@ struct WinInfo {
     lsp: String,
     /// A notebook's kernel, its state, cell n of m, and whether CELL mode is on.
     nb: Option<Notebook>,
+    /// A Markdown file's headings: buffer row (0-based), level, text (the contents panel).
+    outline: Vec<(u64, u8, String)>,
+    /// The cursor's row (0-based) in a Markdown file or notebook: the heading being read.
+    row: u64,
+    /// Wrap off and a line wider than the tile: the widest line, the first column shown and
+    /// the gutter, in cells (the horizontal scrollbar).
+    hbar: Option<(f64, f64, f64)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -101,7 +110,7 @@ struct Plot {
 }
 
 /// Before the first report: nothing known about the window.
-static NO_WIN: WinInfo = WinInfo { name: String::new(), modified: false, filetype: String::new(), buftype: String::new(), empty: false, branch: None, git: None, errors: 0, warnings: 0, lsp: String::new(), nb: None };
+static NO_WIN: WinInfo = WinInfo { name: String::new(), modified: false, filetype: String::new(), buftype: String::new(), empty: false, branch: None, git: None, errors: 0, warnings: 0, lsp: String::new(), nb: None, outline: Vec::new(), row: 0, hbar: None };
 
 /// One workspace = one Neovim tabpage, with its own tile layout.
 /// vrex (design 002 §11.2): a popup as a tile. `origin` is the window to go back to
@@ -151,6 +160,15 @@ fn page_kind(p: &popup::Popup) -> Option<&'static str> {
     }
 }
 
+/// A page's title before its popup has drawn one: the title its header shows.
+fn page_title(kind: &str) -> &str {
+    match kind {
+        "files" => "find file",
+        "folder" => "change folder",
+        k => k,
+    }
+}
+
 struct Workspace {
     /// Tabpage handle number; 0 until the first report names the start-up tabpage.
     tab: i64,
@@ -191,6 +209,8 @@ struct App {
     /// Size last asked of each window grid, so relayouts only send changes.
     asked: HashMap<u64, (usize, usize)>,
     window: gtk4::ApplicationWindow,
+    /// The top bar holds the window's buttons and the desktop's title bar is hidden.
+    merged: bool,
     area: gtk4::DrawingArea,
     visualizer: std::rc::Rc<audio::Visualizer>,
     /// The window in logical px: the widget's size over the zoom (`ui.scale`).
@@ -207,6 +227,15 @@ struct App {
     plots: HashMap<i64, (f64, Vec<Plot>)>,
     /// PDF windows' pages (`pdf.rs`).
     pdfs: pdf::Pdfs,
+    /// Open contents panels (Alt+Shift+O), per Neovim window handle.
+    contents: HashMap<i64, contents::Panel>,
+    /// PDF headings per file, read on a thread; `None` while being read.
+    /// shortcut: read once per session, so a PDF rewritten on disk keeps its old headings until VVIM restarts.
+    pdf_outlines: HashMap<String, Option<Vec<contents::Heading>>>,
+    /// Where each panel's list was drawn this frame, for the wheel.
+    contents_drawn: Vec<(i64, Rect)>,
+    /// Horizontal scrollbars drawn this frame: window, track, widest line, columns shown, first column.
+    hbars: Vec<(i64, Rect, f64, f64, f64)>,
     pngs: HashMap<String, Option<gtk4::cairo::ImageSurface>>,
     /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
     cell_sent: (f64, f64),
@@ -234,6 +263,8 @@ struct App {
     styles_sent: Option<[bool; 3]>,
     /// A VVIM message (config errors, failed commands) shown on the message line.
     notice: Option<String>,
+    /// An action link at the end of the notice it was made for (design 003): (that notice, label).
+    notice_link: Option<(String, &'static str)>,
     /// Clickable parts of the chrome, from the last draw.
     hits: Vec<(Rect, chrome::Hit)>,
     cursor_on: bool,
@@ -241,6 +272,8 @@ struct App {
     /// When the open popup was shown: it fades in from then (`motion.popup_fade`).
     popup_at: Instant,
     pointer: (f64, f64),
+    /// The click target under the pointer, lit (`hover_target`).
+    hover: Option<Rect>,
     /// The mouse button held on a grid, for drags and the release.
     held: Option<(&'static str, u64)>,
     tile_drag: Option<TileDrag>,
@@ -253,6 +286,10 @@ struct App {
     last_message: RefCell<(String, Instant)>,
     /// The browser's tile: its Neovim window and `vvim://browser` buffer (one browser, in one workspace).
     browser_tile: Option<(i64, i64)>,
+    /// The Markdown / HTML preview's tile (`vvim://preview`, one at a time) and its page.
+    preview: Option<Preview>,
+    /// The overlay slot the preview's page is placed in.
+    preview_host: gtk4::Stack,
     /// Pointer shape last set (a resize arrow over a gap), so motion only changes it once.
     pointer_shape: Option<&'static str>,
     state_file: PathBuf,
@@ -282,6 +319,8 @@ struct App {
     pending_agent: Option<String>,
     /// The agent whose "end it?" menu is open (its window).
     agent_closing: Option<i64>,
+    /// The workspace (its number - 1) whose right-click menu is open.
+    workspace_menu: Option<usize>,
     /// The sidebar's item rows, in `tree.items`' order.
     item_targets: Vec<ItemTarget>,
     /// Alt+Shift+D: the folder popup adds its pick to the workspace.
@@ -309,6 +348,10 @@ enum TileDrag {
     Move { tile: TileId },
     /// The file tree's right edge: its width.
     Tree,
+    /// A settings slider held down: settings row `row`, its track `track`.
+    Slider { row: usize, track: Rect },
+    /// A horizontal scrollbar's thumb, held `grab` px right of its left end: `hbars[i]`'s data.
+    HBar { win: i64, track: Rect, width: f64, view: f64, grab: f64 },
 }
 
 /// A click target inside a popup.
@@ -333,10 +376,28 @@ thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
     /// Where the browser's pages go (the tiles' area), read while GTK lays the overlay out.
     static WEB_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 1, 1)) };
+    /// Where the preview's page goes.
+    static PREVIEW_RECT: std::cell::Cell<(i32, i32, i32, i32)> = const { std::cell::Cell::new((0, 0, 1, 1)) };
 }
 
+/// The preview tile: Neovim's window for it, the WebKit page over it, and what it
+/// shows (the HTML or Markdown body loaded last, so an unchanged text doesn't reload it).
+struct Preview {
+    win: i64,
+    view: gtk4::Widget,
+    shown: String,
+}
+
+/// Runs `f` on the app. A GTK handler that fires from inside another (a window property set
+/// in a click) finds it borrowed: it is skipped, since a panic there aborts VVIM and Neovim.
 fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
-    APP.with_borrow_mut(|a| a.as_mut().map(f))
+    APP.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut app) => app.as_mut().map(f),
+        Err(_) => {
+            eprintln!("vvim: a callback ran inside another and was skipped");
+            None
+        }
+    })
 }
 
 fn layout_kind(name: &str) -> LayoutKind {
@@ -505,6 +566,81 @@ impl App {
         if self.topbar_shown() { self.settings.num("topbar.height") } else { 0.0 }
     }
 
+    fn topbar_bottom(&self) -> bool {
+        self.settings.text("topbar.edge") == "bottom"
+    }
+
+    fn status_top(&self) -> bool {
+        self.settings.text("statusline.edge") == "top"
+    }
+
+    fn tree_right(&self) -> bool {
+        self.settings.text("tree.side") == "right"
+    }
+
+    /// The bars over the tiles, px: the top bar and the statusline when at the top edge.
+    fn above(&self) -> f64 {
+        (if self.topbar_bottom() { 0.0 } else { self.top_h() }) + if self.status_top() { self.status_h() } else { 0.0 }
+    }
+
+    /// Under the tiles, px: the message line (always the window's last row: Neovim's outer
+    /// grid ends there), then the statusline and the top bar when at the bottom edge.
+    fn below(&self) -> f64 {
+        self.message_h() + (if self.status_top() { 0.0 } else { self.status_h() }) + if self.topbar_bottom() { self.top_h() } else { 0.0 }
+    }
+
+    fn topbar_y(&self) -> f64 {
+        if self.topbar_bottom() { self.size.1 - self.below() } else { 0.0 }
+    }
+
+    /// The statusline's y, its visualizer room included.
+    fn status_y(&self) -> f64 {
+        match (self.status_top(), self.topbar_bottom()) {
+            (true, true) => 0.0,
+            (true, false) => self.top_h(),
+            (false, _) => self.size.1 - self.message_h() - self.status_h(),
+        }
+    }
+
+    /// The debug panel's room (left, right, bottom), px; it takes the window's edge, outside the tree.
+    fn debug_margins(&self) -> (f64, f64, f64) {
+        match (self.debug_area(), self.settings.text("debug.side")) {
+            (None, _) => (0.0, 0.0, 0.0),
+            (Some(r), "left") => (r.w, 0.0, 0.0),
+            (Some(r), "bottom") => (0.0, 0.0, r.h),
+            (Some(r), _) => (0.0, r.w, 0.0),
+        }
+    }
+
+    /// `topbar.window_controls`: the window's buttons in the top bar, if it shows. A tiling
+    /// window manager draws no title bar, so `auto` leaves it alone there.
+    fn wants_merged(&self) -> bool {
+        let on = match self.settings.text("topbar.window_controls") {
+            "on" => true,
+            "off" => false,
+            _ => !tiling_wm(),
+        };
+        on && self.topbar_shown()
+    }
+
+    /// Swaps the desktop's title bar for none (an empty GTK titlebar keeps the resize edges
+    /// and shadow) or back, when `wants_merged` changes.
+    fn sync_titlebar(&mut self) {
+        let merged = self.wants_merged();
+        if merged != self.merged {
+            self.merged = merged;
+            let empty = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            empty.add_css_class("vvim-no-titlebar");
+            self.window.set_titlebar(merged.then_some(&empty));
+        }
+    }
+
+    /// A press on the merged top bar's empty space: true when it is the window's to move.
+    fn bar_grabs(&self, x: f64, y: f64) -> bool {
+        let top = self.topbar_y();
+        self.merged && y >= top && y < top + self.top_h() && !self.popup_at(x, y) && chrome::hit_at(&self.hits, x, y).is_none()
+    }
+
     /// Browser mode always shows it (its search bar is there); leaving it, the setting rules again.
     fn topbar_shown(&self) -> bool {
         // vrex: browser mode's address is in its pane header instead.
@@ -528,19 +664,25 @@ impl App {
     fn sidebar_area(&self) -> Option<Rect> {
         let shown = self.vrex() && if self.browser.on { self.browser.tabs_shown } else { self.tree_open.unwrap_or(false) };
         let (pad, top) = (self.gap(), self.top_h());
-        shown.then(|| Rect { x: pad, y: top + pad, w: self.settings.num("tree.width").min(self.size.0 / 2.0), h: (self.size.1 - top - 2.0 * pad - self.message_h()).max(0.0) })
+        let (dl, dr, db) = self.debug_margins();
+        let w = self.settings.num("tree.width").min(self.size.0 / 2.0);
+        let x = if self.tree_right() { self.size.0 - dr - pad - w } else { dl + pad };
+        shown.then(|| Rect { x, y: top + pad, w, h: (self.size.1 - top - 2.0 * pad - self.message_h() - db).max(0.0) })
     }
 
     /// Left of the tiles: the tree panel and its 1px line; vrex: the sidebar's middle group.
     fn tree_area(&self) -> Option<Rect> {
         let (_, h) = self.size;
-        let top = self.top_h();
         if self.vrex() {
             let middle = self.sidebar_area().filter(|_| self.tree_shown()).map(|r| chrome::sidebar_middle(r, self.tab_names.len().max(1)));
             // A focused notebook's outline takes the lower part (`outline_area`).
             return middle.map(|r| if self.outline_area().is_some() { Rect { h: (r.h * 0.55).round(), ..r } } else { r });
         }
-        self.tree_shown().then(|| Rect { x: 0.0, y: top, w: self.settings.num("tree.width").min(self.size.0 / 2.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) })
+        let (top, bottom) = (self.above(), h - self.below());
+        let (dl, dr, db) = self.debug_margins();
+        let w = self.settings.num("tree.width").min(self.size.0 / 2.0);
+        let x = if self.tree_right() { self.size.0 - dr - w } else { dl };
+        self.tree_shown().then(|| Rect { x, y: top, w, h: (bottom - db - top).max(0.0) })
     }
 
     /// vrex, a notebook focused: its outline under the tree (design 002 §5.3).
@@ -553,15 +695,19 @@ impl App {
 
     fn tiles_area(&self) -> Rect {
         let (w, h) = self.size;
-        let top = self.top_h();
-        let right = self.debug_area().map_or(0.0, |r| r.w);
+        let (dl, dr, db) = self.debug_margins();
+        // The tree's (vrex: the sidebar's) room on its side.
+        let side = |room: f64| if self.tree_right() { (0.0, room) } else { (room, 0.0) };
         if self.vrex() {
-            let pad = self.gap();
-            let left = self.sidebar_area().map_or(pad, |r| r.x + r.w + pad);
-            return Rect { x: left, y: top + pad, w: (w - left - right - pad).max(0.0), h: (h - top - 2.0 * pad - self.message_h()).max(0.0) };
+            let (pad, top) = (self.gap(), self.top_h());
+            let (sl, sr) = side(self.sidebar_area().map_or(0.0, |r| r.w + pad));
+            let (left, right) = (dl + pad + sl, dr + pad + sr);
+            return Rect { x: left, y: top + pad, w: (w - left - right).max(0.0), h: (h - top - 2.0 * pad - self.message_h() - db).max(0.0) };
         }
-        let left = self.tree_area().map_or(0.0, |r| r.w + 1.0);
-        Rect { x: left, y: top, w: (w - left - right).max(0.0), h: (h - top - self.status_h() - self.message_h()).max(0.0) }
+        let (top, bottom) = (self.above(), h - self.below());
+        let (tl, tr) = side(self.tree_area().map_or(0.0, |r| r.w + 1.0));
+        let (left, right) = (dl + tl, dr + tr);
+        Rect { x: left, y: top, w: (w - left - right).max(0.0), h: (bottom - db - top).max(0.0) }
     }
 
     fn ws(&self) -> &Workspace {
@@ -646,7 +792,7 @@ impl App {
         for (grid, r) in self.rects() {
             let pad = self.pad_top() + self.toolbar_h(grid) + self.pad_bottom();
             let side = self.side_padding(grid);
-            let want = ((((r.w - 2.0 * side) / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
+            let want = ((((r.w - 2.0 * side - self.contents_w(grid, r.w)) / cw).floor() as usize).max(1), (((r.h - pad) / ch).floor() as usize).max(1));
             if self.asked.get(&grid) != Some(&want) {
                 self.asked.insert(grid, want);
                 // The window may close before this arrives ("Invalid window handle: N" in
@@ -710,12 +856,14 @@ impl App {
         if self.tree_open.is_none() {
             self.tree_open = Some(new.flag("tree.open"));
         }
-        if self.tree.show_hidden != new.flag("tree.show_hidden") {
+        if self.tree.show_hidden != new.flag("tree.show_hidden") || self.tree.flat != chrome::vrex(&new) {
             self.tree.show_hidden = new.flag("tree.show_hidden");
+            self.tree.flat = chrome::vrex(&new);
             self.tree.rebuild();
         }
         let see = new.num("window.transparency");
-        if see != self.settings.num("window.transparency") || see > 0.0 && !render::see_through() {
+        // Against what is drawn, not `self.settings`: a slider saves there before this runs.
+        if !render::transparency_is(see) {
             render::set_transparency(see);
             self.painter.forget();
             // GTK's own window background would show behind the see-through parts.
@@ -816,6 +964,9 @@ impl App {
                     relayout = true;
                 }
                 Change::Gone(grid) => {
+                    let wins = &self.screen.wins;
+                    self.pdfs.keep(|win| wins.values().any(|v| screen::handle_number(v) == Some(win)));
+                    self.contents.retain(|win, _| wins.values().any(|v| screen::handle_number(v) == Some(*win)));
                     if let Some((tab, id)) = self.grid_tile.remove(&grid)
                         && let Some(ws) = self.workspaces.iter_mut().find(|w| w.tab == tab)
                     {
@@ -891,7 +1042,7 @@ impl App {
             let git = branch.as_ref().map(|_| (n(w, "added"), n(w, "changed"), n(w, "removed")));
             self.wins.insert(
                 num(field(w, "win")),
-                WinInfo { name: text(w, "name"), modified: flag("modified"), filetype: text(w, "filetype"), buftype: text(w, "buftype"), empty: flag("empty"), branch, git, errors: n(w, "errors"), warnings: n(w, "warnings"), lsp: text(w, "lsp"), nb: field(w, "nb").filter(|v| v.is_map()).map(|v| Notebook { outline: field(v, "outline").and_then(Value::as_array).map_or(Vec::new(), |o| o.iter().filter_map(|h| { let h = h.as_array()?; Some((h.first()?.as_u64()?, h.get(1)?.as_str()?.to_string())) }).collect()), kernel: text(v, "kernel"), state: text(v, "state"), cell: n(v, "cell"), cells: n(v, "cells"), cell_mode: field(v, "cell_mode").and_then(Value::as_bool).unwrap_or(false) }) },
+                WinInfo { name: text(w, "name"), modified: flag("modified"), filetype: text(w, "filetype"), buftype: text(w, "buftype"), empty: flag("empty"), branch, git, errors: n(w, "errors"), warnings: n(w, "warnings"), lsp: text(w, "lsp"), nb: field(w, "nb").filter(|v| v.is_map()).map(|v| Notebook { outline: field(v, "outline").and_then(Value::as_array).map_or(Vec::new(), |o| o.iter().filter_map(|h| { let h = h.as_array()?; Some((h.first()?.as_u64()?, h.get(1)?.as_str()?.to_string())) }).collect()), kernel: text(v, "kernel"), state: text(v, "state"), cell: n(v, "cell"), cells: n(v, "cells"), cell_mode: field(v, "cell_mode").and_then(Value::as_bool).unwrap_or(false) }), outline: field(w, "outline").and_then(Value::as_array).map_or(Vec::new(), |o| o.iter().filter_map(|h| { let h = h.as_array()?; Some((h.first()?.as_u64()?, h.get(1)?.as_u64()?.min(6) as u8, h.get(2)?.as_str()?.to_string())) }).collect()), row: n(w, "row"), hbar: field(w, "hbar").filter(|v| v.is_map()).map(|v| (n(v, "width") as f64, n(v, "left") as f64, n(v, "textoff") as f64)) },
             );
         }
         self.nofolder = field(s, "nofolder").and_then(Value::as_bool).unwrap_or(false);
@@ -1009,6 +1160,10 @@ impl App {
                     self.area.queue_draw();
                 }
             }
+            "preview" => {
+                let id = |i: usize| data.get(i).and_then(|v| screen::handle_number(v).or_else(|| v.as_i64())).unwrap_or(0);
+                self.preview_show(id(0), data.get(1));
+            }
             "images" => {
                 let win = data.first().and_then(screen::handle_number).unwrap_or(0);
                 let textoff = data.get(1).and_then(Value::as_f64).or_else(|| data.get(1).and_then(Value::as_i64).map(|n| n as f64)).unwrap_or(0.0);
@@ -1052,6 +1207,11 @@ impl App {
                         Some((k.first()?.as_str()?.to_string(), k.get(1)?.as_str()?.to_string(), k.get(2).and_then(Value::as_bool) == Some(true)))
                     })
                     .collect();
+                if kernels.is_empty() {
+                    self.notice = Some("no Jupyter kernels for this notebook's Python: pip install ipykernel".into());
+                    self.area.queue_draw();
+                    return;
+                }
                 let items = kernels.iter().map(|(name, display, on)| (format!("{}{display} · {name}", if *on { "● " } else { "   " }), "kernel", false)).collect();
                 self.kernel_shown = Some((buf, kernels.into_iter().map(|k| k.0).collect()));
                 let r = self.tiles_area();
@@ -1213,7 +1373,24 @@ impl App {
                         });
                     });
                 }
-                self.show(popup::Popup::Files(popup::Files::new(&root, git).with_folders(&self.tree.extra)));
+                let (walk_root, folders) = (root.clone(), self.tree.extra.clone());
+                std::thread::spawn(move || {
+                    let all = popup::files_of(&walk_root, &folders);
+                    glib::idle_add_once(move || {
+                        with(|a| {
+                            // It may be parked by now (vrex: another page opened meanwhile).
+                            let waiting = a.popup.iter_mut().chain(a.parked.iter_mut().map(|(_, p)| p)).find_map(|p| match p {
+                                popup::Popup::Files(f) if f.root == walk_root && f.loading => Some(f),
+                                _ => None,
+                            });
+                            if let Some(f) = waiting {
+                                f.walked(all);
+                                a.area.queue_draw();
+                            }
+                        });
+                    });
+                });
+                self.show(popup::Popup::Files(popup::Files::new(&root, git)));
                 self.area.queue_draw();
             }
             "folder" => {
@@ -1336,9 +1513,14 @@ impl App {
                 self.area.queue_draw();
             }
             "keys" => {
-                self.show(popup::Popup::Keys(popup::Keys::new(&self.settings)));
+                let mut keys = popup::Keys::new(&self.settings);
+                keys.file = popup::short_path(&self.vvim_lua);
+                self.show(popup::Popup::Keys(keys));
                 self.area.queue_draw();
             }
+            // Alt+R on a Markdown or HTML file (or its preview) shows or closes its preview.
+            "run" | "preview" if !matches!(self.popup, Some(popup::Popup::Run(_))) && self.preview_wanted() => self.toggle_preview(),
+            "preview" => {}
             "run" => match self.popup.take() {
                 // Alt+R on a finished run runs it again; while it runs, it shows it.
                 Some(popup::Popup::Run(r)) if r.exit.is_none() => self.popup = Some(popup::Popup::Run(r)),
@@ -1356,6 +1538,7 @@ impl App {
                 self.browser.tabs_shown = !self.browser.tabs_shown;
                 self.relayout();
             }
+            "contents" => self.toggle_contents(),
             "toggle_tree" => {
                 // Alt+B: hidden → shown and focused; shown, tiles focused → focus it; focused → hide.
                 // A workspace without a folder has no tree to show: pick its folder first.
@@ -1388,7 +1571,9 @@ impl App {
                 };
                 let mut page = page;
                 page.folder = self.tree.root.clone();
-                self.show(popup::Popup::Settings(page));
+                let dir = self.vvim_lua.with_file_name("themes");
+                page.strips = page.themes.iter().map(|n| themes::load(n, &dir).map(|r| themes::strip(&r)).unwrap_or_default()).collect();
+                self.show(popup::Popup::Settings(Box::new(page)));
                 self.area.queue_draw();
             }
             "browser" => self.toggle_browser(),
@@ -1611,6 +1796,69 @@ impl App {
         }
     }
 
+    /// The focused tile shows a Markdown or HTML file, or the preview.
+    fn preview_wanted(&self) -> bool {
+        let focused = self.focused_grid().and_then(|g| self.win_info(g));
+        focused.is_some_and(|i| preview::kind_of(&i.name).is_some() && i.buftype.is_empty()) || self.preview.as_ref().is_some_and(|p| self.focused_win() == Some(p.win))
+    }
+
+    /// Opens the focused file's preview beside it, or closes it (Neovim keeps it following the
+    /// file, `vvim.lua` `preview_toggle`). Needs WebKit, as the browser does.
+    fn toggle_preview(&mut self) {
+        if !browser::available() {
+            let how = if self.settings.flag("plugins.browser") { "Alt+W installs it" } else { "turn the browser on in Settings › plugins › browser" };
+            self.notice = Some(format!("the preview needs WebKitGTK: {how}"));
+            self.area.queue_draw();
+            return;
+        }
+        self.lua("require('vvim').preview_toggle()", vec![]);
+    }
+
+    /// Neovim's news of the preview: tile `win` (0: closed), showing `what`
+    /// ({ path, kind, text, line }); an unchanged text only scrolls a Markdown page.
+    fn preview_show(&mut self, win: i64, what: Option<&Value>) {
+        if win == 0 {
+            if let Some(p) = self.preview.take() {
+                self.preview_host.remove(&p.view);
+                self.area.grab_focus();
+            }
+            self.place_pages();
+            return;
+        }
+        if self.preview.as_ref().is_none_or(|p| p.win != win) {
+            if let Some(p) = self.preview.take() {
+                self.preview_host.remove(&p.view);
+            }
+            let Some(view) = browser::preview_view(&self.settings) else { return };
+            self.preview_host.add_child(&view);
+            self.preview = Some(Preview { win, view, shown: String::new() });
+        }
+        let Some(what) = what else { return };
+        let text = |k: &str| field(what, k).and_then(Value::as_str).unwrap_or("").to_string();
+        let (path, line) = (text("path"), field(what, "line").and_then(Value::as_u64).unwrap_or(1));
+        let markdown = text("kind") == "markdown";
+        // Compared without the page around it, which holds the cursor's line: a move only scrolls.
+        let body = if markdown { preview::markdown_body(&text("text")) } else { text("text") };
+        let s = &self.settings;
+        let colours = (self.screen.bg, s.color("colors.fg"), s.color("colors.name_tag"), s.color("colors.focus"), s.color("colors.select"));
+        let Some(p) = self.preview.as_mut() else { return };
+        if p.shown == body {
+            browser::run_script(&p.view, &preview::scroll_script(line));
+        } else {
+            let base = format!("file://{}/", Path::new(&path).parent().map_or_else(String::new, |d| d.display().to_string()));
+            browser::load_html(&p.view, &if markdown { preview::markdown_page(&body, colours, line) } else { body.clone() }, &base);
+            p.shown = body;
+        }
+        self.place_pages();
+    }
+
+    /// Where the preview's page goes: its tile's body (vrex: under the header, over the footer).
+    fn preview_area(&self) -> Option<Rect> {
+        let (_, r) = self.win_tile(self.preview.as_ref()?.win)?;
+        let top = self.title_h();
+        Some(Rect { x: r.x + 1.0, y: r.y + top, w: (r.w - 2.0).max(0.0), h: (r.h - top - self.pad_bottom() - self.row_h()).max(0.0) })
+    }
+
     /// Browser mode (its keys, address and tabs) is on while its tile has the focus.
     fn sync_browser(&mut self) {
         let focused = self.browser_grid().is_some_and(|(g, _)| Some(g) == self.focused_grid());
@@ -1654,7 +1902,7 @@ impl App {
             return Some((0.0, self.outer_top() + row as f64 * ch));
         }
         if let Some(r) = rects.get(&grid) {
-            return Some((r.x + self.side_padding(grid), r.y + self.pad_top() + self.toolbar_h(grid)));
+            return Some((r.x + self.side_padding(grid) + self.contents_w(grid, r.w), r.y + self.pad_top() + self.toolbar_h(grid)));
         }
         let f = self.screen.floats.get(&grid)?;
         let (ax, ay) = self.origin(f.anchor_grid, rects)?;
@@ -1667,6 +1915,172 @@ impl App {
             y -= g.h as f64 * ch;
         }
         Some((x, y))
+    }
+
+    /// What kind of document grid `grid` shows, for the contents panel: `pdf`, `markdown`, `notebook`.
+    fn document(&self, grid: u64) -> Option<&'static str> {
+        let info = self.win_info(grid)?;
+        if info.filetype == "pdf" && self.settings.flag("pdf.render") {
+            Some("pdf")
+        } else if info.nb.is_some() {
+            Some("notebook")
+        } else if info.filetype == "markdown" {
+            Some("markdown")
+        } else {
+            None
+        }
+    }
+
+    /// The contents panel's width in a tile `w` px wide; 0 when it is closed.
+    fn contents_w(&self, grid: u64, w: f64) -> f64 {
+        let open = self.screen.wins.get(&grid).and_then(screen::handle_number).is_some_and(|win| self.contents.contains_key(&win));
+        if open && self.document(grid).is_some() { self.settings.num("contents.width").min((w * 0.45).round()) } else { 0.0 }
+    }
+
+    /// Alt+Shift+O: the focused document's contents panel, open or closed.
+    fn toggle_contents(&mut self) {
+        let Some(grid) = self.focused_grid() else { return };
+        let (Some(kind), Some(win)) = (self.document(grid), self.screen.wins.get(&grid).and_then(screen::handle_number)) else {
+            self.notice = Some("contents: open a PDF, a Markdown file or a notebook first".into());
+            self.area.queue_draw();
+            return;
+        };
+        if self.contents.remove(&win).is_none() {
+            self.contents.insert(win, contents::Panel::default());
+            if kind == "pdf" {
+                self.read_pdf_outline(win);
+            }
+        }
+        self.asked.remove(&grid);
+        self.relayout();
+    }
+
+    /// Reads window `win`'s PDF's headings on a thread, once per file.
+    fn read_pdf_outline(&mut self, win: i64) {
+        let Some(path) = self.pdfs.views.get(&win).map(|v| v.path.clone()) else { return };
+        if self.pdf_outlines.contains_key(&path) {
+            return;
+        }
+        self.pdf_outlines.insert(path.clone(), None);
+        std::thread::spawn(move || {
+            let found = pdf::outline(&path);
+            // Plain data (strings and numbers): safe to hand to the main loop.
+            let done = std::sync::Mutex::new(Some((path, found)));
+            glib::idle_add_once(move || {
+                if let Some((path, found)) = done.lock().ok().and_then(|mut d| d.take()) {
+                    with(|a| {
+                        a.pdf_outlines.insert(path, Some(found));
+                        a.area.queue_draw();
+                    });
+                }
+            });
+        });
+    }
+
+    /// Grid `grid`'s headings for its contents panel; `None` while a PDF's are being read.
+    fn headings(&self, grid: u64, win: i64) -> Option<Vec<contents::Heading>> {
+        let info = self.win_info(grid)?;
+        match self.document(grid)? {
+            "pdf" => self.pdf_outlines.get(&self.pdfs.views.get(&win)?.path)?.clone(),
+            "notebook" => Some(
+                info.nb.as_ref()?.outline.iter().map(|(row, text)| {
+                    let level = (text.len() - text.trim_start().len()) / 2 + 1;
+                    contents::Heading { level: level.min(6) as u8, text: text.trim().to_string(), at: contents::At::Row(*row) }
+                }).collect(),
+            ),
+            _ => Some(info.outline.iter().map(|(row, level, text)| contents::Heading { level: *level, text: text.clone(), at: contents::At::Row(*row) }).collect()),
+        }
+    }
+
+    /// Grid `grid`'s contents panel in `r`: tabs, then its headings or its PDF's pages.
+    fn draw_contents(&mut self, cr: &gtk4::cairo::Context, grid: u64, r: Rect) -> Vec<(Rect, chrome::Hit)> {
+        let Some(win) = self.screen.wins.get(&grid).and_then(screen::handle_number) else { return Vec::new() };
+        let s = self.settings.clone();
+        let pdf = self.document(grid) == Some("pdf");
+        // The panel stays with its window: a PDF opened in it later is read here, once.
+        if pdf {
+            self.read_pdf_outline(win);
+        }
+        contents::back(cr, &s, r, self.screen.bg);
+        let on_pages = pdf && self.contents.get(&win).is_some_and(|p| p.pages);
+        let mut hits: Vec<(Rect, chrome::Hit)> = contents::head(cr, &s, r, pdf, on_pages).into_iter().map(|(r, h)| (r, chrome::Hit::Contents(win, h))).collect();
+        let list = Rect { y: r.y + contents::HEAD, h: (r.h - contents::HEAD).max(0.0), w: r.w - 1.0, ..r };
+        self.contents_drawn.push((win, list));
+        let top = self.contents.get(&win).map_or(0.0, |p| p.top);
+        let _ = cr.save();
+        cr.rectangle(list.x, list.y, list.w, list.h);
+        cr.clip();
+        let (inner, height) = if on_pages {
+            let (n, view_top) = self.pdfs.pages(win).unwrap_or((0, 0.0));
+            let current = ((view_top + 0.25).floor() as usize).min(n.saturating_sub(1));
+            let w = (list.w - 48.0).clamp(40.0, 180.0);
+            let (thumbs, height, (at, h)) = self.pdfs.thumbs(cr, list, win, (w, contents::LABEL, top), current, (self.painter.scale, s.text("document.color_mode")));
+            // The thumbnails keep the page being read in view as the document scrolls.
+            if let Some(p) = self.contents.get_mut(&win)
+                && p.seen != Some(current)
+            {
+                p.seen = Some(current);
+                if at < p.top || at + h > p.top + list.h {
+                    p.top = (at - 12.0).clamp(0.0, (height - list.h).max(0.0));
+                    let area = self.area.clone();
+                    glib::idle_add_local_once(move || area.queue_draw());
+                }
+            }
+            (contents::page_labels(cr, &s, &thumbs, current), height)
+        } else {
+            let headings = self.headings(grid, win);
+            let here = if pdf {
+                let (_, top) = self.pdfs.pages(win).unwrap_or((0, 0.0));
+                let here = top + pdf::ROOM;
+                contents::At::Page(here.floor() as usize, here.fract())
+            } else {
+                contents::At::Row(self.win_info(grid).map_or(0, |i| i.row))
+            };
+            let mut current = headings.as_deref().and_then(|l| contents::current(l, here));
+            let view_top = self.pdfs.pages(win).map_or(0.0, |(_, t)| t);
+            if let Some(p) = self.contents.get_mut(&win)
+                && let Some((i, left)) = p.picked
+            {
+                if pdf && left.is_none_or(|t| (t - view_top).abs() < 1e-4) {
+                    current = Some(i);
+                    p.picked = Some((i, Some(view_top)));
+                } else {
+                    p.picked = None;
+                }
+            }
+            let empty = if pdf { "No headings: this PDF has no bookmarks and no larger type." } else { "No headings: lines starting with # show here." };
+            contents::headings(cr, &s, list, headings.as_deref(), current, top, empty)
+        };
+        let _ = cr.restore();
+        if height > list.h {
+            let track = Rect { x: list.x + list.w - 8.0, w: 6.0, ..list };
+            chrome::scrollbar(cr, chrome::scrollbar_colors(&s), track, top / (height - list.h), list.h / height);
+        }
+        if let Some(p) = self.contents.get_mut(&win) {
+            p.height = height;
+        }
+        hits.extend(inner.into_iter().map(|(r, h)| (r, chrome::Hit::Contents(win, h))));
+        hits
+    }
+
+    /// A heading or a page clicked in window `win`'s contents panel: it goes to the top of the view.
+    fn contents_go(&mut self, win: i64, at: contents::At, text: &str) {
+        match at {
+            contents::At::Row(row) => self.lua(
+                "local w, r = ... vim.api.nvim_set_current_win(w) vim.api.nvim_win_set_cursor(w, { r + 1, 0 }) vim.api.nvim_win_call(w, function() vim.cmd('normal! zt') end)",
+                vec![win.into(), row.into()],
+            ),
+            contents::At::Page(page, frac) => {
+                self.lua("require('vvim').pdf_goto(...)", vec![win.into(), (page as u64).into(), frac.into(), text.into()]);
+                self.pdfs.show_at(win, page, frac);
+            }
+        }
+        self.area.queue_draw();
+    }
+
+    /// A horizontal scrollbar's thumb dragged so its left end is at `x`: the window scrolls sideways.
+    fn drag_hbar(&mut self, win: i64, (track, width, view): (Rect, f64, f64), x: f64) {
+        self.lua("require('vvim').hscroll(...)", vec![win.into(), hbar_left(track, width, view, x).into()]);
     }
 
     /// A terminal has no number column to keep its text off the tile's edges.
@@ -1967,6 +2381,12 @@ impl App {
 
     fn draw(&mut self, cr: &gtk4::cairo::Context) {
         self.sync_page();
+        // The widget tree can't change mid-frame: the title bar swaps right after it.
+        if self.wants_merged() != self.merged {
+            glib::idle_add_local_once(|| {
+                with(|a| a.sync_titlebar());
+            });
+        }
         let (items, targets) = self.tree_items();
         self.tree.set_items(items);
         self.item_targets = targets;
@@ -1990,11 +2410,15 @@ impl App {
         // PDF tiles: pages, not the text Neovim's cursor is in.
         let mut pages = Vec::new();
         self.pdfs.frame();
+        self.contents_drawn.clear();
+        self.hbars.clear();
         let tiles_area = self.tiles_area();
         let title_h = self.title_h();
         let order: Vec<u64> = self.ws().layout.ids().iter().filter_map(|id| self.ws().tiles.get(id).copied()).collect();
         let mut tile_hits = Vec::new();
+        let mut panels: Vec<(u64, Rect)> = Vec::new();
         let browser_grid = self.browser_grid().map(|(g, _)| g);
+        let preview_grid = self.preview.as_ref().and_then(|p| self.win_tile(p.win)).map(|(g, _)| g);
         for (&grid, r) in &rects {
             let _ = cr.save();
             // A scrolled-away column (columns layout) stays inside the tiles' area.
@@ -2013,21 +2437,32 @@ impl App {
             // The welcome has no header or footer (`Pane::bare`).
             let bare = vrex && info.empty && s.flag("welcome.show") && self.page_in(grid).is_none();
             let body = if vrex && !bare { Rect { y: r.y + top, h: (r.h - top - self.pad_bottom()).max(0.0), ..*r } } else { *r };
+            let panel_w = self.contents_w(grid, r.w);
             let _ = cr.save();
             cr.rectangle(body.x, body.y, body.w, body.h);
             cr.clip();
-            if self.page_in(grid).is_some() || browser_grid == Some(grid) {
+            if self.page_in(grid).is_some() || browser_grid == Some(grid) || preview_grid == Some(grid) {
                 // The popup draws this tile's body after the tiles (draw_popup); the browser's
-                // page is a widget over it (place_pages).
+                // and the preview's pages are widgets over it (place_pages).
             } else if info.empty && s.flag("welcome.show") {
                 chrome::welcome(cr, s, body, self.cursor_on);
                 welcome.push(grid);
             } else if let Some(win) = self.screen.wins.get(&grid).and_then(screen::handle_number).filter(|_| info.filetype == "pdf" && s.flag("pdf.render"))
-                && self.pdfs.draw(cr, body, win, self.painter.scale, (s.color("colors.select"), s.color("colors.focus")), s.flag("pdf.dark"))
+                && self.pdfs.draw(cr, Rect { x: body.x + panel_w, w: (body.w - panel_w).max(0.0), ..body }, win, self.painter.scale, (s.color("colors.select"), s.color("colors.focus")), s.text("document.color_mode"))
             {
                 pages.push(grid);
             } else if let Some((x, y)) = self.origin(grid, &rects) {
                 self.blit(cr, grid, x, y);
+                if s.flag("tiles.hscrollbar")
+                    && let Some((width, left, textoff)) = info.hbar
+                    && let (Some(win), Some(g)) = (self.screen.wins.get(&grid).and_then(screen::handle_number), self.screen.grids.get(&grid))
+                {
+                    let (cw, ch) = self.painter.cell;
+                    let view = (g.w as f64 - textoff).max(1.0);
+                    let track = Rect { x: x + textoff * cw, y: y + g.h as f64 * ch - 6.0, w: view * cw, h: 6.0 };
+                    chrome::scrollbar(cr, chrome::scrollbar_colors(s), track, left / (width - view).max(1.0), view / width.max(1.0));
+                    self.hbars.push((win, track, width, view, left));
+                }
                 if let Some((textoff, plots)) = self.screen.wins.get(&grid).and_then(screen::handle_number).and_then(|w| self.plots.get(&w)) {
                     let (cw, ch) = self.painter.cell;
                     for p in plots {
@@ -2047,12 +2482,15 @@ impl App {
                     }
                 }
             }
+            if panel_w > 0.0 {
+                panels.push((grid, Rect { w: panel_w, ..body }));
+            }
             let _ = cr.restore();
             if vrex && browser_grid == Some(grid) {
                 // Design 002 §11.4: the browser is a pane with the address in its header.
                 let address = self.web_address().unwrap_or(chrome::Address { text: "", editing: false, selected: false, caret: 0, private: false, progress: 0.0 });
                 let status = chrome::Status { mode: "browser", file: "[no file]".into(), modified: false, errors: 0, warnings: 0, git: None, branch: None, ..self.status_of(Some(grid)) };
-                let pane = chrome::Pane { title: "", context: "", aside: "", page: false, address: Some(&address), file: None, terminal: false, focused: focused == Some(grid), status: &status, bare: false, row: true, bg: self.screen.bg, buttons: true };
+                let pane = chrome::Pane { title: "", context: "", aside: "", page: None, address: Some(&address), file: None, terminal: false, focused: focused == Some(grid), status: &status, bare: false, row: true, warn: self.notice.is_some(), bg: self.screen.bg, buttons: true, contents: false };
                 let (web_hits, slot) = chrome::pane(cr, s, *r, (self.web_header_h(), ch + 18.0), grid, &pane);
                 tile_hits.extend(web_hits);
                 if focused == Some(grid) {
@@ -2077,6 +2515,8 @@ impl App {
                 let page = self.page_in(grid).map(|p| p.head.clone());
                 let title = match &page {
                     Some((tag, ..)) if !tag.is_empty() => tag.clone(),
+                    // Before its first draw: the page's own title, not its buffer's name.
+                    Some(_) => self.page_in(grid).map_or_else(String::new, |p| page_title(p.kind).to_string()),
                     _ if info.empty => format!("{number} {name}"),
                     _ => Self::tag(&info),
                 };
@@ -2085,6 +2525,8 @@ impl App {
                     context.clone()
                 } else if info.empty {
                     "nothing open".to_string()
+                } else if !s.flag("rice.pane_path") {
+                    String::new()
                 } else if terminal {
                     popup::short_path(Path::new(&self.cwd))
                 } else {
@@ -2092,13 +2534,22 @@ impl App {
                 };
                 let file_shown = match self.page_in(grid) {
                     Some(p) if p.kind == "settings" => popup::short_path(&self.state_file),
+                    Some(_) if chrome::popups003(s) => if context.is_empty() { popup::short_path(Path::new(&self.cwd)) } else { context.clone() },
                     Some(_) => "[no file]".to_string(),
                     None if terminal => title.clone(),
                     None => status.file.clone(),
                 };
-                let status = chrome::Status { file: file_shown, ..status };
-                let aside = page.as_ref().map_or("", |p| p.2.as_str());
-                let pane = chrome::Pane { title: &title, context: &context, aside, page: page.is_some(), address: None, file: (!terminal && page.is_none() && !info.name.is_empty()).then_some(file), terminal, focused: focused == Some(grid), status: &status, bare, row: focused == Some(grid) && command_row, bg: self.screen.bg, buttons: !agent_tile || hovered };
+                // Design 003: a page's footer names the page (FILES, KEYS…) instead of PICKER.
+                let mode = match self.page_in(grid) {
+                    Some(p) if chrome::popups003(s) => p.kind,
+                    _ => status.mode,
+                };
+                let status = chrome::Status { file: file_shown, mode, ..status };
+                // Design 003: a page's header names it and nothing else; its context is in the footer.
+                let bare_head = page.is_some() && chrome::popups003(s);
+                let aside = if bare_head { "" } else { page.as_ref().map_or("", |p| p.2.as_str()) };
+                let context = if bare_head { "" } else { context.as_str() };
+                let pane = chrome::Pane { title: &title, context, aside, page: self.page_in(grid).map(|p| p.kind), address: None, file: (!terminal && page.is_none() && !info.name.is_empty()).then_some(file), terminal, focused: focused == Some(grid), status: &status, bare, row: focused == Some(grid) && command_row, warn: self.notice.is_some() && !self.screen.mode.starts_with("cmdline"), bg: self.screen.bg, buttons: !agent_tile || hovered, contents: self.document(grid).is_some() };
                 let (buttons, slot) = chrome::pane(cr, s, *r, (title_h, ch + 18.0), grid, &pane);
                 tile_hits.extend(buttons);
                 if let Some(nb) = info.nb.as_ref().filter(|_| self.toolbar_h(grid) > 0.0) {
@@ -2157,15 +2608,15 @@ impl App {
             self.blit(cr, 1, 0.0, self.outer_top() + at_y - (h - from_bottom as f64 * ch));
             let _ = cr.restore();
         };
-        let line_y = h - self.message_h();
         match self.statusline() {
-            "nvim" if laststatus == 3 => outer_row(cmdheight + 1, line_y - ch),
+            "nvim" if laststatus == 3 => outer_row(cmdheight + 1, self.status_y()),
             "vvim" => {
                 let bar_h = s.num("statusline.height");
                 let wave = self.wave_h();
-                let (from, to, python) = chrome::statusline(cr, s, &self.status(), line_y - bar_h, w, wave);
+                let bar_y = self.status_y() + wave;
+                let (from, to, python) = chrome::statusline(cr, s, &self.status(), bar_y, w, wave);
                 tile_hits.extend(python.map(|r| (r, chrome::Hit::Python)));
-                let slot = Rect { x: from, y: line_y - bar_h, w: (to - from).max(0.0), h: bar_h };
+                let slot = Rect { x: from, y: bar_y, w: (to - from).max(0.0), h: bar_h };
                 self.cmd_slot.set(Some(slot));
                 if wave > 0.0 {
                     chrome::wave(cr, s, slot.y, w, wave, self.visualizer.shown());
@@ -2201,7 +2652,8 @@ impl App {
             self.blit(cr, grid, x, y);
         }
         let summary = match &self.popup {
-            Some(popup::Popup::Files(f)) => Some(f.summary()),
+            // vrex: the page's search field shows the count ("3 of 3 files").
+            Some(popup::Popup::Files(f)) if !vrex => Some(f.summary()),
             _ => None,
         };
         if let Some(notice) = summary.as_ref().or(self.notice.as_ref()).filter(|_| !commandline) {
@@ -2211,8 +2663,22 @@ impl App {
                 None => Rect { x: 0.0, y: h - ch, w, h: ch },
             };
             self.draw_notice(cr, line, notice, self.screen.bg);
+            // vrex: the notice's link and ×, at the row's end (the files summary is no notice).
+            if vrex && summary.is_none() && self.message_in_bar() {
+                let x = Rect { x: line.x + line.w - 24.0, y: line.y, w: 24.0, h: line.h };
+                chrome::icon(cr, "close", x, s.color("colors.name_tag"));
+                tile_hits.push((x, chrome::Hit::Dismiss));
+                if let Some(link) = self.notice_link() {
+                    tile_hits.push((self.draw_link(cr, link, x), chrome::Hit::NoticeLink));
+                }
+            }
         }
 
+        // Drawn after the tiles: the loop above holds the settings, these need the whole App.
+        for (grid, r) in panels {
+            tile_hits.extend(self.draw_contents(cr, grid, r));
+        }
+        let s = &self.settings;
         let mut hits = tile_hits;
         if self.topbar_shown() {
             let names: Vec<(usize, String)> = self.workspace_rows().into_iter().map(|(n, _, name)| (n, name)).collect();
@@ -2220,7 +2686,15 @@ impl App {
             let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
             // Default rice: the top bar's address is the focused browser's.
             let address = self.web_address().filter(|_| self.browser.on);
-            hits.extend(chrome::topbar(cr, s, &chrome::TopBar { workspaces: &names, current, clock, tree_open: self.tree_shown(), address }, w));
+            let layout = gtk4::Settings::default().and_then(|g| g.gtk_decoration_layout()).unwrap_or_default();
+            let controls = if self.merged { chrome::window_buttons(&layout) } else { Vec::new() };
+            let bar = chrome::TopBar { workspaces: &names, current, clock, tree_open: self.tree_shown(), address, controls: &controls, maximized: self.window.is_maximized() };
+            let y = self.topbar_y();
+            let _ = cr.save();
+            cr.translate(0.0, y);
+            let bar_hits = chrome::topbar(cr, s, &bar, w);
+            let _ = cr.restore();
+            hits.extend(bar_hits.into_iter().map(|(r, hit)| (Rect { y: r.y + y, ..r }, hit)));
         }
         if let Some(r) = self.sidebar_area() {
             let counts: HashMap<i64, usize> = self.workspaces.iter().map(|ws| (ws.tab, ws.tiles.len())).collect();
@@ -2228,7 +2702,7 @@ impl App {
             let current = self.workspace_label().0;
             let clock = glib::DateTime::now_local().and_then(|d| d.format("%H:%M")).map(|s| s.to_string()).unwrap_or_default();
             let settings_open = matches!(self.popup, Some(popup::Popup::Settings(_) | popup::Popup::Rebind(_)));
-            hits.extend(chrome::sidebar(cr, s, r, &chrome::SideBar { workspaces: &rows, current, clock: &clock, settings_open, hover: Some(self.pointer) }));
+            hits.extend(chrome::sidebar(cr, s, r, &chrome::SideBar { workspaces: &rows, current, clock: &clock, settings_open, themes_open: matches!(self.popup, Some(popup::Popup::Themes(_))), hover: Some(self.pointer) }));
         }
         if let Some(r) = self.tree_area().filter(|_| self.browser.on) {
             hits.extend(browser::draw_tabs(cr, s, &self.browser, r).into_iter().map(|(r, h)| (r, chrome::Hit::Web(h))));
@@ -2284,9 +2758,34 @@ impl App {
             self.area.queue_draw();
         }
         if !self.strokes.is_empty() && self.settings.flag("keystrokes.show") {
-            chrome::keystrokes(cr, &self.settings, &self.strokes, self.tiles_area());
+            // vrex: above the panes' footers, not over their counts.
+            let area = self.tiles_area();
+            chrome::keystrokes(cr, &self.settings, &self.strokes, Rect { h: (area.h - self.pad_bottom()).max(0.0), ..area });
+        }
+        self.hover = self.hover_target(self.pointer.0, self.pointer.1);
+        if let Some(r) = self.hover.filter(|_| self.tile_drag.is_none()) {
+            // Every button and row says it can be clicked: a faint fill (with the hand pointer).
+            let s = &self.settings;
+            let fg = s.color("colors.fg");
+            cr.set_source_rgba(((fg >> 16) & 0xff) as f64 / 255.0, ((fg >> 8) & 0xff) as f64 / 255.0, (fg & 0xff) as f64 / 255.0, 0.08);
+            chrome::rounded(cr, r, if self.vrex() { s.num("rice.radius").min(6.0) } else { 2.0 });
+            let _ = cr.fill();
         }
         self.place_pages();
+    }
+
+    /// The click target under (`x`, `y`): a popup's while one is over it, else a bar's,
+    /// a pane's or a panel's button or row, or a sideways scrollbar. Big areas aren't lit.
+    fn hover_target(&self, x: f64, y: f64) -> Option<Rect> {
+        let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        let found = if self.popup_at(x, y) {
+            self.popup_hits.iter().rev().map(|(r, _)| *r).find(inside)
+        } else if self.popup.is_some() && !self.paged() {
+            None
+        } else {
+            self.hits.iter().rev().map(|(r, _)| *r).chain(self.hbars.iter().map(|(_, r, ..)| *r)).find(inside)
+        };
+        found.filter(|r| r.w * r.h <= 60_000.0)
     }
 
     /// The browser's address field, when shown (its tile's header, or the top bar).
@@ -2339,6 +2838,25 @@ impl App {
             WEB_RECT.set(rect);
             let host = host.clone();
             // Not while GTK is drawing.
+            glib::idle_add_local_once(move || {
+                host.set_visible(shown);
+                host.set_opacity(opacity);
+                host.queue_resize();
+            });
+        }
+        let r = self.preview_area().map(|r| {
+            let (x, y) = (r.x.max(a.x), r.y.max(a.y));
+            Rect { x, y, w: (r.x + r.w).min(a.x + a.w) - x, h: (r.y + r.h).min(a.y + a.h) - y }
+        });
+        let r = r.filter(|r| r.w > 0.0 && r.h > 0.0 && !over).unwrap_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 });
+        let shown = r.w > 1.0;
+        let rect = ((r.x * z) as i32, (r.y * z) as i32, (r.w * z) as i32, (r.h * z) as i32);
+        let focused = self.preview.as_ref().is_some_and(|p| self.focused_win() == Some(p.win));
+        let opacity = if focused { 1.0 } else { 1.0 - self.settings.num("tiles.unfocused_dim") };
+        let host = &self.preview_host;
+        if PREVIEW_RECT.get() != rect || host.is_visible() != shown || (host.opacity() - opacity).abs() > 0.001 {
+            PREVIEW_RECT.set(rect);
+            let host = host.clone();
             glib::idle_add_local_once(move || {
                 host.set_visible(shown);
                 host.set_opacity(opacity);
@@ -2400,7 +2918,43 @@ fn deliver(message: Incoming) {
     }
 }
 
+/// The link on a missing launch.json notice, and the file it writes.
+const CREATE_LAUNCH: &str = "create launch.json";
+const LAUNCH_STARTER: &str = r#"{
+  "version": "0.2.0",
+  "configurations": [
+    { "name": "this file", "type": "debugpy", "request": "launch", "program": "${file}" }
+  ]
+}
+"#;
+
 impl App {
+    /// The current notice's link label, if it was made for this notice.
+    fn notice_link(&self) -> Option<&'static str> {
+        self.notice_link.as_ref().filter(|(n, _)| self.notice.as_ref() == Some(n)).map(|(_, label)| *label)
+    }
+
+    fn link_layout(&self, cr: &gtk4::cairo::Context, link: &str) -> pango::Layout {
+        let layout = pangocairo::functions::create_layout(cr);
+        layout.set_font_description(Some(&chrome::frame(&self.settings, self.settings.ui_px("statusline.font_size"), false)));
+        layout.set_text(link);
+        layout
+    }
+
+    /// A notice's action link, underlined, left of `close` (its ×); its rect.
+    fn draw_link(&self, cr: &gtk4::cairo::Context, link: &str, close: Rect) -> Rect {
+        let layout = self.link_layout(cr, link);
+        let (w, h) = layout.pixel_size();
+        let r = Rect { x: close.x - 12.0 - w as f64, y: close.y, w: w as f64 + 8.0, h: close.h };
+        let top = r.y + (r.h - h as f64) / 2.0;
+        render::rgb(cr, self.settings.color("colors.fg"));
+        cr.move_to(r.x, top);
+        pangocairo::functions::show_layout(cr, &layout);
+        cr.rectangle(r.x, top + h as f64 - 1.0, w as f64, 1.0);
+        let _ = cr.fill();
+        r
+    }
+
     /// A notice (or the file picker's summary) on one line, `line` tall, over `bg`.
     fn draw_notice(&self, cr: &gtk4::cairo::Context, line: Rect, notice: &str, bg: u32) {
         cr.rectangle(line.x, line.y, line.w, line.h);
@@ -2409,8 +2963,28 @@ impl App {
         // vrex: a notice is VVIM's own words, in the frame font like the footer under it.
         let frame = chrome::frame(&self.settings, self.settings.ui_px("statusline.font_size"), false);
         layout.set_font_description(Some(if self.vrex() { &frame } else { &self.painter.font }));
-        layout.set_text(&notice.split_whitespace().collect::<Vec<_>>().join(" "));
-        layout.set_width(((line.w - 16.0).max(0.0) * pango::SCALE as f64) as i32);
+        let notice = notice.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Design 003: "launch: no launch.json…" reads as its subject in the code font, then the words.
+        let (subject, notice) = match notice.split_once(": ") {
+            Some((subject, rest)) if self.vrex() && !subject.contains(' ') && subject.len() < 24 => (Some(subject.to_string()), rest.to_string()),
+            _ => (None, notice),
+        };
+        let mut line = line;
+        if let Some(subject) = subject {
+            let code = popup::code_font(&self.settings);
+            layout.set_font_description(Some(&code));
+            layout.set_text(&subject);
+            render::rgb(cr, self.settings.color("colors.fg"));
+            cr.move_to(line.x + 8.0, line.y + (line.h - layout.pixel_size().1 as f64) / 2.0);
+            pangocairo::functions::show_layout(cr, &layout);
+            let sw = layout.pixel_size().0 as f64 + 12.0;
+            line = Rect { x: line.x + sw, w: (line.w - sw).max(0.0), ..line };
+            layout.set_font_description(Some(&frame));
+        }
+        layout.set_text(&notice);
+        // vrex keeps room for the notice's link and × at the end.
+        let room = if !self.vrex() { 16.0 } else if let Some(link) = self.notice_link() { 56.0 + self.link_layout(cr, link).pixel_size().0 as f64 } else { 40.0 };
+        layout.set_width(((line.w - room).max(0.0) * pango::SCALE as f64) as i32);
         layout.set_ellipsize(pango::EllipsizeMode::End);
         render::rgb(cr, self.settings.color("colors.modified"));
         cr.move_to(line.x + 8.0, line.y + (line.h - layout.pixel_size().1 as f64) / 2.0);
@@ -2440,15 +3014,17 @@ impl App {
         let ms = self.settings.num("motion.popup_fade");
         let t = self.popup_at.elapsed().as_secs_f64() * 1000.0 / ms.max(1.0);
         if self.popup.is_none() || t >= 1.0 || !gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
-            return self.draw_open_popup(cr);
+            self.draw_open_popup(cr);
+        } else {
+            cr.push_group();
+            self.draw_open_popup(cr);
+            let _ = cr.pop_group_to_source();
+            let _ = cr.paint_with_alpha(1.0 - (1.0 - t).powi(3));
+            glib::timeout_add_local_once(Duration::from_millis(8), || {
+                with(|a| a.area.queue_draw());
+            });
         }
-        cr.push_group();
-        self.draw_open_popup(cr);
-        let _ = cr.pop_group_to_source();
-        let _ = cr.paint_with_alpha(1.0 - (1.0 - t).powi(3));
-        glib::timeout_add_local_once(Duration::from_millis(8), || {
-            with(|a| a.area.queue_draw());
-        });
+        // Every frame, not only while fading in: without animations the header kept no title.
         if self.paged()
             && let Some(p) = self.page.as_mut()
         {
@@ -2457,9 +3033,10 @@ impl App {
     }
 
     fn draw_open_popup(&mut self, cr: &gtk4::cairo::Context) {
+        // A page that draws nothing this frame (its tile not open yet) must not take a parked page's header.
+        popup::PAGE_HEAD.set(Default::default());
         let (w, h) = self.size;
-        let top = self.top_h();
-        let bottom = h - self.status_h() - self.message_h();
+        let (top, bottom) = (self.above(), h - self.below());
         let mut dim = Rect { x: 0.0, y: top, w, h: bottom - top };
         let mut frame = popup::frame_rect(w, top, bottom);
         let vrex = self.vrex();
@@ -2491,10 +3068,7 @@ impl App {
         }
         let s = self.settings.clone();
         self.popup_hits = match &mut self.popup {
-            Some(popup::Popup::Keys(k)) => {
-                k.draw(cr, &s, dim, frame);
-                Vec::new()
-            }
+            Some(popup::Popup::Keys(k)) => k.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Files(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
             Some(popup::Popup::Variables(v)) => v.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Folder(f)) => f.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::FileRow(i))).collect(),
@@ -2504,6 +3078,13 @@ impl App {
             Some(popup::Popup::Menu(m)) => m.draw(cr, &s, Rect { x: 0.0, y: 0.0, w, h }).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
             Some(popup::Popup::Tests) => self.tests.as_mut().map_or_else(Vec::new, |t| t.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect()),
             Some(popup::Popup::Unsaved(u)) => u.draw(cr, &s, dim, frame).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect(),
+            Some(popup::Popup::Rebind(r)) if chrome::popups003(&s) => {
+                // Design 003: the keys open under their row, in the page, instead of a dialog over it.
+                let selected = r.page.selected;
+                r.page.open = popup::REBIND_OPEN;
+                let row = r.page.draw(cr, &s, dim, frame).into_iter().find(|(_, h)| *h == popup::SettingsHit::Row(selected)).map(|(r, _)| r);
+                row.map_or_else(Vec::new, |row| r.draw003(cr, &s, row).into_iter().map(|(r, i)| (r, PopupHit::Item(i))).collect())
+            }
             Some(popup::Popup::Rebind(r)) => {
                 r.page.draw(cr, &s, dim, frame);
                 // The keys dialog is a box of its own over the page.
@@ -2614,7 +3195,9 @@ impl App {
                 None => self.notice = Some(format!("{}: bound in vvim.lua, locked here", r.action)),
             }
         }
-        self.popup = Some(popup::Popup::Settings(*r.page));
+        let mut page = r.page;
+        page.open = 0.0;
+        self.popup = Some(popup::Popup::Settings(page));
         self.area.queue_draw();
     }
 
@@ -2949,6 +3532,8 @@ impl App {
                 } else if self.save_state(key, value) {
                     self.notice = Some(if key == "plugins.off" { "saved to state.lua · restart VVIM to apply" } else { "saved to state.lua" }.into());
                     self.apply_settings(self.settings.clone());
+                } else if self.settings.locked.contains(key) {
+                    self.notice = Some(format!("{key} is set in vvim.lua, locked here"));
                 } else {
                     self.notice = Some(format!("{key}: not a valid value"));
                 }
@@ -2998,10 +3583,24 @@ impl App {
                     if let Some(win) = self.agent_closing.take() {
                         self.agent_end(win);
                     }
+                } else if let Some(what) = id.strip_prefix("ws_") {
+                    if let Some(i) = self.workspace_menu.take() {
+                        self.workspace_pick(i, what);
+                    }
                 } else if id == "agent_none" || id == "agent_keep" {
                     // "No agent found": picking it only closes the menu.
                 } else if id == "launch" {
                     self.launch_chosen(selected);
+                } else if id == "themes" {
+                    // The settings page's "all themes": the themes tray over it.
+                    self.action("themes");
+                } else if id == "keybinds" {
+                    // The keys page's "change keys in settings": the settings page at its keybinds.
+                    self.close_popup();
+                    self.action("settings");
+                    if let Some(popup::Popup::Settings(p)) = &mut self.popup {
+                        p.section = p.sections().iter().position(|s| *s == "keybinds").unwrap_or(0);
+                    }
                 } else if id == "variable" {
                     if let Some(popup::Popup::Variables(v)) = self.popup.take()
                         && let Some(name) = v.picked()
@@ -3094,9 +3693,11 @@ impl App {
             .map(|p| {
                 // shortcut: asks each Python its version on the main thread (~20 ms each); move it to a thread if the menu opens slowly.
                 let version = vvim_core::python::version(p).unwrap_or_else(|| "not found".into());
-                (format!("{}{} · {version}", if Some(p) == active { "● " } else { "   " }, python_name(p, &cwd)), "py_pick", false)
+                (format!("{}{} · python {version}", if Some(p) == active { "● " } else { "   " }, python_name(p, &cwd)), "py_pick", false)
             })
             .collect();
+        // Design 003: the menu says whose Python it is.
+        items.insert(0, (format!("python for {}", popup::short_path(&project)), popup::MENU_HEADING, false));
         items.push(("-".into(), "-", false));
         if chosen.is_some() {
             items.push(("automatic (the nearest virtualenv)".into(), "py_auto", false));
@@ -3111,7 +3712,7 @@ impl App {
         items.push(("install Jupyter (for notebooks)".into(), "py_jupyter", false));
         self.python_shown = Some((project, pythons));
         let r = self.tiles_area();
-        self.show(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 0, path: None }));
+        self.show(popup::Popup::Menu(popup::Menu { items, at: (r.x + r.w / 2.0 - 200.0, r.y + 60.0), selected: 1, path: None }));
         self.area.queue_draw();
     }
 
@@ -3126,7 +3727,8 @@ impl App {
         let command = match id {
             "py_pick" | "py_auto" => {
                 // A bare `python3` is saved as its full path: choices must name a file.
-                let python = (id == "py_pick").then(|| pythons.get(selected)).flatten().map(|p| if p.is_absolute() { p.clone() } else { vvim_core::python::which(&p.to_string_lossy()).unwrap_or_else(|| p.clone()) });
+                // The menu's first row is its heading: the Pythons start at row 1.
+                let python = (id == "py_pick").then(|| selected.checked_sub(1).and_then(|i| pythons.get(i))).flatten().map(|p| if p.is_absolute() { p.clone() } else { vvim_core::python::which(&p.to_string_lossy()).unwrap_or_else(|| p.clone()) });
                 if let Err(e) = vvim_core::python::choose(&project, python.as_deref()) {
                     self.notice = Some(format!("python: {e}"));
                 }
@@ -3211,8 +3813,32 @@ impl App {
         self.area.queue_draw();
     }
 
+    /// "create launch.json": writes a starter `.vscode/launch.json` (one config: the focused
+    /// file) unless one exists, and opens it.
+    fn create_launch(&mut self) {
+        if self.cwd.is_empty() {
+            return;
+        }
+        let file = Path::new(&self.cwd).join(".vscode/launch.json");
+        let made = std::fs::create_dir_all(file.parent().unwrap_or(Path::new("."))).and_then(|()| {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&file).and_then(|mut f| std::io::Write::write_all(&mut f, LAUNCH_STARTER.as_bytes()))
+        });
+        // An existing file (create_new's error) is opened as it is.
+        match made {
+            Err(e) if !file.exists() => self.notice = Some(format!("launch: cannot create {}: {e}", file.display())),
+            _ => {
+                self.notice = None;
+                self.lua("vim.cmd.edit(vim.fn.fnameescape(...))", vec![file.display().to_string().into()]);
+            }
+        }
+        self.area.queue_draw();
+    }
+
     /// The workspace folder's `.vscode/launch.json` configs that can be launched.
     fn launch_configs(&self) -> Result<Vec<vvim_core::launch::Launch>, String> {
+        if self.cwd.is_empty() {
+            return Err("this workspace has no folder (Alt+D)".into());
+        }
         let file = Path::new(&self.cwd).join(".vscode/launch.json");
         let text = std::fs::read_to_string(&file).map_err(|_| "no .vscode/launch.json in this workspace's folder".to_string())?;
         let (used, skipped) = vvim_core::launch::from_vscode(&text)?;
@@ -3236,7 +3862,12 @@ impl App {
         let configs = match self.launch_configs() {
             Ok(c) => c,
             Err(e) => {
-                self.notice = Some(format!("launch: {e}"));
+                let notice = format!("launch: {e}");
+                // A folderless workspace has nowhere to put one.
+                if e.starts_with("no .vscode") && !self.cwd.is_empty() {
+                    self.notice_link = Some((notice.clone(), CREATE_LAUNCH));
+                }
+                self.notice = Some(notice);
                 self.area.queue_draw();
                 return;
             }
@@ -3345,6 +3976,54 @@ impl App {
         self.tree_focus = true;
         self.show(popup::Popup::Menu(popup::Menu { items, at, selected: 0, path }));
         self.area.queue_draw();
+    }
+
+    /// A workspace right-clicked (its number - 1), in the top bar or the sidebar.
+    fn open_workspace_menu(&mut self, i: usize, at: (f64, f64)) {
+        let rows = self.workspace_rows();
+        let Some((_, tab, _)) = rows.iter().find(|(n, ..)| *n == i + 1) else { return };
+        let item = |l: &str, id: &'static str| (l.to_string(), id, false);
+        let mut items = Vec::new();
+        // A mode's workspace is named by its mode (`workspace_rows`), so a name wouldn't show.
+        if !self.modes.contains_key(tab) {
+            items.push(item("rename…", "ws_rename"));
+        }
+        if i > 0 {
+            items.push(item("move left", "ws_left"));
+        }
+        if i + 1 < rows.len() {
+            items.push(item("move right", "ws_right"));
+        }
+        items.extend([item("change folder…", "ws_folder"), item("new workspace", "ws_new"), (String::new(), "-", false), ("close workspace".to_string(), "ws_close", true)]);
+        self.workspace_menu = Some(i);
+        self.show(popup::Popup::Menu(popup::Menu { items, at, selected: 0, path: None }));
+        self.area.queue_draw();
+    }
+
+    /// An item of the workspace menu, for workspace `i` (its number - 1).
+    fn workspace_pick(&mut self, i: usize, what: &str) {
+        let Some((_, tab, _)) = self.workspace_rows().into_iter().find(|(n, ..)| *n == i + 1) else { return };
+        match what {
+            "rename" => self.lua("require('vvim').rename_workspace(...)", vec![tab.into()]),
+            // Numbers are VVIM's (Alt+1…9 go by them), so a move swaps them with the neighbour's.
+            "left" | "right" => {
+                let rows = self.workspace_rows();
+                let at = rows.iter().position(|(_, t, _)| *t == tab);
+                let other = at.and_then(|k| if what == "left" { k.checked_sub(1) } else { Some(k + 1) }).and_then(|k| rows.get(k));
+                if let (Some(k), Some(&(n, other, _))) = (at, other) {
+                    self.numbers.insert(tab, n);
+                    self.numbers.insert(other, rows[k].0);
+                    self.area.queue_draw();
+                }
+            }
+            "folder" => {
+                self.action(&format!("workspace_{}", i + 1));
+                self.action("folder");
+            }
+            "new" => self.action("new_workspace"),
+            "close" => self.click(chrome::Hit::CloseWorkspace(i)),
+            _ => {}
+        }
     }
 
     fn menu_pick(&mut self, id: &str, path: Option<PathBuf>) {
@@ -3562,6 +4241,21 @@ impl App {
         self.browser.reload();
     }
 
+    /// A held slider follows the pointer; only a new (snapped) value is saved and applied.
+    fn drag_slider(&mut self, row: usize, track: Rect, x: f64) {
+        let Some(popup::Popup::Settings(p)) = &mut self.popup else {
+            self.tile_drag = None;
+            return;
+        };
+        let outcome = p.click(&self.settings, popup::SettingsHit::Control(row), (x - track.x, track.w));
+        if let popup::Outcome::Set(key, Val::Num(v)) = outcome
+            && (v - self.settings.num(key)).abs() > f64::EPSILON
+        {
+            self.outcome(popup::Outcome::Set(key, Val::Num(v)));
+            self.area.queue_draw();
+        }
+    }
+
     fn save_state(&mut self, key: &str, value: Val) -> bool {
         let Some(text) = self.settings.set_state(key, value) else { return false };
         if let Err(e) = save_file(&self.state_file, text) {
@@ -3622,8 +4316,8 @@ impl App {
         let mut targets = Vec::new();
         for p in self.page.iter().filter(|_| self.paged()).chain(self.parked.iter().map(|(p, _)| p)) {
             if self.win_tile(p.win).is_some() {
-                let label = if p.head.0.is_empty() { p.kind.to_string() } else { p.head.0.clone() };
-                items.push(tree::Item { label, icon: if p.kind == "settings" { "settings" } else { "picker" }, path: None, minimized: false });
+                let label = if p.head.0.is_empty() { page_title(p.kind).to_string() } else { p.head.0.clone() };
+                items.push(tree::Item { label, icon: p.kind, path: None, minimized: false });
                 targets.push(ItemTarget::Page(p.win));
             }
         }
@@ -3718,7 +4412,7 @@ impl App {
             return;
         }
         let (label, icon, path) = match self.page_in(grid) {
-            Some(p) => (if p.head.0.is_empty() { p.kind.to_string() } else { p.head.0.clone() }, if p.kind == "settings" { "settings" } else { "picker" }, None),
+            Some(p) => (if p.head.0.is_empty() { p.kind.to_string() } else { p.head.0.clone() }, p.kind, None),
             None if info.buftype == "terminal" => (Self::tag(&info), "terminal", None),
             None => (Self::tag(&info), "file", Some(PathBuf::from(&info.name))),
         };
@@ -3847,28 +4541,35 @@ impl App {
             let outcome = match (hit, &mut self.popup) {
                 (Some(PopupHit::Setting(h)), Some(popup::Popup::Settings(p))) => {
                     let r = found.map_or(Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 }, |(r, _)| r);
+                    // A number row's track: holding the button down drags the value.
+                    if let popup::SettingsHit::Control(row) = h
+                        && p.rows().get(row).is_some_and(|d| matches!(d.kind, settings::Kind::Number { .. }))
+                    {
+                        self.tile_drag = Some(TileDrag::Slider { row, track: r });
+                    }
                     p.click(&self.settings, h, (x - r.x, r.w))
                 }
                 (Some(PopupHit::FileRow(i)), Some(popup::Popup::Files(f))) => f.click_row(i),
                 (Some(PopupHit::FileRow(i)), Some(popup::Popup::Folder(f))) => f.click_row(i),
                 (Some(PopupHit::Run(b)), Some(popup::Popup::Run(r))) => r.button(b),
-                (Some(PopupHit::Item(i)), Some(popup::Popup::Menu(m))) => {
+                // The rows are from the last frame: a menu replaced since may be shorter.
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Menu(m))) if i < m.items.len() => {
                     m.selected = i;
                     popup::Outcome::Pick(m.items[i].1)
                 }
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Themes(t))) => t.click(i),
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Variables(v))) => v.click(i),
+                (Some(PopupHit::Item(_)), Some(popup::Popup::Keys(_))) => popup::Outcome::Pick("keybinds"),
                 (Some(PopupHit::Item(i)), Some(popup::Popup::Unsaved(_))) => popup::Unsaved::button(i),
-                (Some(PopupHit::Item(i)), Some(popup::Popup::Tests)) => {
-                    if let Some(t) = self.tests.as_mut() {
-                        t.select(i);
-                    }
-                    popup::Outcome::Keep
-                }
+                (Some(PopupHit::Item(i)), Some(popup::Popup::Tests)) => self.tests.as_mut().map_or(popup::Outcome::Keep, |t| t.click(i)),
                 (None, Some(popup::Popup::Menu(_) | popup::Popup::Themes(_))) => popup::Outcome::Close,
                 _ => popup::Outcome::Keep,
             };
             self.outcome(outcome);
+        } else if button == "right"
+            && let Some(chrome::Hit::Workspace(i) | chrome::Hit::CloseWorkspace(i)) = chrome::hit_at(&self.hits, x, y)
+        {
+            self.open_workspace_menu(i, (x, y));
         } else if button == "right" && !self.browser.on && self.tree_area().is_some_and(|r| inside(&r)) {
             let path = match chrome::hit_at(&self.hits, x, y) {
                 // Pages and minimized tiles have no file menu.
@@ -3893,6 +4594,16 @@ impl App {
             && let Some(tile) = self.tile_at(x, y)
         {
             self.tile_drag = Some(TileDrag::Move { tile });
+        } else if button == "left"
+            && let Some(&(win, track, width, view, left)) = self.hbars.iter().find(|(_, t, ..)| x >= t.x && x < t.x + t.w && y >= t.y - 4.0 && y < t.y + t.h + 2.0)
+        {
+            // On the thumb it is held where it was grabbed; elsewhere its middle jumps there.
+            let (tx, tw) = hbar_thumb(track, width, view, left);
+            let grab = if x >= tx && x < tx + tw { x - tx } else { tw / 2.0 };
+            if grab == tw / 2.0 {
+                self.drag_hbar(win, (track, width, view), x - grab);
+            }
+            self.tile_drag = Some(TileDrag::HBar { win, track, width, view, grab });
         } else if button == "left" && self.pdf_at(x, y).is_some() && self.pdfs.press(x, y) {
             self.tree_focus = false;
             self.area.queue_draw();
@@ -3916,17 +4627,22 @@ impl App {
             for _ in 0..(dy.abs().round() as usize).max(1) {
                 self.popup_key(key, gdk::ModifierType::empty());
             }
-        } else if let Some(r) = self.tree_area().filter(|r| x < r.x + r.w && y >= r.y) {
+        } else if let Some(r) = self.tree_area().filter(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
             let rows = tree::visible_rows(&self.settings, r);
             let max = self.tree.rows.len().saturating_sub(rows);
             self.tree.top = self.tree.top.saturating_add_signed(dy.round() as isize * 3).min(max);
             self.area.queue_draw();
-        } else if self.debug_area().is_some_and(|r| x >= r.x && y >= r.y) {
+        } else if self.debug_area().is_some_and(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) {
             let over = match chrome::hit_at(&self.hits, x, y) {
                 Some(chrome::Hit::Debug(h)) => Some(h),
                 _ => None,
             };
             self.debug_wheel(over, dy.round() as isize * 3);
+        } else if let Some((win, r)) = self.contents_drawn.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).copied() {
+            if let Some(p) = self.contents.get_mut(&win) {
+                p.top = (p.top + dy * 3.0 * self.settings.num("tree.row_height")).clamp(0.0, (p.height - r.h).max(0.0));
+            }
+            self.area.queue_draw();
         } else if let Some((win, ..)) = self.pdf_at(x, y) {
             self.pdfs.wheel(win, dy * 4.0 * self.painter.cell.1, state.contains(gdk::ModifierType::SHIFT_MASK));
             self.area.queue_draw();
@@ -3943,6 +4659,22 @@ impl App {
             }
             for _ in 0..n {
                 self.mouse("wheel", dir, state, at);
+            }
+        }
+    }
+
+    /// A sideways wheel (tilt or touchpad) at `(x, y)`, `dx` notches right: pans a zoomed
+    /// PDF, or scrolls Neovim sideways (a notebook scrolls its wide table under it).
+    fn wheel_sideways(&mut self, x: f64, y: f64, dx: f64, state: gdk::ModifierType) {
+        if dx == 0.0 || self.popup_at(x, y) {
+            return;
+        }
+        if let Some((win, ..)) = self.pdf_at(x, y) {
+            self.pdfs.wheel(win, dx * 4.0 * self.painter.cell.1, true);
+            self.area.queue_draw();
+        } else if let Some(at) = self.cell_at(x, y) {
+            for _ in 0..(dx.abs().round() as usize).max(1) {
+                self.mouse("wheel", if dx > 0.0 { "right" } else { "left" }, state, at);
             }
         }
     }
@@ -4075,17 +4807,19 @@ impl App {
         })
     }
 
-    /// On the tree's right edge (its 1px line, give or take 4px).
+    /// On the tree's inner edge (its 1px line, give or take 4px).
     fn tree_edge_at(&self, x: f64, y: f64) -> bool {
-        self.tree_area().is_some_and(|r| (x - r.x - r.w).abs() <= 4.0 && y >= r.y && y < r.y + r.h)
+        let right = self.tree_right();
+        self.tree_area().is_some_and(|r| (x - if right { r.x } else { r.x + r.w }).abs() <= 4.0 && y >= r.y && y < r.y + r.h)
     }
 
     /// The tree's edge dragged to `x`: its width, within the setting's range.
     fn drag_tree(&mut self, x: f64) {
         let Some(settings::Kind::Number { min, max }) = settings::DEFS.iter().find(|d| d.key == "tree.width").map(|d| &d.kind) else { return };
-        // vrex: the sidebar starts after the window's gap.
-        let left = self.sidebar_area().map_or(0.0, |r| r.x);
-        if self.settings.set_num("tree.width", (x - left).round().clamp(*min, *max)) {
+        // From its outer edge (vrex: the sidebar's, after the window's gap).
+        let Some(r) = self.sidebar_area().or_else(|| self.tree_area()) else { return };
+        let width = if self.tree_right() { r.x + r.w - x } else { x - r.x };
+        if self.settings.set_num("tree.width", width.round().clamp(*min, *max)) {
             self.relayout();
             self.area.queue_draw();
         } else if self.settings.locked.contains("tree.width") {
@@ -4216,13 +4950,57 @@ impl App {
                     self.lua("require('vvim.notebook').toolbar(vim.api.nvim_get_current_buf(), ...)", vec![action.into()]);
                 }
             }
+            chrome::Hit::Contents(win, hit) => {
+                let pages_of = |a: &Self| a.pdfs.pages(win).map_or(0, |(n, _)| n);
+                match hit {
+                    contents::Hit::Close => {
+                        self.contents.remove(&win);
+                        self.asked.clear();
+                        self.relayout();
+                    }
+                    contents::Hit::Tab(pages) => {
+                        if let Some(p) = self.contents.get_mut(&win) {
+                            (p.pages, p.top, p.seen) = (pages, 0.0, None);
+                        }
+                    }
+                    contents::Hit::Page(page) if page < pages_of(self) => self.contents_go(win, contents::At::Page(page, 0.0), ""),
+                    contents::Hit::Page(_) => {}
+                    contents::Hit::Heading(i) => {
+                        let grid = self.screen.wins.iter().find(|(_, v)| screen::handle_number(v) == Some(win)).map(|(g, _)| *g);
+                        if let Some(h) = grid.and_then(|g| self.headings(g, win)).and_then(|l| l.get(i).cloned()) {
+                            if let Some(p) = self.contents.get_mut(&win) {
+                                p.picked = Some((i, None));
+                            }
+                            self.contents_go(win, h.at, &h.text);
+                        }
+                    }
+                }
+                self.area.queue_draw();
+            }
             chrome::Hit::Outline(grid, row) => {
                 if let Some(handle) = self.screen.wins.get(&grid).cloned() {
                     self.rpc.call("nvim_set_current_win", vec![handle.clone()]);
                     self.rpc.call("nvim_win_set_cursor", vec![handle, Value::Array(vec![(row + 1).into(), 0.into()])]);
                 }
             }
+            chrome::Hit::Window("minimize") => self.window.minimize(),
+            chrome::Hit::Window("maximize") => self.window.set_maximized(!self.window.is_maximized()),
+            // Through close-request, so unsaved files still ask first; after this click, since
+            // that handler needs the `App` this click is borrowing.
+            chrome::Hit::Window(_) => {
+                let window = self.window.clone();
+                glib::idle_add_local_once(move || window.close());
+            }
             chrome::Hit::Palette => self.action("themes"),
+            chrome::Hit::Dismiss => {
+                self.notice = None;
+                self.area.queue_draw();
+            }
+            chrome::Hit::NoticeLink => {
+                if self.notice_link() == Some(CREATE_LAUNCH) {
+                    self.create_launch();
+                }
+            }
             chrome::Hit::Python => self.action("python"),
             chrome::Hit::Settings => self.action("settings"),
             chrome::Hit::TreeToggle if self.browser.on => self.action("toggle_tree"),
@@ -4282,7 +5060,6 @@ fn python_name(python: &Path, cwd: &Path) -> String {
 
 /// Runs a plan's steps in order (a failing step stops the rest), streaming lines.
 fn run_plan(id: u64, plan: vvim_core::run::Plan, slot: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>>) {
-    use std::io::BufRead;
     let mut code = 0;
     for step in &plan.steps {
         let Some((program, args)) = step.split_first() else { continue };
@@ -4296,11 +5073,11 @@ fn run_plan(id: u64, plan: vvim_core::run::Plan, slot: std::sync::Arc<std::sync:
             *s = Some(child);
         }
         let errors = std::thread::spawn(move || {
-            for line in std::io::BufReader::new(err.expect("piped")).lines().map_while(Result::ok) {
+            for line in vvim_core::run::lossy_lines(err.expect("piped")) {
                 send_run(id, RunEvent::Line(vvim_core::run::strip_ansi(&line), true));
             }
         });
-        for line in std::io::BufReader::new(out.expect("piped")).lines().map_while(Result::ok) {
+        for line in vvim_core::run::lossy_lines(out.expect("piped")) {
             send_run(id, RunEvent::Line(vvim_core::run::strip_ansi(&line), false));
         }
         let _ = errors.join();
@@ -4315,10 +5092,42 @@ fn run_plan(id: u64, plan: vvim_core::run::Plan, slot: std::sync::Arc<std::sync:
 
 /// Clicks on the chrome run its actions; on tiles they go to Neovim (`mouse=a`), as do
 /// drags and the wheel.
+/// A tiling window manager runs: it draws no title bars, so VVIM's top bar keeps no window buttons.
+fn tiling_wm() -> bool {
+    static TILING_WM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TILING_WM.get_or_init(detect_tiling_wm)
+}
+
+fn detect_tiling_wm() -> bool {
+    const TILING: &[&str] = &["hyprland", "sway", "niri", "i3", "river", "bspwm", "qtile", "dwm", "awesome", "xmonad", "herbstluftwm", "dwl", "leftwm", "spectrwm"];
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    ["HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK", "NIRI_SOCKET", "I3SOCK"].iter().any(|v| std::env::var_os(v).is_some()) || desktop.split(':').any(|d| TILING.contains(&d))
+}
+
+/// The merged top bar dragged: the desktop moves the window; a double click maximizes it, as a title bar does.
+fn grab_window(g: &gtk4::GestureClick, n: i32, x: f64, y: f64) {
+    let Some(widget) = g.widget() else { return };
+    let Some(native) = widget.native() else { return };
+    if n == 2 {
+        if let Ok(window) = native.clone().downcast::<gtk4::Window>() {
+            window.set_maximized(!window.is_maximized());
+        }
+        return;
+    }
+    let (Some(device), Some(toplevel)) = (g.current_event_device(), native.surface().and_downcast::<gdk::Toplevel>()) else { return };
+    // The press is in the area's px; the desktop wants the surface's (CSD adds the shadow's margin).
+    let p = widget.compute_point(&native, &gtk4::graphene::Point::new(x as f32, y as f32)).unwrap_or_else(|| gtk4::graphene::Point::new(x as f32, y as f32));
+    let (dx, dy) = native.surface_transform();
+    toplevel.begin_move(&device, 1, p.x() as f64 + dx, p.y() as f64 + dy, g.current_event_time());
+}
+
 fn connect_mouse(area: &gtk4::DrawingArea) {
     let click = gtk4::GestureClick::new();
     click.set_button(0);
-    click.connect_pressed(|g, _, x, y| {
+    click.connect_pressed(|g, n, x, y| {
+        if g.current_button() == 1 && with(|a| a.bar_grabs(x / a.zoom(), y / a.zoom())).unwrap_or(false) {
+            return grab_window(g, n, x, y);
+        }
         let button = match g.current_button() {
             3 => "right",
             2 => "middle",
@@ -4338,7 +5147,7 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                     TileDrag::Tree => {
                         a.save_state("tree.width", Val::Num(a.settings.num("tree.width")));
                     }
-                    TileDrag::Border { .. } => {}
+                    TileDrag::Border { .. } | TileDrag::Slider { .. } | TileDrag::HBar { .. } => {}
                 }
             } else if a.pdf_release() {
             } else if let Some((button, _)) = a.held.take()
@@ -4365,10 +5174,21 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                     a.drag_tree(x);
                     Some("col-resize")
                 }
+                Some(TileDrag::Slider { row, track }) => {
+                    a.drag_slider(row, track, x);
+                    Some("grabbing")
+                }
+                Some(TileDrag::HBar { win, track, width, view, grab }) => {
+                    a.drag_hbar(win, (track, width, view), x - grab);
+                    Some("grabbing")
+                }
                 None if (a.popup.is_none() || a.paged()) && !a.browser.on && a.tree_edge_at(x, y) => Some("col-resize"),
-                None if a.popup.is_none() || a.paged() => a.border_at(x, y).map(|(_, v)| if v { "col-resize" } else { "row-resize" }),
-                None => None,
+                None if (a.popup.is_none() || a.paged()) && a.border_at(x, y).is_some() => a.border_at(x, y).map(|(_, v)| if v { "col-resize" } else { "row-resize" }),
+                None => a.hover_target(x, y).map(|_| "pointer"),
             };
+            if a.tile_drag.is_none() && a.hover_target(x, y) != a.hover {
+                a.area.queue_draw();
+            }
             if shape != a.pointer_shape {
                 a.pointer_shape = shape;
                 a.area.set_cursor_from_name(shape);
@@ -4376,7 +5196,7 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
             // The sidebar's rows show their × (and workspaces theirs) under the pointer, and
             // agent tiles their header buttons.
             let agent_tiles = a.vrex() && a.agents.iter().any(|g| g.tab == a.ws().tab);
-            if a.pdfs.motion(x, y) || agent_tiles || a.sidebar_area().or_else(|| a.tree_area()).is_some_and(|r| x >= r.x && x < r.x + r.w + 8.0 && y >= r.y && y < r.y + r.h) {
+            if a.pdfs.motion(x, y) || agent_tiles || a.sidebar_area().or_else(|| a.tree_area()).is_some_and(|r| x >= r.x - 8.0 && x < r.x + r.w + 8.0 && y >= r.y && y < r.y + r.h) {
                 a.area.queue_draw();
             }
             if let Some((button, grid)) = a.held
@@ -4388,11 +5208,18 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
             }
         });
     });
+    // The pointer left the window: nothing stays lit.
+    motion.connect_leave(|_| {
+        with(|a| {
+            a.pointer = (-1.0, -1.0);
+            a.area.queue_draw();
+        });
+    });
     area.add_controller(motion);
-    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL | gtk4::EventControllerScrollFlags::DISCRETE);
-    scroll.connect_scroll(|s, _, dy| {
+    let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES | gtk4::EventControllerScrollFlags::DISCRETE);
+    scroll.connect_scroll(|s, dx, dy| {
         let state = s.current_event_state();
-        with(|a| a.wheel(a.pointer.0, a.pointer.1, dy, state));
+        with(|a| if dy == 0.0 { a.wheel_sideways(a.pointer.0, a.pointer.1, dx, state) } else { a.wheel(a.pointer.0, a.pointer.1, dy, state) });
         glib::Propagation::Stop
     });
     area.add_controller(scroll);
@@ -4530,7 +5357,7 @@ fn read_config(result: Result<Value, Value>) {
         a.attach();
         if std::mem::take(&mut a.setup) {
             let themes = themes::all(&a.vvim_lua.with_file_name("themes"));
-            a.show(popup::Popup::Settings(popup::SettingsPage::setup(themes, a.plugins.clone())));
+            a.show(popup::Popup::Settings(Box::new(popup::SettingsPage::setup(themes, a.plugins.clone()))));
         }
     });
 }
@@ -4648,8 +5475,15 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     let web = gtk4::Stack::new();
     web.set_visible(false);
     overlay.add_overlay(&web);
-    overlay.connect_get_child_position(|_, _| {
-        let (x, y, w, h) = WEB_RECT.get();
+    let preview_host = gtk4::Stack::new();
+    preview_host.set_visible(false);
+    preview_host.set_widget_name("preview");
+    // VVIM's keys come through the drawing area: a focused page would take them all, and
+    // removing it would leave no widget with the focus (no key worked again).
+    preview_host.set_can_focus(false);
+    overlay.add_overlay(&preview_host);
+    overlay.connect_get_child_position(|_, child| {
+        let (x, y, w, h) = if child.widget_name() == "preview" { PREVIEW_RECT.get() } else { WEB_RECT.get() };
         Some(gdk::Rectangle::new(x, y, w, h))
     });
     // A click in a page leaves the search bar.
@@ -4665,9 +5499,16 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     });
     web.add_controller(page_click);
     let window = gtk4::ApplicationWindow::builder().application(app).title("VVIM").default_width(1440).default_height(900).child(&overlay).build();
+    // The merged top bar's maximize button follows the window's state. Not through `with`:
+    // the button's own click sets it from inside `with`, and this fires at once.
+    window.connect_maximized_notify({
+        let area = area.clone();
+        move |_| area.queue_draw()
+    });
     // `window.transparency`: without GTK's window background, only what VVIM draws shows.
     let css = gtk4::CssProvider::new();
-    css.load_from_string("window.see-through { background: none; }");
+    // The merged top bar's stand-in titlebar: themes give `.titlebar` a height and a background.
+    css.load_from_string("window.see-through { background: none; } .titlebar.vvim-no-titlebar { min-height: 0; padding: 0; margin: 0; border: none; background: none; box-shadow: none; }");
     gtk4::style_context_add_provider_for_display(&gtk4::prelude::WidgetExt::display(&window), &css, gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION);
     // VVIM's own Neovim config unless the user picked another (`NVIM_APPNAME=nvim vvim`).
     let appname = std::env::var("NVIM_APPNAME").ok().filter(|a| !a.is_empty()).unwrap_or_else(|| "vvim".into());
@@ -4704,6 +5545,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         setup: fresh,
         asked: HashMap::new(),
         window: window.clone(),
+        merged: false,
         area: area.clone(),
         // shortcut: each bar frame redraws the whole window, not just the statusline; redraw only the bar if playback shows up in CPU use.
         visualizer: audio::Visualizer::new({
@@ -4718,6 +5560,11 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         plugins: Vec::new(),
         plots: HashMap::new(),
         pdfs: pdf::Pdfs::default(),
+        contents: HashMap::new(),
+        pdf_outlines: HashMap::new(),
+        hover: None,
+        contents_drawn: Vec::new(),
+        hbars: Vec::new(),
         pngs: HashMap::new(),
         cell_sent: (0.0, 0.0),
         rel_sent: None,
@@ -4733,6 +5580,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         test_generation: 0,
         gliding: false,
         notice: None,
+        notice_link: None,
         hits: Vec::new(),
         cursor_on: true,
         last_input: Instant::now(),
@@ -4745,13 +5593,15 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         cmd_slot: std::cell::Cell::new(None),
         last_message: RefCell::new((String::new(), Instant::now())),
         browser_tile: None,
+        preview: None,
+        preview_host,
         pointer_shape: None,
         state_file: state_file.clone(),
         vvim_lua: config.clone(),
         _omarchy_watch: watch_omarchy(),
         opaque_told: None,
         tree: tree::Tree::default(),
-        browser: browser::Browser::new(web, xdg("XDG_CONFIG_HOME", ".config").join("vvim/web"), state_file.with_file_name("tabs"), xdg("XDG_DATA_HOME", ".local/share").join("vvim/web"), xdg("XDG_CACHE_HOME", ".cache").join("vvim/web"), browser_event),
+        browser: browser::Browser::new(web.clone(), xdg("XDG_CONFIG_HOME", ".config").join("vvim/web"), state_file.with_file_name("tabs"), xdg("XDG_DATA_HOME", ".local/share").join("vvim/web"), xdg("XDG_CACHE_HOME", ".cache").join("vvim/web"), browser_event),
         tree_open: None,
         tree_focus: false,
         tree_scanned: Instant::now(),
@@ -4763,6 +5613,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         modes: HashMap::new(),
         pending_agent: None,
         agent_closing: None,
+        workspace_menu: None,
         item_targets: Vec::new(),
         folder_add: false,
         page_focus: None,
@@ -4813,6 +5664,19 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
     web_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     web_keys.connect_key_pressed(|_, key, _, state| glib::Propagation::from(with(|a| a.browser.on && { a.note_stroke(key, state); a.web_key(key, state) }).unwrap_or(false)));
     window.add_controller(web_keys);
+    // Keys reach VVIM through the drawing area or (browser mode) a page: when the focus lands
+    // anywhere else (a removed page hands it to its parent, or to nothing), it goes back.
+    window.connect_focus_widget_notify({
+        let (area, web) = (area.clone(), web.clone());
+        move |w| {
+            if !gtk4::prelude::GtkWindowExt::focus(w).is_some_and(|f| f == area || f.is_ancestor(&web)) {
+                let area = area.clone();
+                glib::idle_add_local_once(move || {
+                    area.grab_focus();
+                });
+            }
+        }
+    });
     connect_mouse(&area);
     // Blink (design 004 §14: about 1 s, none with reduced motion) and the top bar's clock.
     glib::timeout_add_local(Duration::from_millis(530), || {
@@ -4951,8 +5815,41 @@ fn in_popup(action: &str) -> InPopup {
     }
 }
 
+/// A horizontal scrollbar's thumb in `track`: its left x and width, for a widest line of
+/// `width` cells, `view` of them shown from column `left`.
+fn hbar_thumb(track: Rect, width: f64, view: f64, left: f64) -> (f64, f64) {
+    let t = chrome::thumb(track, left / (width - view).max(1.0), view / width.max(1.0));
+    (t.x, t.w)
+}
+
+/// The first column for a thumb dragged so its left end is at `x`.
+fn hbar_left(track: Rect, width: f64, view: f64, x: f64) -> u64 {
+    let (_, w) = hbar_thumb(track, width, view, 0.0);
+    let f = ((x - track.x) / (track.w - w).max(1.0)).clamp(0.0, 1.0);
+    (f * (width - view).max(0.0)).round() as u64
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hscrollbar_thumb_and_column_round_trip() {
+        use super::{Rect, hbar_left, hbar_thumb};
+        let track = Rect { x: 100.0, y: 0.0, w: 400.0, h: 6.0 };
+        let (x0, w) = hbar_thumb(track, 200.0, 50.0, 0.0);
+        assert_eq!((x0, w), (100.0, 100.0));
+        let (x1, _) = hbar_thumb(track, 200.0, 50.0, 150.0);
+        assert_eq!(x1 + w, 500.0);
+        assert_eq!(hbar_left(track, 200.0, 50.0, x1), 150);
+        assert_eq!(hbar_left(track, 200.0, 50.0, 250.0), 75);
+        assert_eq!(hbar_left(track, 200.0, 50.0, -40.0), 0);
+    }
+
+    #[test]
+    fn the_launch_starter_has_one_launchable_config() {
+        let (used, skipped) = vvim_core::launch::from_vscode(super::LAUNCH_STARTER).unwrap();
+        assert_eq!((used.len(), skipped.len(), used[0].program.as_str()), (1, 0, "${file}"));
+    }
+
     #[test]
     fn unsaved_files_group_by_workspace() {
         let file = |name: &str| super::popup::UnsavedFile { name: name.into(), workspace: String::new(), added: 1, removed: 0 };
@@ -5050,3 +5947,4 @@ mod tests {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     }
 }
+

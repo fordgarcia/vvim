@@ -738,6 +738,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33cb294fe86a74cbcf50d4445b37da762029549ebeea341421c7c70370f86cac"
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.13.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3db2be46835f013dd3f4fa7f5f7402c537787b54ebb6fe2b94bbdd7e2669bb7b"
+dependencies = [
+ "bitflags",
+ "memchr",
+ "pulldown-cmark-escape",
+ "unicase",
+]
+
+[[package]]
+name = "pulldown-cmark-escape"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1024,6 +1042,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1052,13 +1076,14 @@ checksum = "03c2856837ef78f57382f06b2b8563a2f512f7185d732608fd9176cb3b8edf0e"
 
 [[package]]
 name = "vvim"
-version = "0.8.0-alpha.47"
+version = "0.8.0-alpha.63"
 dependencies = [
  "adblock",
  "cairo-rs",
  "gtk4",
  "libc",
  "pangocairo",
+ "pulldown-cmark",
  "rmpv",
  "serde_json",
  "vvim-core",
@@ -1067,14 +1092,14 @@ dependencies = [
 
 [[package]]
 name = "vvim-core"
-version = "0.8.0-alpha.47"
+version = "0.8.0-alpha.63"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "vvim-dap"
-version = "0.8.0-alpha.47"
+version = "0.8.0-alpha.63"
 dependencies = [
  "libc",
  "serde_json",

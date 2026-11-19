@@ -262,8 +262,35 @@ pub fn strip_ansi(text: &str) -> String {
     out
 }
 
+/// Each line of `r` as text (bytes that aren't UTF-8 replaced), without its line end, until
+/// `r` ends. A bad byte must not stop the reading: the writer would block on a full pipe.
+pub fn lossy_lines(r: impl std::io::Read) -> impl Iterator<Item = String> {
+    let mut r = std::io::BufReader::new(r);
+    std::iter::from_fn(move || {
+        let mut buf = Vec::new();
+        match std::io::BufRead::read_until(&mut r, b'\n', &mut buf) {
+            Ok(0) | Err(_) => None,
+            Ok(_) => {
+                if buf.last() == Some(&b'\n') {
+                    buf.pop();
+                }
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                Some(String::from_utf8_lossy(&buf).into_owned())
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lossy_lines_reads_past_bytes_that_are_not_utf8() {
+        let lines: Vec<String> = super::lossy_lines(&b"a\n\xff\r\nb"[..]).collect();
+        assert_eq!(lines, ["a", "\u{fffd}", "b"]);
+    }
+
     use super::*;
 
     fn all(_: &str) -> bool {

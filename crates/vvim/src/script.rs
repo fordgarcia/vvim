@@ -73,6 +73,8 @@ pub(crate) fn run_script(mut steps: std::collections::VecDeque<String>) {
                             a.drag_tree(x2);
                             a.save_state("tree.width", Val::Num(a.settings.num("tree.width")));
                         }
+                        Some(TileDrag::Slider { row, track }) => a.drag_slider(row, track, x2),
+                        Some(TileDrag::HBar { win, track, width, view, grab }) => a.drag_hbar(win, (track, width, view), x2 - grab),
                         None if a.pdfs.motion(x2, y2) => {
                             a.pdf_release();
                         }

@@ -79,8 +79,10 @@ babysit.
 <sub>PDF: Wikipedia, "Kepler's laws of planetary motion", CC BY-SA 4.0.</sub>
 
 Papers and manuals open in a tile like any file: scroll with the wheel, zoom, select
-text, search with `/`, and dark pages for late nights. Read the spec next to the code that
-ignores it.
+text, search with `/`, and dark pages for late nights. Alt+Shift+O opens its contents:
+the headings (its bookmarks, or the lines set in larger type) and the pages as thumbnails,
+each a click away. Markdown files and notebooks get the same headings panel. Read the spec
+next to the code that ignores it.
 
 > **Coming:** the bbs theme, notebooks and agent mode as lazy.nvim plugins, for any
 > Neovim. You'll import them straight from this repo. Star it to hear when.
@@ -171,7 +173,7 @@ on Alt (Alt+K lists them all):
 | Alt+Shift+V | next layout (grid, niri, hyprland, vertical) |
 | Alt+1…0 · Alt+Shift+W | workspaces · close workspace |
 | Alt+F / Alt+P · Alt+E · Alt+B · Alt+D / Alt+O | find file · open in a new tile · file tree · change folder |
-| Alt+Shift+Z | zen mode |
+| Alt+Shift+Z · Alt+Shift+O | zen mode · contents of a PDF, Markdown file or notebook (headings, pages) |
 | Alt+R · Alt+L | run the file · pick a `.vscode/launch.json` config for Alt+R and F5 |
 | Alt+Shift+R · F8 | run the test at the cursor / file / all (pytest) · next failure |
 | F5 · F9 · F10 / F11 / Shift+F11 · Shift+F5 | debug / continue · breakpoint · step over / into / out · stop |
@@ -240,3 +242,5 @@ what changed in the [changelog](CHANGELOG.md).
 ## License
 
 [GPL-3.0-or-later](LICENSE).
+
+The vrex rice's icons are [Codicons](https://github.com/microsoft/vscode-codicons) by Microsoft, under [CC BY 4.0](crates/vvim/data/codicon.LICENSE); the packages install the font to `/usr/share/fonts`.

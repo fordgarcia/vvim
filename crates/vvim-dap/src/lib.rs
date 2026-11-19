@@ -4,7 +4,7 @@
 //! kernel), with `Content-Length` framing (`Session`). VVIM installs nothing: a
 //! missing adapter says what to install. Ported from TileIDE's debugger crate.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -343,7 +343,7 @@ impl Session {
         // The adapter writes on: its stdout stays read until it ends.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in vvim_core::run::lossy_lines(stdout) {
                 let _ = tx.send(line);
             }
         });

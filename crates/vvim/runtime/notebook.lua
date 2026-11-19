@@ -323,6 +323,58 @@ function M.table_lines(rows, limit)
   return out
 end
 
+--- Virtual-line `chunks` cut to the display columns [`off`, `off` + `width`).
+-- shortcut: a chunk cut partway counts one column per character, so wide (CJK) cells can
+-- shift by a column at the cut; cut by display width if such tables show up.
+function M.cut(chunks, off, width)
+  local out, col = {}, 0
+  for _, c in ipairs(chunks) do
+    local w = vim.fn.strdisplaywidth(c[1])
+    local from, to = math.max(off - col, 0), math.min(off + width - col, w)
+    if to > from then
+      table.insert(out, (from == 0 and to == w) and c or { vim.fn.strcharpart(c[1], from, to - from), c[2] })
+    end
+    col = col + w
+  end
+  return out
+end
+
+--- Table `lines` wider than `view.width` columns: the part from `view.off`, and a
+--- scrollbar row under it (the thumb is the shown part). Records how far it can scroll in `view.max`.
+function M.hscroll_lines(lines, view)
+  local total = 0
+  for _, l in ipairs(lines) do
+    local w = 0
+    for _, c in ipairs(l) do
+      w = w + vim.fn.strdisplaywidth(c[1])
+    end
+    total = math.max(total, w)
+  end
+  if not (view and view.width and view.width > 0) or total <= view.width then
+    return lines
+  end
+  local room = total - view.width
+  view.max = math.max(view.max or 0, room)
+  local off = math.min(view.off or 0, room)
+  local out = {}
+  for _, l in ipairs(lines) do
+    table.insert(out, M.cut(l, off, view.width))
+  end
+  local thumb = math.max(1, math.floor(view.width * view.width / total))
+  local at = math.floor((view.width - thumb) * off / room + 0.5)
+  -- No empty pieces: a row whose first piece is empty gets no indent (`transcript_output`).
+  local bar = {}
+  -- The thumb in the focus colour, as VVIM's own scrollbars (`chrome::scrollbar`).
+  -- shortcut: drawn in text (a thin rule, a heavy thumb), so not the faint 6 px track; draw it in VVIM like the plots if that shows.
+  for _, c in ipairs({ { string.rep("─", at), "VvimNbRule" }, { string.rep("━", thumb), "VvimNbFocus" }, { string.rep("─", view.width - thumb - at), "VvimNbRule" } }) do
+    if c[1] ~= "" then
+      table.insert(bar, c)
+    end
+  end
+  table.insert(out, bar)
+  return out
+end
+
 -- Markdown -------------------------------------------------------------------------------
 
 local SYMBOLS = {
@@ -563,7 +615,8 @@ end
 local parsed = setmetatable({}, { __mode = "k" })
 
 --- An output as virtual lines (appended to `vl`); a plot reserves rows in `images`.
-local function add_output(vl, images, anchor, o)
+--- `view`: the cell's sideways scroll for tables wider than the window (`M.hscroll_lines`).
+local function add_output(vl, images, anchor, o, view)
   local limit = setting("notebook.output_lines", 40)
   -- Walks only the lines shown and counts the rest: re-rendering a million-line output
   -- must not split it all each time.
@@ -616,7 +669,7 @@ local function add_output(vl, images, anchor, o)
         table.insert(vl, { { "", "" } })
       end
     elseif grid then
-      vim.list_extend(vl, M.table_lines(grid, limit))
+      vim.list_extend(vl, M.hscroll_lines(M.table_lines(grid, limit), view))
     elseif html_text and html_text ~= "" then
       add_text(html_text, "VvimNbOut")
     elseif data["text/plain"] then
@@ -659,9 +712,11 @@ function M.transcript_output(book, c, rec)
     table.insert(vl, { { "Ran cell [" .. n .. "]" .. (took ~= "" and " in " .. took or "") .. " · no output", "VvimNbMuted" } })
   end
   local from = #vl
+  local view = { width = book.table_width, off = book.hscroll[rec] }
   for _, o in ipairs(rec.outputs) do
-    add_output(vl, book.images, c.last, o)
+    add_output(vl, book.images, c.last, o, view)
   end
+  book.wide[rec] = view.max
   for k = from + 1, #vl do
     -- Image rows stay empty: VVIM draws the plot there.
     -- A table row with no cells has no first piece.
@@ -690,6 +745,10 @@ local function render(book)
   -- The vrex rice (design 002 §12) draws cells as a transcript: prompt blocks, no boxes.
   book.transcript = setting("rice", "default") == "vrex"
   book.boxed = not book.transcript and info and setting("notebook.boxes", true) and info.width > info.textoff + 4
+  -- Columns a table output may take before it scrolls sideways (transcript outputs are indented 4).
+  book.table_width = info and setting("notebook.table_scroll", true) and info.width - info.textoff - (book.transcript and 4 or 0) - 1 or nil
+  book.hscroll = book.hscroll or setmetatable({}, { __mode = "k" })
+  book.wide = {}
   local plots = setting("notebook.plots", true)
   for i, c in ipairs(list) do
     local rec = c.rec
@@ -806,9 +865,11 @@ local function render(book)
     elseif rec.kind == "code" and #rec.outputs > 0 then
       local vl = { { { "", "" } } }
       local first = #book.images
+      local view = { width = book.table_width, off = book.hscroll[rec] }
       for _, o in ipairs(rec.outputs) do
-        add_output(vl, book.images, c.last, o)
+        add_output(vl, book.images, c.last, o, view)
       end
+      book.wide[rec] = view.max
       for k = first + 1, boxed and #book.images or 0 do
         book.images[k].before = book.images[k].before + 1
       end
@@ -1567,6 +1628,26 @@ function M.cell_action(buf, row, action)
   end
 end
 
+--- Scrolls the wide table of the cell at buffer line `line` (1-based) `cols` columns
+--- sideways; `false` when it has none. A row of output (virtual lines) can report the
+--- line after its cell, so the cell above is tried too.
+function M.hscroll(buf, line, cols)
+  local book = books[buf]
+  if not (book and book.wide) then
+    return false
+  end
+  for _, l in ipairs({ line, line - 1 }) do
+    local c = book.list[book.cell_at[l] or 0]
+    local max = c and book.wide[c.rec]
+    if max then
+      book.hscroll[c.rec] = math.max(0, math.min((book.hscroll[c.rec] or 0) + cols, max))
+      schedule_render(book)
+      return true
+    end
+  end
+  return false
+end
+
 local function keys(buf)
   local o = function(desc)
     return { buffer = buf, desc = "Notebook: " .. desc }
@@ -1610,6 +1691,17 @@ local function keys(buf)
     end
     return "<LeftMouse>"
   end, vim.tbl_extend("force", o("cell buttons"), { expr = true }))
+  -- The sideways wheel (or Shift+wheel) over a cell whose table is wider than the window
+  -- scrolls that table; elsewhere the key does what it always does.
+  for lhs, cols in pairs({ ["<ScrollWheelRight>"] = 6, ["<ScrollWheelLeft>"] = -6, ["<S-ScrollWheelDown>"] = 6, ["<S-ScrollWheelUp>"] = -6 }) do
+    vim.keymap.set({ "n", "i" }, lhs, function()
+      local m = vim.fn.getmousepos()
+      if m.winid ~= 0 and api.nvim_win_get_buf(m.winid) == buf and M.hscroll(buf, m.line, cols) then
+        return ""
+      end
+      return lhs
+    end, vim.tbl_extend("force", o("scroll a wide table"), { expr = true }))
+  end
   vim.keymap.set("n", "<C-c>", function()
     local book = books[buf]
     if book.job and book.state == "busy" then

@@ -13,7 +13,8 @@ use std::time::Duration;
 const FRESH: Duration = Duration::from_secs(4 * 24 * 3600);
 
 /// The lists' texts: https:// ones downloaded (curl) when their copy in `dir` is older than
-/// `FRESH`, paths read as they are. A failed download keeps the old copy.
+/// `FRESH`, paths read as they are. A failed download, or an HTML page (a captive portal's
+/// login answers any URL with one), keeps the old copy.
 pub fn lists(sources: &str, dir: &Path) -> Vec<String> {
     let _ = std::fs::create_dir_all(dir);
     sources
@@ -30,13 +31,20 @@ pub fn lists(sources: &str, dir: &Path) -> Vec<String> {
             if stale {
                 let part = file.with_extension("part");
                 let got = std::process::Command::new("curl").args(["-sfL", "--max-time", "60", "-o"]).arg(&part).arg(source).status().is_ok_and(|s| s.success());
-                if got {
+                if got && std::fs::read_to_string(&part).is_ok_and(|t| is_list(&t)) {
                     let _ = std::fs::rename(&part, &file);
+                } else {
+                    let _ = std::fs::remove_file(&part);
                 }
             }
             std::fs::read_to_string(&file).ok()
         })
         .collect()
+}
+
+/// Filter lists are plain text; anything starting with a tag is a web page.
+fn is_list(text: &str) -> bool {
+    !text.trim_start().starts_with('<')
 }
 
 /// Names the lists' compiled form in WebKit's store: unchanged lists aren't converted again.
@@ -60,6 +68,13 @@ pub fn rules(texts: Vec<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portal_pages_are_not_lists() {
+        assert!(is_list("[Adblock Plus 2.0]\n||ads.example^"));
+        assert!(is_list("! Title: EasyList\n"));
+        assert!(!is_list("\n  <!DOCTYPE html><html><body>Log in to the Wi-Fi</body></html>"));
+    }
 
     #[test]
     fn lists_become_webkit_rules() {

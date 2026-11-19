@@ -21,6 +21,8 @@ install -Dm644 "$root/crates/vvim/data/dev.vvim.VVIM.svg" "$stage/usr/share/icon
 install -Dm644 "$root/README.md" "$stage/usr/share/doc/vvim/README.md"
 install -Dm644 "$root/CHANGELOG.md" "$stage/usr/share/doc/vvim/CHANGELOG.md"
 install -Dm644 "$root/LICENSE" "$stage/usr/share/doc/vvim/copyright"
+install -Dm644 "$root/crates/vvim/data/codicon.ttf" "$stage/usr/share/fonts/truetype/vvim/codicon.ttf"
+install -Dm644 "$root/crates/vvim/data/codicon.LICENSE" "$stage/usr/share/doc/vvim/codicons-CC-BY-4.0"
 
 # dpkg-shlibdeps reads the library packages from this release, so Depends fits it.
 mkdir -p "$stage/DEBIAN" "$here/shlibs/debian"

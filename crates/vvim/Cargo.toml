@@ -19,3 +19,5 @@ rmpv = "1.3.1"
 adblock = { version = "0.13.5", features = ["content-blocking"] }
 # Same version gtk4 uses; adds PNG output for VVIM_SCRIPT snapshots.
 cairo-rs = { version = "0.22.9", features = ["png"] }
+# Markdown → HTML for the preview tile (HTML output only, no command-line parts).
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }

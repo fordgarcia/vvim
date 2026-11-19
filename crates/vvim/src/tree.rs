@@ -60,6 +60,8 @@ pub struct Tree {
     /// Path → `M`, `A` or `?` from `git status`.
     pub git: HashMap<PathBuf, char>,
     pub show_hidden: bool,
+    /// vrex: a lone folder is the panel's heading, so it gets no row and its entries sit at the top.
+    pub flat: bool,
 }
 
 /// A directory's entries: folders first, then by name ignoring case; `.git` never shows.
@@ -111,6 +113,18 @@ impl Tree {
         let selected = self.rows.get(self.selected).map(|r| r.path.clone());
         self.rows.clear();
         let roots: Vec<PathBuf> = self.roots().cloned().collect();
+        if self.flat && roots.len() == 1 && self.labels.is_empty() {
+            self.walk(&roots[0], &mut Vec::new());
+        } else {
+            self.root_rows(roots);
+        }
+        for (i, item) in self.items.iter().enumerate() {
+            self.rows.push(Row { path: item.path.clone().unwrap_or_default(), dir: false, open: false, lasts: Vec::new(), kind: Kind::Item(i) });
+        }
+        self.selected = selected.and_then(|p| self.rows.iter().position(|r| r.path == p)).unwrap_or(0).min(self.rows.len().saturating_sub(1));
+    }
+
+    fn root_rows(&mut self, roots: Vec<PathBuf>) {
         for root in roots {
             let open = !self.collapsed.contains(&root);
             self.rows.push(Row { path: root.clone(), dir: true, open, lasts: Vec::new(), kind: Kind::Root });
@@ -118,10 +132,6 @@ impl Tree {
                 self.walk(&root, &mut Vec::new());
             }
         }
-        for (i, item) in self.items.iter().enumerate() {
-            self.rows.push(Row { path: item.path.clone().unwrap_or_default(), dir: false, open: false, lasts: Vec::new(), kind: Kind::Item(i) });
-        }
-        self.selected = selected.and_then(|p| self.rows.iter().position(|r| r.path == p)).unwrap_or(0).min(self.rows.len().saturating_sub(1));
     }
 
     fn walk(&mut self, dir: &Path, lasts: &mut Vec<bool>) {
@@ -308,7 +318,12 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focus
     let _ = cr.save();
     cr.rectangle(r.x, r.y, r.w - 4.0 * 28.0 - 12.0, header);
     cr.clip();
-    text(&layout, &bold, title, s.color("colors.fg"), r.x + 16.0, r.y, header);
+    // Design 003: the folder's name is a small uppercase heading, as "WORKSPACES" above it.
+    if crate::chrome::vrex(s) {
+        crate::popup::caps(cr, s, &layout, title, r.x + 16.0, (r.y, header));
+    } else {
+        text(&layout, &bold, title, s.color("colors.fg"), r.x + 16.0, r.y, header);
+    }
     let _ = cr.restore();
     let buttons = [Button::NewFile, Button::NewFolder, Button::Refresh, Button::CollapseAll];
     for (i, b) in buttons.into_iter().enumerate() {
@@ -336,19 +351,24 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focus
                     let item = &tree.items[i];
                     let at = Rect { x, y: y + (row_h - 16.0) / 2.0, w: 16.0, h: 16.0 };
                     match (item.icon, &item.path) {
-                        ("settings" | "picker", _) => crate::chrome::page_icon(cr, at, item.icon == "settings", s.color("colors.mode_visual")),
                         ("terminal", _) => {
                             text(&layout, &font, ">_", s.color("colors.name_tag"), x, y, row_h);
                         }
+                        // A page: its kind names the icon.
+                        (kind, None) => crate::chrome::page_icon(cr, at, kind, s.color("colors.mode_visual")),
                         (_, Some(path)) => crate::chrome::scaled(cr, size / 16.0, (x, y + row_h / 2.0), || icon(cr, s, path, false, false, x, y + row_h / 2.0)),
-                        _ => {}
                     }
                     // A minimized tile's name is muted until it comes back.
                     (item.label.clone(), s.color(if item.minimized { "colors.name_tag" } else { "colors.fg" }))
                 }
                 _ => {
                     // A folder of the workspace (or an agent instance): its chevron, then its icon.
-                    x += text(&layout, &font, if row.open { "▾" } else { "▸" }, s.color("colors.name_tag"), x, y, row_h) + 4.0;
+                    let chevron = if row.open { "chevron_down" } else { "chevron_right" };
+                    if crate::chrome::codicon(cr, chevron, Rect { x, y, w: 14.0, h: row_h }, 14.0, s.color("colors.name_tag")) {
+                        x += 18.0;
+                    } else {
+                        x += text(&layout, &font, if row.open { "▾" } else { "▸" }, s.color("colors.name_tag"), x, y, row_h) + 4.0;
+                    }
                     let folder = row.path.file_name().map_or_else(|| row.path.display().to_string(), |n| n.to_string_lossy().into_owned());
                     match tree.labels.get(&row.path) {
                         Some(agent) => {
@@ -370,7 +390,7 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focus
             let _ = cr.restore();
             hits.push((rr, Hit::Row(n)));
             if hovered {
-                let close = Rect { x: rr.x + rr.w - 24.0, y: y + (row_h - 20.0) / 2.0, w: 20.0, h: 20.0 };
+                let close = Rect { x: rr.x + rr.w - 26.0, y: y + (row_h - 24.0) / 2.0, w: 24.0, h: 24.0 };
                 crate::chrome::icon(cr, "close", close, s.color("colors.name_tag"));
                 hits.push((close, Hit::Close(n)));
             }
@@ -421,11 +441,19 @@ fn button_icon(cr: &Context, b: Button, r: Rect, ink: u32) {
 
 /// Design 004 §10: filled 16px icons on a 24-unit grid, marks in the fill's ink colour.
 pub fn icon(cr: &Context, s: &Settings, path: &Path, dir: bool, open: bool, x: f64, cy: f64) {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // vrex (design 003): folders and plain files are Codicons; the coloured file badges stay.
+    let badged = matches!(ext.as_str(), "py" | "ipynb" | "csv" | "tsv" | "md" | "markdown" | "lua" | "pdf");
+    if crate::chrome::vrex(s) && (dir || !badged) {
+        let (name, colour) = if dir { (if open { "open" } else { "folder" }, "colors.icon_folder") } else { ("file", "colors.icon_file") };
+        if crate::chrome::codicon(cr, name, vvim_core::tiles::Rect { x, y: cy - 8.0, w: 16.0, h: 16.0 }, 16.0, s.color(colour)) {
+            return;
+        }
+    }
     let _ = cr.save();
     cr.translate(x, cy - 8.0);
     cr.scale(16.0 / 24.0, 16.0 / 24.0);
     let ink = s.color("colors.on_fill");
-    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let rounded = |cr: &Context, x: f64, y: f64, w: f64, h: f64, r: f64| {
         cr.new_sub_path();
         cr.arc(x + w - r, y + r, r, -PI / 2.0, 0.0);
@@ -599,6 +627,17 @@ mod tests {
         t.rebuild();
         assert_eq!(t.rows.len(), 5);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_lone_folder_has_no_row_when_flat() {
+        let dir = scratch("flat");
+        let mut t = Tree { flat: true, ..Tree::default() };
+        t.set_root(&dir);
+        assert!(t.rows.iter().all(|r| r.kind == Kind::Entry) && !t.rows.is_empty());
+        t.extra.push(dir.join("data"));
+        t.rebuild();
+        assert_eq!(t.rows[0].kind, Kind::Root, "two folders keep their rows");
     }
 
     #[test]

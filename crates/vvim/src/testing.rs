@@ -53,8 +53,16 @@ impl Tests {
         Some((self.dir.join(file), line))
     }
 
-    pub fn select(&mut self, i: usize) {
-        self.selected = i.min(self.tests.len().saturating_sub(1));
+    /// A click: a test row selects it; design 003's buttons open the failure or run again.
+    pub fn click(&mut self, i: usize) -> Outcome {
+        match i {
+            TESTS_OPEN => self.place(self.selected).map_or(Outcome::Keep, |(path, line)| Outcome::OpenAt(path, line)),
+            TESTS_AGAIN => Outcome::TestAgain,
+            _ => {
+                self.selected = i.min(self.tests.len().saturating_sub(1));
+                Outcome::Keep
+            }
+        }
     }
 
     pub fn key(&mut self, key: gtk4::gdk::Key, _state: gtk4::gdk::ModifierType) -> Outcome {
@@ -76,6 +84,9 @@ impl Tests {
     /// Header with the counts, the tests on the left (✓ ✗ ○ !), the selected one's
     /// report (or pytest's output) on the right.
     pub fn draw(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, usize)> {
+        if crate::chrome::popups003(s) {
+            return self.draw003(cr, s, dim, r);
+        }
         let count = |o: pytest::Outcome| self.results.values().filter(|r| r.outcome == o).count();
         let (passed, failed) = (count(pytest::Outcome::Passed), count(pytest::Outcome::Failed) + count(pytest::Outcome::Error));
         let mut extra = vec![(format!("{passed} passed"), s.color("colors.run_tag"))];
@@ -94,29 +105,31 @@ impl Tests {
         let row = 26.0;
         let list = Rect { w: body.w * 0.45, ..body };
         popup::boxed(cr, s, list, "pytest", Some(&format!("{} tests", self.tests.len())));
-        let fit = ((list.h - 28.0) / row).max(1.0) as usize;
-        if self.selected < self.top {
-            self.top = self.selected;
-        } else if self.selected >= self.top + fit {
-            self.top = self.selected + 1 - fit;
-        }
         let mut hits = Vec::new();
-        for (i, t) in self.tests.iter().enumerate().skip(self.top).take(fit) {
-            let rr = Rect { x: list.x + 6.0, y: list.y + 14.0 + (i - self.top) as f64 * row, w: list.w - 12.0, h: row };
-            if i == self.selected {
-                rgb(cr, s.color("colors.select"));
-                cr.rectangle(rr.x, rr.y, rr.w, rr.h);
-                let _ = cr.fill();
+        {
+            let fit = ((list.h - 28.0) / row).max(1.0) as usize;
+            if self.selected < self.top {
+                self.top = self.selected;
+            } else if self.selected >= self.top + fit {
+                self.top = self.selected + 1 - fit;
             }
-            let (mark, colour) = match self.results.get(&t.id).map(|r| r.outcome) {
-                Some(pytest::Outcome::Passed) => ("✓", s.color("colors.run_tag")),
-                Some(pytest::Outcome::Failed | pytest::Outcome::Error) => ("✗", s.color("colors.error")),
-                Some(pytest::Outcome::Skipped) => ("○", s.color("colors.name_tag")),
-                None => ("·", s.color("colors.name_tag")),
-            };
-            popup::text(cr, &layout, &f, mark, colour, rr.x + 10.0, (rr.y, rr.h));
-            popup::clipped(cr, &layout, &f, &t.id, s.color("colors.fg"), rr.x + 30.0, (rr.y, rr.h), rr.w - 40.0);
-            hits.push((rr, i));
+            for (i, t) in self.tests.iter().enumerate().skip(self.top).take(fit) {
+                let rr = Rect { x: list.x + 6.0, y: list.y + 14.0 + (i - self.top) as f64 * row, w: list.w - 12.0, h: row };
+                if i == self.selected {
+                    rgb(cr, s.color("colors.select"));
+                    cr.rectangle(rr.x, rr.y, rr.w, rr.h);
+                    let _ = cr.fill();
+                }
+                let (mark, colour) = match self.results.get(&t.id).map(|r| r.outcome) {
+                    Some(pytest::Outcome::Passed) => ("✓", s.color("colors.run_tag")),
+                    Some(pytest::Outcome::Failed | pytest::Outcome::Error) => ("✗", s.color("colors.error")),
+                    Some(pytest::Outcome::Skipped) => ("○", s.color("colors.name_tag")),
+                    None => ("·", s.color("colors.name_tag")),
+                };
+                popup::text(cr, &layout, &f, mark, colour, rr.x + 10.0, (rr.y, rr.h));
+                popup::clipped(cr, &layout, &f, &t.id, s.color("colors.fg"), rr.x + 30.0, (rr.y, rr.h), rr.w - 40.0);
+                hits.push((rr, i));
+            }
         }
         let detail = Rect { x: list.x + list.w + 16.0, w: body.w - list.w - 16.0, ..body };
         let report = self.tests.get(self.selected).and_then(|t| self.results.get(&t.id));
@@ -135,6 +148,138 @@ impl Tests {
             popup::clipped(cr, &layout, &code, l, s.color("colors.fg"), detail.x + 14.0, (detail.y + 14.0 + i as f64 * 22.0, 22.0), detail.w - 28.0);
         }
         hits
+    }
+}
+
+/// Design 003's buttons on the tests page, as row indices no test list reaches.
+const TESTS_OPEN: usize = usize::MAX;
+const TESTS_AGAIN: usize = usize::MAX - 1;
+
+impl Tests {
+    /// Design 003: the counts and "run again" first; the tests grouped by file on the left;
+    /// the selected test's report on the right with one action, "open line N".
+    fn draw003(&mut self, cr: &Context, s: &Settings, dim: Rect, r: Rect) -> Vec<(Rect, usize)> {
+        let count = |o: pytest::Outcome| self.results.values().filter(|r| r.outcome == o).count();
+        let (passed, failed, skipped) = (count(pytest::Outcome::Passed), count(pytest::Outcome::Failed) + count(pytest::Outcome::Error), count(pytest::Outcome::Skipped));
+        let context = self.dir.strip_prefix(&self.from).ok().filter(|d| !d.as_os_str().is_empty()).map_or_else(|| popup::short_path(&self.dir), |d| format!("{}/", d.display()));
+        let head = Header { tag: "tests", tag_colour: s.color("colors.run_tag"), extra: &[], context: &context, key: "Alt+Shift+R" };
+        let body = popup::shell(cr, s, dim, r, &head, &[]);
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold, code) = (popup::font(s, false), popup::font(s, true), popup::code_font(s));
+        let muted = s.color("colors.name_tag");
+        let mut hits = Vec::new();
+        let bw = popup::button003_w(cr, s, "run again", "Alt+Shift+R");
+        let again = popup::button003(cr, s, body.x + body.w - bw, body.y + 4.0, "run again", "Alt+Shift+R", true, s.color("colors.on_fill"), popup::boundary(s));
+        hits.push((again, TESTS_AGAIN));
+        let band = (again.y, again.h);
+        let mut x = body.x;
+        for (n, word, colour) in [(passed, "passed", s.color("colors.fg")), (failed, "failed", s.color("colors.error")), (skipped, "skipped", s.color("colors.fg"))] {
+            if n == 0 && word != "passed" {
+                continue;
+            }
+            x += popup::text(cr, &layout, &bold, &n.to_string(), colour, x, band) + 4.0;
+            x += popup::text(cr, &layout, &f, word, if word == "failed" { colour } else { s.color("colors.fg") }, x, band) + 16.0;
+        }
+        let took = match self.took {
+            Some(t) => format!("{:.2} s", t.as_secs_f64()),
+            None => format!("running {:.1} s", self.started.elapsed().as_secs_f64()),
+        };
+        popup::text(cr, &layout, &code, &took, muted, x, band);
+        rgb(cr, s.color("colors.gap"));
+        cr.rectangle(body.x - 16.0, body.y + 48.0, body.w + 32.0, 1.0);
+        let _ = cr.fill();
+        let below = Rect { y: body.y + 56.0, h: (body.h - 56.0).max(0.0), ..body };
+        let list = Rect { w: below.w * 0.5, ..below };
+        self.list003(cr, s, &layout, Rect { y: list.y - 14.0, h: list.h + 14.0, ..list }, &mut hits);
+        rgb(cr, s.color("colors.gap"));
+        cr.rectangle(list.x + list.w + 4.0, below.y - 8.0, 1.0, below.h + 8.0);
+        let _ = cr.fill();
+        let detail = Rect { x: list.x + list.w + 20.0, w: below.w - list.w - 20.0, ..below };
+        let test = self.tests.get(self.selected);
+        let report = test.and_then(|t| self.results.get(&t.id));
+        let text = report.map_or("", |r| if r.text.is_empty() { r.message.as_str() } else { r.text.as_str() });
+        let mut y = detail.y + 4.0;
+        if let (Some(t), Some(r)) = (test, report) {
+            let (mark, colour) = match r.outcome {
+                pytest::Outcome::Passed => ("✓", s.color("colors.run_tag")),
+                pytest::Outcome::Failed | pytest::Outcome::Error => ("×", s.color("colors.error")),
+                pytest::Outcome::Skipped => ("⊘", muted),
+            };
+            popup::text(cr, &layout, &f, mark, colour, detail.x, (y, 26.0));
+            let line = self.place(self.selected).map(|(_, l)| format!("line {l}")).unwrap_or_default();
+            let lw = popup::width_of(&layout, &code, &line);
+            popup::text(cr, &layout, &code, &line, muted, detail.x + detail.w - lw, (y, 26.0));
+            let name = t.id.strip_prefix(&format!("{}::", t.file)).unwrap_or(&t.id);
+            popup::clipped(cr, &layout, &bold, name, s.color("colors.fg"), detail.x + 20.0, (y, 26.0), detail.w - lw - 32.0);
+            y += 34.0;
+        }
+        let output = self.output.join("\n");
+        let shown = if text.is_empty() { output.as_str() } else { text };
+        let lines: Vec<&str> = shown.lines().collect();
+        let open = report.is_some_and(|r| r.outcome != pytest::Outcome::Passed) && self.place(self.selected).is_some();
+        let bottom = detail.y + detail.h - if open { 44.0 } else { 0.0 };
+        let fit = ((bottom - y) / 20.0).max(0.0) as usize;
+        let from = if text.is_empty() { lines.len().saturating_sub(fit) } else { 0 };
+        for (i, l) in lines.iter().skip(from).take(fit).enumerate() {
+            // pytest marks the failing line `>` and the error `E`: the error in red.
+            let colour = if l.starts_with('E') { s.color("colors.error") } else { s.color("colors.fg") };
+            popup::clipped(cr, &layout, &code, l, colour, detail.x, (y + i as f64 * 20.0, 20.0), detail.w);
+        }
+        if open && let Some((_, n)) = self.place(self.selected) {
+            let b = popup::button003(cr, s, detail.x, detail.y + detail.h - 30.0, &format!("open line {n}"), "", false, s.color("colors.fg"), popup::boundary(s));
+            hits.push((b, TESTS_OPEN));
+        }
+        hits
+    }
+
+    /// Design 003: tests grouped under their file (a heading row with the file), the test's
+    /// own name indented, its time on the right; marks differ in shape, not only colour.
+    fn list003(&mut self, cr: &Context, s: &Settings, layout: &gtk4::pango::Layout, list: Rect, hits: &mut Vec<(Rect, usize)>) {
+        let (f, code) = (popup::font(s, true), popup::code_font(s));
+        let row = 26.0;
+        // Display rows: a file heading (None) before each file's first test.
+        let mut rows: Vec<(Option<usize>, &str)> = Vec::new();
+        for (i, t) in self.tests.iter().enumerate() {
+            if rows.last().is_none_or(|(_, file)| *file != t.file) {
+                rows.push((None, &t.file));
+            }
+            rows.push((Some(i), &t.file));
+        }
+        let fit = ((list.h - 28.0) / row).max(1.0) as usize;
+        let at = rows.iter().position(|(i, _)| *i == Some(self.selected)).unwrap_or(0);
+        // `top` counts display rows here; keep the selected test's file heading in view when it fits.
+        if at < self.top + 1 {
+            self.top = at.saturating_sub(1);
+        } else if at >= self.top + fit {
+            self.top = at + 1 - fit;
+        }
+        for (n, (i, file)) in rows.iter().enumerate().skip(self.top).take(fit) {
+            let rr = Rect { x: list.x + 6.0, y: list.y + 14.0 + (n - self.top) as f64 * row, w: list.w - 12.0, h: row };
+            let Some(i) = *i else {
+                crate::tree::icon(cr, s, Path::new(file), false, false, rr.x + 14.0, rr.y + row / 2.0);
+                popup::clipped(cr, layout, &f, file, s.color("colors.fg"), rr.x + 40.0, (rr.y, rr.h), rr.w - 48.0);
+                continue;
+            };
+            let t = &self.tests[i];
+            if i == self.selected {
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(s.color("colors.run_tag")));
+            }
+            let report = self.results.get(&t.id);
+            let (mark, colour) = match report.map(|r| r.outcome) {
+                Some(pytest::Outcome::Passed) => ("✓", s.color("colors.run_tag")),
+                Some(pytest::Outcome::Failed | pytest::Outcome::Error) => ("✗", s.color("colors.error")),
+                Some(pytest::Outcome::Skipped) => ("⊘", s.color("colors.name_tag")),
+                None => ("·", s.color("colors.name_tag")),
+            };
+            popup::text(cr, layout, &popup::font(s, false), mark, colour, rr.x + 40.0, (rr.y, rr.h));
+            let name = t.id.strip_prefix(&format!("{}::", t.file)).unwrap_or(&t.id);
+            // A narrow list keeps the name and drops the time.
+            let took = report.filter(|r| r.outcome != pytest::Outcome::Skipped && rr.w > 300.0).map(|r| popup::millis(std::time::Duration::from_secs_f64(r.seconds))).unwrap_or_default();
+            let tw = popup::width_of(layout, &code, &took);
+            popup::text(cr, layout, &code, &took, s.color("colors.name_tag"), rr.x + rr.w - 10.0 - tw, (rr.y, rr.h));
+            popup::clipped(cr, layout, &code, name, s.color("colors.fg"), rr.x + 60.0, (rr.y, rr.h), rr.w - 82.0 - tw);
+            hits.push((rr, i));
+        }
     }
 }
 

@@ -40,14 +40,14 @@ pub struct Agent {
     pub live: Option<i64>,
     /// Bumped on each edit; an idle timer only closes the tile if no edit came after it.
     pub edits: u64,
-    /// The file last written, shown once a burst of events settles.
-    pending: Option<PathBuf>,
+    /// The files written in this burst, in write order, shown once its events settle.
+    pending: Vec<PathBuf>,
     monitors: HashMap<PathBuf, gio::FileMonitor>,
 }
 
 impl Agent {
     pub fn new(tab: i64, win: i64, program: String, folder: PathBuf) -> Self {
-        Agent { tab, program, folder, win, live: None, edits: 0, pending: None, monitors: HashMap::new() }
+        Agent { tab, program, folder, win, live: None, edits: 0, pending: Vec::new(), monitors: HashMap::new() }
     }
 
     /// Watches `top` and its folders under the agent's folder; each file written, created or
@@ -172,7 +172,11 @@ impl App {
         } else {
             path
         };
-        if agent.pending.replace(path).is_none() {
+        // One patch can write several files within milliseconds: each is kept, in write order.
+        let first = agent.pending.is_empty();
+        agent.pending.retain(|p| *p != path);
+        agent.pending.push(path);
+        if first {
             glib::timeout_add_local_once(Duration::from_millis(200), move || {
                 with(|a| a.agent_show(win));
             });
@@ -184,11 +188,18 @@ impl App {
         self.refresh_tree(true);
         let live_tile = self.settings.flag("agent.live_tile");
         let idle = Duration::from_secs_f64(self.settings.num("agent.idle"));
+        let animations = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        let follow = if animations { self.settings.text("agent.follow") } else { "line" }.to_string();
+        let speed = self.settings.num("agent.follow_speed");
         let Some(agent) = self.agents.iter_mut().find(|a| a.win == win) else { return };
-        let Some(path) = agent.pending.take().filter(|_| live_tile) else { return };
+        let paths = std::mem::take(&mut agent.pending);
+        if paths.is_empty() || !live_tile {
+            return;
+        }
+        let paths: Vec<Value> = paths.iter().map(|p| p.display().to_string().into()).collect();
         agent.edits += 1;
         let (edits, live) = (agent.edits, agent.live.unwrap_or(-1));
-        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').agent_show(...)".into(), Value::Array(vec![win.into(), live.into(), path.display().to_string().into()])], Some(Box::new(move |r| {
+        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').agent_show(...)".into(), Value::Array(vec![win.into(), live.into(), Value::Array(paths), follow.into(), speed.into()])], Some(Box::new(move |r| {
             with(|a| {
                 let live = r.ok().as_ref().and_then(|v| screen::handle_number(v).or_else(|| v.as_i64())).filter(|w| *w > 0);
                 if let Some(agent) = a.agents.iter_mut().find(|a| a.win == win) {
@@ -261,12 +272,15 @@ fn folder_wanted(root: &Path, path: &Path) -> bool {
 /// an editor's swap or backup file.
 pub fn wanted(root: &Path, path: &Path) -> bool {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = name.starts_with(".#") || name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".tmp") || name == "4913";
+    // Atomic writes go through `<name>.tmp.<pid>.<hex>` (or `.tmp`), renamed over the file.
+    // shortcut: a real file named like `data.tmp.csv` isn't shown either; match `.tmp.<digits>.` if one turns up.
+    let temp = name.starts_with(".#") || name.ends_with('~') || name.ends_with(".swp") || name.ends_with(".tmp") || name.contains(".tmp.") || name == "4913";
     let hidden = path.strip_prefix(root).unwrap_or(path).components().any(|c| {
         let c = c.as_os_str().to_string_lossy();
         skipped(&c) || (c.starts_with('.') && c.len() > 1 && c != "..")
     });
-    !temp && !hidden && path.is_file()
+    // shortcut: files over 4 MB (build output, data) aren't opened, as loading one stalls Neovim; raise it if agents edit bigger text files.
+    !temp && !hidden && path.metadata().is_ok_and(|m| m.is_file() && m.len() <= 4 << 20)
 }
 
 #[cfg(test)]
@@ -279,12 +293,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(".vvim-agent-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
-        for f in ["src/main.rs", "src/main.rs~", "src/.main.rs.swp", "target/out.rs"] {
+        for f in ["src/main.rs", "src/main.rs~", "src/.main.rs.swp", "src/main.rs.tmp.4242.9f3a1c", "target/out.rs"] {
             std::fs::write(dir.join(f), "").unwrap();
         }
         assert!(wanted(&dir, &dir.join("src/main.rs")));
         assert!(!wanted(&dir, &dir.join("src/main.rs~")));
         assert!(!wanted(&dir, &dir.join("src/.main.rs.swp")));
+        assert!(!wanted(&dir, &dir.join("src/main.rs.tmp.4242.9f3a1c")));
         assert!(!wanted(&dir, &dir.join("target/out.rs")));
         assert!(!wanted(&dir, &dir.join("src")));
         assert!(folder_wanted(&dir, &dir.join("src")));

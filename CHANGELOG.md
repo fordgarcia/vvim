@@ -1,5 +1,168 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.63 (2026-11-19): a menu on workspaces
+
+- **Right-click a workspace** (the top bar's tabs, or the vrex sidebar's rows): rename…, move left, move right, change folder…, new workspace, close workspace. Renaming asks on the command line; an empty name goes back to the folder's. Moving swaps the two workspaces' numbers, so Alt+1…9 follow the new order.
+
+## VVIM 0.8.0-alpha.62 (2026-11-19): headings land at the top, hover, one scrollbar style
+
+- **Fix: contents headings** clicked above where you are reading now land at the top of the view and stay lit; before, the page settled with the heading mid-view and the heading above it lit.
+- **Hover:** buttons and rows show they can be clicked: the pointer turns into a hand and the target gets a faint fill, in both rices and in popups.
+- **One scrollbar style** everywhere, the PDF view's: lists, the settings page, popups, the sideways bar and the contents panel (which now has one). Notebook tables' bars use the same focus colour.
+- **Pane headers (vrex)** show the file's name only; its folder is in the footer already. Setting: `rice.pane_path` (off).
+- **Bigger × buttons** (24 px) on the contents panel, workspace rows, tree rows and the notice.
+
+## VVIM 0.8.0-alpha.61 (2026-11-19): agent edits replayed live, PDF colour modes, sideways scrollbar; fixes
+
+- **Agent mode follows the edit as it happens** (new default): each file the agent saves is replayed in its tile, the cursor walking through the changed lines; added lines light green, changed ones yellow, removed ones get a "− N lines removed" mark. The marks fade 2 s after. A save replays in about 1.5 s at most, so the tile keeps up with the agent. Several files saved at once are shown one after another. Move the cursor or type in the tile and the replay stops. Settings: `agent.follow` (cursor, or line for the old jump to the first change), `agent.follow_speed`. With reduced motion it jumps.
+- **Document color mode** (replaces "dark PDF pages"): Day, Night (the old dark pages), Night Contrast, Sepia, Sepia Contrast, Twilight and Console, for the pages and the contents thumbnails. A config with dark PDF pages on starts in Night. Setting: `document.color_mode`.
+- **Sideways scrollbar:** with wrap off (Alt+W), a tile whose lines are wider than it has a bar along its bottom; drag it or click it to scroll sideways. Setting: `tiles.hscrollbar`.
+- **Workspaces (vrex):** the "N tiles" count after a workspace's name is now a setting, off by default: `tree.workspace_tiles`.
+- **PDFs open at once:** the pages show straight away and the text (search, cursor) follows a moment later; a long PDF took about a second before anything showed.
+- **Fix: clicking a heading in the contents** lit the heading above it; the clicked one stays lit now, and the cursor lands on the heading's own line, not near it.
+- **Fixes (agent mode):** a big file an agent writes (over 4 MB) is no longer opened; an agent's temporary files are never shown; a failed open no longer moves the cursor in another file.
+
+## VVIM 0.8.0-alpha.60 (2026-11-19): contents for PDFs and documents; UI fixes
+
+- **Contents (Alt+Shift+O)**, in both rices: a panel at the left of a PDF, Markdown file or notebook.
+  - **Headings:** the document's headings by level (like Heading 1, 2, 3), the one you are reading marked. Click one and it goes to the top of the view. A PDF's come from its bookmarks, or, when it has none, from the lines set in larger type than its text.
+  - **Pages (PDFs):** every page as a small picture with its number; the page you are reading is ringed and stays in view. Click one to go there.
+  - With the vrex rice, a contents button leads the pane's buttons. Settings: `contents.width`, `rice.contents_button`.
+- **File tree (vrex):** a workspace's one folder is the heading only; its files start right under it.
+- **Workspaces (vrex):** the count after a workspace's name reads "2 tiles".
+- **Keys:** keys that do the same read "Alt+F / Alt+P" (it read like Alt+F then P).
+- **Settings:** each setting's help is one short sentence in both rices; nothing is cut off mid-word.
+- **Keys pressed box** sits above the panes' footers instead of over their counts.
+- **Fix:** a page's title (find file, change folder) no longer shows its tile's name for a moment.
+- **Audio visualizer:** quiet noise no longer leaves thin lines above the statusline.
+
+## VVIM 0.8.0-alpha.59 (2026-11-19): create launch.json from the notice; fixes
+
+With the vrex rice:
+- **"create launch.json":** when Alt+L finds no `.vscode/launch.json`, the notice has a link that writes a starter one (run the focused file with debugpy) and opens it.
+- **Settings:** the categories column has its own shade, as in the reference.
+- **Fix:** find file's "3 matches" line no longer covers the panes' footers; the count is in the search field.
+
+Fixes in both rices:
+- Alt+L in a workspace without a folder says so, instead of reading the launch.json of the folder VVIM started in.
+- Clicking a theme card while `theme` is set in vvim.lua says it is locked there (it said "not a valid value").
+
+## VVIM 0.8.0-alpha.58 (2026-11-19): sliders you can drag; transparency back to 0
+
+- **Sliders** can be held and dragged (before, only a click moved them). With the vrex rice they look as in the fixed design: a green track up to a light thumb, with tick marks.
+- **Fix:** turning transparency back to 0 takes effect at once; before, it needed a restart.
+
+## VVIM 0.8.0-alpha.57 (2026-11-18): the settings page and sidebar, to the design 003 reference
+
+With the vrex rice:
+- **Settings in groups:** appearance reads COLOUR, FRAME, CORNERS, CODE, INTERFACE and WELCOME, and settings that depend on another sit indented under it (frame font, pane gap and pane buttons under rice; corner radius under corner style).
+- **Short help under each label** instead of a long line across the page.
+- **Theme** as palette cards (click one), with its name, its place in the list and an **all themes** link to the Alt+T tray.
+- **Rice and corner style** as small previews of each choice.
+- **Sliders** with tick marks, a blue thumb and their unit ("8 px").
+- **Search settings** is a quiet row at the top of the categories.
+- **Notices** in a pane's message row get a ⚠, their subject in the code font, and a × to dismiss them.
+- **Footer:** the mode is a filled pill; errors and warnings read ×0 ▲0.
+- **Sidebar:** the folder's name is a small heading, and folders have chevrons.
+
+## VVIM 0.8.0-alpha.56 (2026-11-18): design 003, closer to its mockups; crash fixes
+
+With the vrex rice:
+- **Icons:** the sidebar, file tree, pane buttons, menus and settings categories use the Codicons set (installed with the package as a font). The default rice keeps its own icons.
+- **The sidebar's logo** no longer has the palette stripes. The palette button is filled while the themes tray is open.
+- **Every page** (find file, change folder, keys, run, tests, variables, settings) has its own icon and only its name in the header. Details such as the folder or the exit code moved into the page and its footer.
+- **Search fields** are slimmer, say what to type, and show the count inside on the right ("4 of 4 files", "74 actions").
+- **Find file:** each file's folder follows its name, with its git letter at the right end.
+- **Change folder:** "for workspace 1 … only" under the field; recent folders and "in <folder>" as groups; the chosen folder's contents with **open here** and **new workspace** buttons.
+- **Keys:** a **change keys in settings** button; function keys read F5, F8…; Enter and Esc by name.
+- **Run:** the command and folder at the top with the status (✓ exited 0 / × exited 1, the time) and **run again** (or **stop**); stderr lines get a red bar; the footer has the file and line counts.
+- **Tests:** the counts and **run again** at the top; the selected test's report beside the list, with **open line N**.
+- **Settings:** categories have icons; changing a key opens its row and moves the rows under it down instead of covering them.
+- **Python menu:** a heading names the project; each Python's version sits on the right.
+- **Unsaved changes:** each file shows its icon, name and folder.
+
+Fixes:
+- A notebook whose Python has no Jupyter kernel installed no longer crashes VVIM when the kernel menu opens; it says to install ipykernel.
+- Run, tests and the debugger keep reading a program's output after a line that isn't UTF-8 (before, the output stopped and the program could hang).
+- A window event that arrives while VVIM is busy with another is skipped instead of closing VVIM.
+- Page titles and footers show with animations off ("change folder", not "folder").
+- "1 line", "1 item" instead of "1 lines".
+
+## VVIM 0.8.0-alpha.55 (2026-11-18): the vrex sidebar, design 003
+
+- **The vrex sidebar's logo** now has the theme's colours as five small stripes after the VVIM wordmark; they change with the theme.
+- **Sidebar headings** ("WORKSPACES", a notebook's "OUTLINE") are small uppercase labels, like the settings page's categories.
+- This follows the vrex rice; there is no setting for it.
+
+## VVIM 0.8.0-alpha.54 (2026-11-18): the settings page and every popup redesigned (vrex)
+
+With the vrex rice and **popup style** set to `vrex` (the default):
+- **Settings page:**
+  - categories have small tinted tiles under LOOK / WORK / SYSTEM headings, and the selected category names the page (the "appearance · 26 settings" block is gone);
+  - every control sits in one column right after its label, with the help under it;
+  - choices with 2–5 options show them all as a segmented control (corner style, popup style…) when they fit;
+  - sliders have a thicker track with their number in a box beside it;
+  - an off switch keeps a visible edge;
+  - a font row shows its font in that font.
+- **Changing a key** (Settings › keybinds) opens under its row instead of a box over the page.
+- **Find file:** the info box is gone; the preview's header shows the name, lines, size and git state.
+- **Tests:** grouped under their file, with ✓ ✗ ⊘ marks and each test's time.
+- **Variables:** a table with column names; sizes right-aligned.
+- **Right-click menus:** line icons beside the items; the Python and launch menus mark the chosen row with a dot.
+- **Themes (Alt+T):** palette cards with their names, the chosen one large.
+- **Unsaved changes:** a centred dialog over the dimmed window. Discard sits on the left, cancel and save (focused) on the right.
+
+`popup style` = `default` keeps all of these as they were.
+
+## VVIM 0.8.0-alpha.53 (2026-11-18): redesigned popups in the vrex rice
+
+- **New: the vrex rice's popups follow design 003.** Find file, change folder, keys, run, tests, unsaved changes and the keybind dialog now share:
+  - an outlined search field with a magnifier, the query in the code font and a thin caret;
+  - small uppercase group headings on a hairline instead of boxes;
+  - plain buttons: one filled, the rest outlined, each with its key dimmed inside.
+- **The keys page** fills the tile in columns, each action with its keys right beside it.
+- **Page footers** name the page (FILES, KEYS, RUN, TESTS…) and show its folder instead of "PICKER [no file]".
+- **New setting "popup style"** (`rice.popups`, vrex only): `vrex` (the default) or `default` to keep the earlier vrex popups exactly as they were. The default rice's popups don't change.
+
+## VVIM 0.8.0-alpha.52 (2026-11-17): move the bars and panels; crash and freeze fixes
+
+- **New: put the bars and panels where you want them** (Settings, or `vvim.lua`):
+  - **top bar place** (`topbar.edge`): top or bottom (above the statusline there);
+  - **statusline place** (`statusline.edge`): bottom or top (under the top bar);
+  - **tree place** (`tree.side`): left or right of the tiles. The browser's tab list and vrex's sidebar follow it, and its edge still drags to resize;
+  - **debug panel place** (`debug.side`): the right or left edge, or under the tiles, where its call stack, variables and output sit side by side (**debug panel height**, `debug.height`).
+  The defaults keep today's layout exactly. Dragging parts to an edge (an edit mode, like KDE Plasma's) comes next.
+- **Fixed: find file could freeze VVIM for good** when the selected entry was a named pipe (some tools leave them in project folders). Its preview now reads regular files only.
+- **Fixed: a click landing just as a menu or the themes list changed could crash VVIM.**
+- **Fixed: the new window buttons' maximize and close crashed VVIM** (caught in testing before release).
+- Smaller: hover highlights no longer stick when leaving a right-side tree; closed windows leave nothing behind in memory.
+
+## VVIM 0.8.0-alpha.51 (2026-11-17): window buttons in the top bar
+
+- **New: on desktops with title bars (Ubuntu, GNOME, KDE…), the window's minimize, maximize and close buttons move into VVIM's top bar**, and the desktop's own title bar goes away, as Windows apps do. Drag the top bar's empty space to move the window; double-click it to maximize. The buttons follow your desktop's button layout (Ubuntu: all three; GNOME's default: close only). Close still asks about unsaved files.
+- Tiling window managers (Hyprland, Sway, niri, i3…) draw no title bars, so nothing changes there. Setting "window buttons" (`topbar.window_controls`): auto (the default), on or off. In the vrex rice, and whenever the top bar is hidden (zen), the desktop's title bar stays.
+
+## VVIM 0.8.0-alpha.50 (2026-11-17): find file opens at once
+
+- **Fixed: find file (Alt+P / Alt+F / Alt+E) froze the window in big folders** while it listed the files. It now opens at once, says "reading …" in the statusline, and the list fills in a moment later. While it reads, Enter doesn't create a new file (the file may exist and not be listed yet); Ctrl+N still does.
+- **Fixed: ad-blocking lists downloaded through a Wi-Fi login page** (hotel, train, campus) replaced the real list with that page. A download that is a web page is now thrown away and the last good copy kept.
+- **Fixed:** closed PDF tiles kept their opened document in memory until VVIM quit.
+
+## VVIM 0.8.0-alpha.49 (2026-11-17): no more frozen keys after a preview
+
+- **Fixed: every key stopped working after closing a preview** (most often after clicking in it). The preview no longer takes the keyboard, and if the keyboard focus is ever lost (a closed preview or browser page), VVIM takes it back by itself.
+- **Fixed: the Markdown preview reloaded on every cursor move.** Moving now only scrolls it; it reloads when the text changes.
+- **Fixed:** closing a previewed file with `:bwipe` could leave its preview tile open.
+- **Changed:** Alt+R on a Markdown or HTML file without WebKitGTK no longer starts an install; it says what is missing (Alt+W installs it).
+
+## VVIM 0.8.0-alpha.48 (2026-11-17): previews, places kept, wide tables
+
+- **New: Markdown and HTML previews.** Alt+R on a `.md` or `.html` file opens a preview tile beside it (Alt+R there again, or on the preview, closes it); in vrex the pane header also gets a preview button (an eye, setting "preview button"). Markdown is drawn in the theme's colours and follows as you type and move the cursor; HTML reloads when you save. Alt+R still runs every other file. Needs WebKitGTK, as the browser does.
+- **Files keep their place.** Going back to a file shows it where you left it (cursor and scroll), in any tile, even after its tile was closed. A PDF comes back at the same page and spot, also after reading another PDF in the same tile.
+- **Wide notebook tables scroll sideways.** A table (a pandas DataFrame) wider than the tile gets a bar under it; the sideways wheel or Shift+wheel over the cell scrolls it, and the bar follows the tile's width. New setting "wide tables scroll" (`notebook.table_scroll`). A sideways wheel or touchpad swipe now also scrolls text sideways and pans zoomed PDFs.
+- **Corners match everywhere.** Selected rows (tree, lists, menus) and dialog buttons follow "corner style" like the panes do: round in vrex, square in the default rice, smooth with macOS.
+- **Fixed:** the buttons of the unsaved-changes, Neovim and keybind dialogs in vrex sat on the footer, with its text showing behind them; they now sit above the `❯` row.
+
 ## VVIM 0.8.0-alpha.47 (2026-11-17): see-through backgrounds
 
 - **New: "transparency"** (`window.transparency`, appearance, 0 to 0.9; 0 = off, the default). The backgrounds become see-through, with the compositor's blur behind: tiles, gaps, top bar, statusline, tree, vrex's sidebar and cards, popups, menus and the debug panel. **Text, icons, plots, PDF pages and web pages stay solid**, and so do coloured blocks (mode, workspace, selected rows, the cursor line).

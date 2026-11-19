@@ -144,6 +144,76 @@ function M.page_open(kind)
   return { win, buf, empty and -1 or origin }
 end
 
+-- The Markdown / HTML preview (Alt+R, a tile's preview button): a page tile beside the file,
+-- whose WebKit page VVIM places. Markdown follows the text as it is typed and the cursor as
+-- it moves; HTML reloads when saved (a reload per key would restart its scripts).
+local preview -- { win, buf, source, timer }
+local function preview_kind(buf)
+  local ext = (vim.api.nvim_buf_get_name(buf):match("%.(%w+)$") or ""):lower()
+  return (ext == "md" or ext == "markdown" or ext == "mkd") and "markdown" or (ext == "html" or ext == "htm" or ext == "xhtml") and "html" or nil
+end
+local function preview_send()
+  if not (preview and vim.api.nvim_buf_is_valid(preview.source) and vim.api.nvim_win_is_valid(preview.win)) then
+    return
+  end
+  local src = preview.source
+  local win = vim.fn.bufwinid(src)
+  notify("preview", preview.win, {
+    path = vim.api.nvim_buf_get_name(src),
+    kind = preview_kind(src),
+    text = table.concat(vim.api.nvim_buf_get_lines(src, 0, -1, false), "\n"),
+    line = win ~= -1 and vim.api.nvim_win_get_cursor(win)[1] or 1,
+  })
+end
+local function preview_soon()
+  if preview then
+    preview.timer:stop()
+    preview.timer:start(150, 0, vim.schedule_wrap(preview_send))
+  end
+end
+local function preview_close()
+  if not preview then
+    return
+  end
+  local p = preview
+  preview = nil
+  p.timer:stop()
+  p.timer:close()
+  pcall(vim.api.nvim_del_augroup_by_name, "vvim_preview")
+  notify("preview", 0)
+  if vim.api.nvim_win_is_valid(p.win) then
+    M.page_close(p.win, math.max(vim.fn.bufwinid(p.source), 0))
+  end
+end
+function M.preview_toggle()
+  local buf = vim.api.nvim_get_current_buf()
+  if preview and (preview.source == buf or preview.buf == buf) then
+    return preview_close()
+  end
+  local kind = preview_kind(buf)
+  if not kind then
+    return
+  end
+  preview_close()
+  local origin = vim.api.nvim_get_current_win()
+  local ids = M.page_open("preview")
+  -- Back to the file: the preview follows it.
+  vim.api.nvim_set_current_win(origin)
+  preview = { win = ids[1], buf = ids[2], source = buf, timer = vim.uv.new_timer() }
+  local g = vim.api.nvim_create_augroup("vvim_preview", { clear = true })
+  local follow = kind == "markdown" and { "TextChanged", "TextChangedI", "BufWritePost", "CursorMoved", "CursorMovedI" } or { "BufWritePost" }
+  vim.api.nvim_create_autocmd(follow, { group = g, buffer = buf, callback = preview_soon })
+  -- Scheduled: Neovim may refuse closing windows inside a wipe.
+  vim.api.nvim_create_autocmd("BufWipeout", { group = g, buffer = buf, callback = function()
+    vim.schedule(preview_close)
+  end })
+  vim.api.nvim_create_autocmd("BufWipeout", { group = g, buffer = ids[2], callback = function()
+    -- Its tile was closed: `preview` stays set until here, so close only VVIM's page.
+    vim.schedule(preview_close)
+  end })
+  preview_send()
+end
+
 --- Closes a page's tile (the last tile of its workspace becomes empty instead) and goes
 --- back to `origin` when it is still there.
 function M.page_close(win, origin)
@@ -299,49 +369,196 @@ vim.api.nvim_create_autocmd("BufWritePost", { callback = function(args)
   vim.b[args.buf].vvim_saved_at = vim.uv.now()
 end })
 
---- The first line the agent changed in the current buffer: against `old` (its lines before
---- the reload), else against git's last commit. nil: unknown (a new or untracked file).
-local function agent_first_change(old, path)
+--- The current buffer's changed hunks, {start_a, count_a, start_b, count_b} each: against
+--- `old` (its lines before the reload), else against git's last commit; a file git doesn't
+--- track is all new. A deletion's count_b is 0 and its start_b the line before.
+local function agent_hunks(old, path)
+  local new = vim.api.nvim_buf_get_lines(0, 0, -1, false)
   if old then
-    local new = vim.api.nvim_buf_get_lines(0, 0, -1, false)
-    local hunks = (vim.text and vim.text.diff or vim.diff)(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices" })
-    local first = hunks and hunks[1]
-    -- {start_a, count_a, start_b, count_b}: a deletion's count_b is 0 and its start_b the line before.
-    return first and first[3] + (first[4] == 0 and 1 or 0)
+    return (vim.text and vim.text.diff or vim.diff)(table.concat(old, "\n") .. "\n", table.concat(new, "\n") .. "\n", { result_type = "indices" }) or {}
   end
-  local diff = vim.fn.systemlist({ "git", "-C", vim.fs.dirname(path), "diff", "--no-color", "-U0", "--", path })
+  local dir = vim.fs.dirname(path)
+  local diff = vim.fn.systemlist({ "git", "-C", dir, "diff", "--no-color", "-U0", "--", path })
+  local hunks = {}
   for _, l in ipairs(vim.v.shell_error == 0 and diff or {}) do
-    local start, count = l:match("^@@ %-%S+ %+(%d+),?(%d*) @@")
-    if start then
-      return tonumber(start) + (count == "0" and 1 or 0)
+    local a, ac, b, bc = l:match("^@@ %-(%d+),?(%d*) %+(%d+),?(%d*) @@")
+    if a then
+      table.insert(hunks, { tonumber(a), tonumber(ac) or 1, tonumber(b), tonumber(bc) or 1 })
     end
+  end
+  local tracked = vim.fn.system({ "git", "-C", dir, "ls-files", "--", path })
+  if #hunks == 0 and (vim.v.shell_error ~= 0 or vim.trim(tracked) == "") then
+    hunks = { { 0, 0, 1, #new } }
+  end
+  return hunks
+end
+
+-- agent.follow = cursor: each save replayed in the live tile, the cursor walking down its
+-- changed lines. Agents write a whole file at once, so this shows the change, not the typing.
+local follow = { gen = 0, ns = vim.api.nvim_create_namespace("vvim_agent_follow"), buf = nil }
+-- About this long per save at most, so the tile keeps up with the agent.
+local FOLLOW_MAX_MS = 1500
+
+local function follow_clear(buf)
+  if vim.api.nvim_buf_is_valid(buf) then
+    vim.api.nvim_buf_clear_namespace(buf, follow.ns, 0, -1)
   end
 end
 
---- Shows `path` in the agent's live tile (made on the agent's right when `live` is gone),
---- reloaded from the disk unless the user changed it there, at its first changed line. The
---- focus stays where it is. Returns the live window.
-function M.agent_show(agent, live, path)
-  local b = vim.fn.bufnr(path)
-  -- shortcut: an agent's write within 2 s of the user saving the same file is skipped too, until that race shows up in practice.
-  if b > 0 and vim.b[b].vvim_saved_at and vim.uv.now() - vim.b[b].vvim_saved_at < 2000 then
-    return live
-  end
-  -- A file not loaded before is compared by git (`agent_first_change`).
-  local old = b > 0 and vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_lines(b, 0, -1, false) or nil
-  if not vim.api.nvim_win_is_valid(live) then
-    if not vim.api.nvim_win_is_valid(agent) then
-      return -1
+--- A replay's marks go 2 s after it ends or stops, unless a newer replay is lighting that buffer.
+local function follow_fade(buf, gen)
+  vim.defer_fn(function()
+    if gen == follow.gen or follow.buf ~= buf then
+      follow_clear(buf)
     end
-    live = vim.api.nvim_open_win(vim.fn.bufadd(path), false, { split = "right", win = agent })
+  end, 2000)
+end
+
+--- The steps of one save's replay: {line, from, to, kind} each, `from`..`to` (0-based) lit;
+--- per line, or per hunk when `speed` is 0.
+local function follow_steps(hunks, speed, count)
+  local steps = {}
+  for _, h in ipairs(hunks) do
+    local a_count, b_start, b_count = h[2], h[3], h[4]
+    if b_count == 0 then
+      local line = math.max(1, math.min(b_start + 1, count))
+      table.insert(steps, { line = line, from = line - 1, to = line - 1, kind = "del", n = a_count })
+    else
+      local kind = a_count == 0 and "add" or "change"
+      if speed == 0 then
+        table.insert(steps, { line = b_start, from = b_start - 1, to = b_start + b_count - 2, kind = kind })
+      else
+        for l = b_start, b_start + b_count - 1 do
+          table.insert(steps, { line = l, from = l - 1, to = l - 1, kind = kind })
+        end
+      end
+    end
   end
+  return steps
+end
+
+local function follow_mark(buf, s)
+  if s.kind == "del" then
+    pcall(vim.api.nvim_buf_set_extmark, buf, follow.ns, s.from, 0, {
+      virt_text = { { " − " .. s.n .. (s.n == 1 and " line removed" or " lines removed"), "DiffDelete" } },
+      virt_text_pos = "eol",
+    })
+  else
+    pcall(vim.api.nvim_buf_set_extmark, buf, follow.ns, s.from, 0, {
+      end_row = s.to + 1,
+      hl_group = s.kind == "add" and "DiffAdd" or "DiffChange",
+      hl_eol = true,
+      -- Over the syntax colours (100): some schemes' Diff groups are a foreground only.
+      priority = 200,
+    })
+  end
+end
+
+--- Replays `queue`'s files in window `live`, one after another; a newer call replaces it.
+local function follow_run(live, queue, speed, gen)
+  local path = table.remove(queue, 1)
+  if not path or gen ~= follow.gen or not vim.api.nvim_win_is_valid(live) then
+    return
+  end
+  local b = vim.fn.bufnr(path)
+  local old = b > 0 and vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_lines(b, 0, -1, false) or nil
+  local buf, steps
   vim.api.nvim_win_call(live, function()
     pcall(vim.cmd.edit, vim.fn.fnameescape(path))
     if not vim.bo.modified then
       pcall(vim.cmd, "silent edit!")
     end
-    local line = agent_first_change(old, path)
-    if line then
+    buf = vim.api.nvim_get_current_buf()
+    -- The edit failed (a swap file, no access): nothing to replay in this file.
+    if vim.fs.normalize(vim.api.nvim_buf_get_name(buf)) ~= vim.fs.normalize(vim.fn.fnamemodify(path, ":p")) then
+      steps = {}
+      return
+    end
+    local hunks, count = agent_hunks(old, path), vim.api.nvim_buf_line_count(0)
+    steps = follow_steps(hunks, speed, count)
+    -- A big save (a new long file) goes from change to change, so it stays within the cap.
+    if #steps > 300 then
+      steps = follow_steps(hunks, 0, count)
+    end
+  end)
+  follow.buf = buf
+  follow_clear(buf)
+  local delay = math.max(1, math.floor(math.min(speed > 0 and speed or 150, FOLLOW_MAX_MS / math.max(#steps, 1))))
+  local expect
+  local i = 0
+  local function step()
+    if gen ~= follow.gen or not vim.api.nvim_win_is_valid(live) or vim.api.nvim_win_get_buf(live) ~= buf then
+      follow_fade(buf, gen)
+      return
+    end
+    -- The user moved the cursor there or is typing in it: the replay stops, the tile is theirs.
+    local here = vim.api.nvim_win_get_cursor(live)
+    if expect and (here[1] ~= expect or (live == vim.api.nvim_get_current_win() and vim.fn.mode() ~= "n")) then
+      follow.gen = follow.gen + 1
+      follow_fade(buf, follow.gen)
+      return
+    end
+    i = i + 1
+    local s = steps[i]
+    if not s then
+      follow_fade(buf, gen)
+      if #queue > 0 then
+        vim.defer_fn(function() follow_run(live, queue, speed, gen) end, 300)
+      end
+      return
+    end
+    local line = math.max(1, math.min(s.line, vim.api.nvim_buf_line_count(buf)))
+    vim.api.nvim_win_call(live, function()
+      vim.api.nvim_win_set_cursor(0, { line, 0 })
+      -- Kept in view without jumping: only a cursor off the screen recentres it.
+      if line < vim.fn.line("w0") or line > vim.fn.line("w$") then
+        vim.cmd("normal! zz")
+      end
+    end)
+    expect = line
+    follow_mark(buf, s)
+    vim.defer_fn(step, delay)
+  end
+  step()
+end
+
+--- Shows the files the agent wrote (`paths`, in write order) in its live tile (made on the
+--- agent's right when `live` is gone), reloaded from the disk unless the user changed them
+--- there. `follow`: "line" shows the last one at its first changed line; "cursor" replays
+--- each in turn. The focus stays where it is. Returns the live window.
+function M.agent_show(agent, live, paths, how, speed)
+  -- shortcut: an agent's write within 2 s of the user saving the same file is skipped too, until that race shows up in practice.
+  local queue = vim.tbl_filter(function(path)
+    local b = vim.fn.bufnr(path)
+    return not (b > 0 and vim.b[b].vvim_saved_at and vim.uv.now() - vim.b[b].vvim_saved_at < 2000)
+  end, paths)
+  if #queue == 0 then
+    return live
+  end
+  if not vim.api.nvim_win_is_valid(live) then
+    if not vim.api.nvim_win_is_valid(agent) then
+      return -1
+    end
+    live = vim.api.nvim_open_win(vim.fn.bufadd(queue[#queue]), false, { split = "right", win = agent })
+  end
+  -- A newer burst replaces a replay still going (and its files not yet started).
+  follow.gen = follow.gen + 1
+  if how == "cursor" then
+    follow_run(live, queue, speed or 30, follow.gen)
+    return live
+  end
+  local path = queue[#queue]
+  local b = vim.fn.bufnr(path)
+  local old = b > 0 and vim.api.nvim_buf_is_loaded(b) and vim.api.nvim_buf_get_lines(b, 0, -1, false) or nil
+  vim.api.nvim_win_call(live, function()
+    pcall(vim.cmd.edit, vim.fn.fnameescape(path))
+    if not vim.bo.modified then
+      pcall(vim.cmd, "silent edit!")
+    end
+    local same = vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
+    local first = same and agent_hunks(old, path)[1]
+    if first then
+      local line = first[3] + (first[4] == 0 and 1 or 0)
       vim.api.nvim_win_set_cursor(0, { math.max(1, math.min(line, vim.api.nvim_buf_line_count(0))), 0 })
       vim.cmd("normal! zz")
     end
@@ -693,6 +910,74 @@ vim.api.nvim_create_autocmd({ "VimEnter", "ColorScheme" }, { group = group, call
 -- What VVIM draws about Neovim: workspaces (tabpages), and per tile its file, git,
 -- diagnostics and language servers. One report, sent at most once per event loop turn.
 local pending = false
+-- A Markdown buffer's headings for the contents panel: { row (0-based), level, text },
+-- outside fenced code; read again only after an edit.
+-- shortcut: ATX headings (#) only; setext ones (a line of === or --- under the text) are left out until someone uses them.
+local outlines = {}
+-- The horizontal scrollbar: with wrap off, a text tile whose widest line is wider than the
+-- tile reports that width, the first column shown and the gutter's width.
+local widest = setmetatable({}, { __mode = "k" })
+local function hbar(win, buf)
+  local bt = vim.bo[buf].buftype
+  if vim.wo[win].wrap or bt == "terminal" or bt == "prompt" or vim.bo[buf].filetype == "pdf" then
+    return nil
+  end
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local known = widest[buf]
+  if not known or known.tick ~= tick then
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local w = 0
+    -- shortcut: past 20000 lines the width is counted in bytes (tabs and wide characters off by a little); count display cells if that shows.
+    local exact = #lines <= 20000
+    for _, l in ipairs(lines) do
+      local n = exact and vim.fn.strdisplaywidth(l) or #l
+      if n > w then
+        w = n
+      end
+    end
+    known = { tick = tick, width = w }
+    widest[buf] = known
+  end
+  local info = vim.fn.getwininfo(win)[1]
+  local view = info.width - info.textoff
+  if known.width <= view then
+    return nil
+  end
+  local left = vim.api.nvim_win_call(win, vim.fn.winsaveview).leftcol
+  return { width = known.width + 1, left = left, textoff = info.textoff }
+end
+
+local function markdown_outline(buf)
+  local tick = vim.api.nvim_buf_get_changedtick(buf)
+  local cached = outlines[buf]
+  if cached and cached.tick == tick then
+    return cached.list
+  end
+  local list, fence = {}, nil
+  for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    local mark = line:match("^%s*(```)") or line:match("^%s*(~~~)")
+    if mark then
+      if fence == nil then
+        fence = mark
+      elseif fence == mark then
+        fence = nil
+      end
+    elseif not fence then
+      -- Closing hashes need a space before them: "# C#" keeps its #.
+      local hashes, text = line:match("^(#+)%s+(.-)%s+#+%s*$")
+      if not hashes then
+        hashes, text = line:match("^(#+)%s+(.-)%s*$")
+      end
+      if hashes and #hashes <= 6 and text ~= "" then
+        table.insert(list, { i - 1, #hashes, text })
+      end
+    end
+  end
+  outlines[buf] = { tick = tick, list = list }
+  return list
+end
+vim.api.nvim_create_autocmd("BufWipeout", { group = group, callback = function(ev) outlines[ev.buf] = nil end })
+
 local function report_state()
   pending = false
   local tabs = {}
@@ -731,10 +1016,33 @@ local function report_state()
       end
       e.lsp = table.concat(lsp, " ")
       e.nb = vim.b[buf].vvim_nb
+      if bo.filetype == "markdown" then
+        e.outline = markdown_outline(buf)
+      end
+      if e.outline or e.nb then
+        e.row = vim.api.nvim_win_get_cursor(win)[1] - 1
+      end
+      e.hbar = hbar(win, buf)
       table.insert(wins, e)
     end
   end
   notify("state", { tab = vim.api.nvim_get_current_tabpage(), tabs = tabs, win = vim.api.nvim_get_current_win(), wins = wins, cwd = vim.fn.getcwd(), nofolder = vim.t.vvim_nofolder == true, folders = vim.t.vvim_folders or {} })
+end
+--- Asks for workspace `tab`'s name (its right-click menu); empty: its folder's name again.
+function M.rename_workspace(tab)
+  if not vim.api.nvim_tabpage_is_valid(tab) then
+    return
+  end
+  local now = vim.t[tab].vvim_name
+  local folder = vim.fn.fnamemodify(vim.fn.getcwd(-1, vim.api.nvim_tabpage_get_number(tab)), ":t")
+  vim.ui.input({ prompt = "Workspace name: ", default = type(now) == "string" and now or folder }, function(name)
+    if name == nil or not vim.api.nvim_tabpage_is_valid(tab) then
+      return
+    end
+    name = vim.trim(name)
+    vim.t[tab].vvim_name = name ~= "" and name or nil
+    M.report_state()
+  end)
 end
 --- Sends the state report soon (the notebook calls it when its kernel or cell changes).
 function M.report_state()
@@ -850,6 +1158,7 @@ vim.api.nvim_create_autocmd("BufReadCmd", {
 -- PDFs: the buffer is the text (pdftotext, page by page), so /, n, j and k are Neovim's;
 -- VVIM draws the pages over the window, following the cursor's page and the search.
 local pdfs = {}
+local places = {}
 -- The search's matched texts (Neovim's own regex), which VVIM finds on the pages; spaces
 -- squeezed, as pdftotext -layout pads them. Each is searched on every drawn page, so
 -- shortcut: a search with more than 30 distinct matches (/\w\+) lights nothing; light by poppler's text layout if that's wanted.
@@ -891,45 +1200,110 @@ local function pdf_report()
 end
 -- A click on a page: the cursor to that place in its text.
 -- shortcut: the text's lines are spread evenly down the page, so the line is near the click, not exact; use poppler's text layout if it matters.
-function M.pdf_goto(win, page, frac)
+-- A heading's `text`, when given, puts the cursor on its own line: the one on that page
+-- nearest the estimate whose letters (spaces dropped) start with the heading's.
+function M.pdf_goto(win, page, frac, text)
   local buf = vim.api.nvim_win_get_buf(win)
   local doc = pdfs[buf]
   if not doc or not doc.starts[page + 1] then
     return
   end
   local first, after = doc.starts[page + 1], doc.starts[page + 2] or vim.api.nvim_buf_line_count(buf)
+  local line = first + math.floor(frac * math.max(after - first - 1, 0) + 0.5)
+  -- Letters only, section numbers dropped: "1.1.2 GhostPDF" is the bookmark "GhostPDF".
+  local function squeeze(s)
+    return s:gsub("%s+", ""):lower():gsub("^[%d%.]+", ""):sub(1, 40)
+  end
+  local want = squeeze(text or "")
+  if want ~= "" then
+    -- The same text wins over a line that only starts with it (a running head, a wrapped heading).
+    local best, best_rank
+    for i, l in ipairs(vim.api.nvim_buf_get_lines(buf, first, after, false)) do
+      local have = squeeze(l)
+      local rank = have == want and 1 or (have ~= "" and (have:sub(1, #want) == want or (#have >= 4 and want:sub(1, #have) == have))) and 2 or nil
+      local at = first + i - 1
+      if rank and (not best or rank < best_rank or (rank == best_rank and math.abs(at - line) < math.abs(best - line))) then
+        best, best_rank = at, rank
+      end
+    end
+    line = best or line
+  end
   vim.api.nvim_set_current_win(win)
-  vim.api.nvim_win_set_cursor(win, { first + 1 + math.floor(frac * math.max(after - first - 1, 0) + 0.5), 0 })
+  vim.api.nvim_win_set_cursor(win, { line + 1, 0 })
 end
 vim.api.nvim_create_autocmd("BufReadCmd", {
   group = group,
   pattern = "*.pdf",
   callback = function(ev)
-    local path = vim.fn.fnamemodify(ev.match, ":p")
-    local text = vim.fn.system({ "pdftotext", "-layout", path, "-" })
-    if vim.v.shell_error ~= 0 then
-      vim.notify("vvim: pdftotext can't read " .. path .. " (install poppler)", vim.log.levels.ERROR)
-      return
-    end
-    local lines, starts = {}, { 0 }
-    for line in (text:gsub("\f$", "") .. "\n"):gmatch("(.-)\n") do
-      local clean, feeds = line:gsub("\f", "")
-      for _ = 1, feeds do
-        table.insert(starts, #lines)
-      end
-      table.insert(lines, clean)
-    end
-    local bo = vim.bo[ev.buf]
-    bo.modifiable = true
-    vim.api.nvim_buf_set_lines(ev.buf, 0, -1, false, lines)
+    local path, buf = vim.fn.fnamemodify(ev.match, ":p"), ev.buf
+    local bo = vim.bo[buf]
     bo.modifiable, bo.readonly, bo.buftype, bo.modified = false, true, "nowrite", false
-    pdfs[ev.buf] = { path = path, starts = starts }
-    if not text:find("%S") then
-      vim.notify("vvim: this PDF has no text (scanned pages): / finds nothing in it; ocrmypdf can add a text layer", vim.log.levels.WARN)
+    -- VVIM draws the pages itself, so they show at once; the text (a second for a long PDF)
+    -- comes in the background, and /, the cursor and the contents follow once it has.
+    local doc = { path = path, starts = { 0 } }
+    pdfs[buf] = doc
+    local function filled(r)
+      if pdfs[buf] ~= doc or not vim.api.nvim_buf_is_valid(buf) then
+        return
+      end
+      if r.code ~= 0 then
+        vim.notify("vvim: pdftotext can't read " .. path .. " (install poppler)", vim.log.levels.ERROR)
+        return
+      end
+      local lines = {}
+      for line in (r.stdout:gsub("\f$", "") .. "\n"):gmatch("(.-)\n") do
+        local clean, feeds = line:gsub("\f", "")
+        for _ = 1, feeds do
+          table.insert(doc.starts, #lines)
+        end
+        table.insert(lines, clean)
+      end
+      bo.modifiable, bo.readonly = true, false
+      vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+      bo.modifiable, bo.readonly, bo.modified = false, true, false
+      if not r.stdout:find("%S") then
+        vim.notify("vvim: this PDF has no text (scanned pages): / finds nothing in it; ocrmypdf can add a text layer", vim.log.levels.WARN)
+      end
+      -- The place it was left at could not be put back on an empty buffer; it can now.
+      local view = places[path]
+      for _, w in ipairs(vim.fn.win_findbuf(buf)) do
+        if view and vim.api.nvim_win_get_cursor(w)[1] == 1 then
+          vim.api.nvim_win_call(w, function() pcall(vim.fn.winrestview, view) end)
+        end
+      end
+      if vim.api.nvim_get_current_buf() == buf then
+        pdf_report()
+      end
+    end
+    local ok, err = pcall(vim.system, { "pdftotext", "-layout", path, "-" }, { text = true }, function(r) vim.schedule(function() filled(r) end) end)
+    if not ok then
+      filled({ code = 1, stdout = tostring(err) })
     end
     bo.filetype = "pdf"
   end,
 })
+-- Each file's place (cursor and scroll) as it left its window, put back when it is shown
+-- again, in any tile, even after its buffer was closed: going back to a file (a PDF being
+-- read) shows what was there. Jumps (a definition, a search result) move the cursor after this.
+local function placed(buf)
+  local bt = vim.bo[buf].buftype
+  local name = vim.api.nvim_buf_get_name(buf)
+  return name ~= "" and bt ~= "terminal" and bt ~= "prompt" and bt ~= "help" and bt ~= "quickfix" and vim.api.nvim_win_get_config(0).relative == "" and name or nil
+end
+vim.api.nvim_create_autocmd("BufLeave", { group = group, callback = function(ev)
+  local name = placed(ev.buf)
+  if name and vim.api.nvim_get_current_buf() == ev.buf then
+    places[name] = vim.fn.winsaveview()
+  end
+end })
+vim.api.nvim_create_autocmd("BufWinEnter", { group = group, callback = function(ev)
+  local name = placed(ev.buf)
+  local view = name and places[name]
+  if view and vim.api.nvim_get_current_buf() == ev.buf then
+    -- A copy: a PDF's text still loading has one line, and its place is put back again after.
+    pcall(vim.fn.winrestview, vim.tbl_extend("force", view, { lnum = math.min(view.lnum, vim.api.nvim_buf_line_count(ev.buf)) }))
+  end
+end })
 vim.api.nvim_create_autocmd({ "CursorMoved", "BufWinEnter", "WinEnter" }, { group = group, pattern = "*.pdf", callback = pdf_report })
 vim.api.nvim_create_autocmd("CmdlineLeave", { group = group, callback = function() vim.schedule(pdf_report) end })
 vim.api.nvim_create_autocmd("BufWipeout", { group = group, pattern = "*.pdf", callback = function(ev) pdfs[ev.buf] = nil end })
@@ -943,6 +1317,40 @@ vim.api.nvim_create_autocmd({
     if not pending then
       pending = true
       vim.schedule(report_state)
+    end
+  end,
+})
+-- The horizontal scrollbar follows sideways scrolls, size changes and wrap toggles.
+vim.api.nvim_create_autocmd("WinScrolled", {
+  group = group,
+  callback = function()
+    for id, d in pairs(vim.v.event) do
+      if id ~= "all" and (d.leftcol ~= 0 or d.width ~= 0) then
+        return M.report_state()
+      end
+    end
+  end,
+})
+vim.api.nvim_create_autocmd("OptionSet", { group = group, pattern = "wrap", callback = function() M.report_state() end })
+--- The horizontal scrollbar dragged: window `win` shows from column `left`.
+function M.hscroll(win, left)
+  if vim.api.nvim_win_is_valid(win) then
+    -- zl / zh, not winrestview: they move the cursor along, so Neovim doesn't scroll back to it.
+    vim.api.nvim_win_call(win, function()
+      local by = math.max(0, left) - vim.fn.winsaveview().leftcol
+      if by ~= 0 then
+        vim.cmd("normal! " .. math.abs(by) .. (by > 0 and "zl" or "zh"))
+      end
+    end)
+  end
+end
+-- The contents panel marks the heading being read: Markdown reports the cursor as it moves.
+-- shortcut: the whole state report goes out (debounced), headings included; send only the row if long files lag.
+vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+  group = group,
+  callback = function(ev)
+    if vim.bo[ev.buf].filetype == "markdown" then
+      M.report_state()
     end
   end,
 })

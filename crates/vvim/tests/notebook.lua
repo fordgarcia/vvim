@@ -141,3 +141,22 @@ assert(shown("- a + b") == "- a + b", "a display line is no bullet")
 -- HTML that is no table shows as text; a script-only output leaves nothing.
 assert(nb.html_text("<div><h3>Report</h3><p>Mean &amp; median: <b>4.2</b></p><ul><li>one</li><li>two</li></ul><style>p{}</style></div>") == "Report\nMean & median: 4.2\n• one\n• two", nb.html_text("<div><h3>Report</h3><p>Mean &amp; median: <b>4.2</b></p><ul><li>one</li><li>two</li></ul><style>p{}</style></div>"))
 assert(nb.html_text("<script>require(['x'])</script><div id='a'></div>") == "")
+
+-- A table wider than the window shows the columns from its scroll, and a bar under it whose
+-- thumb is the shown part, at the scroll's place; one that fits is left as it was.
+local wide = { { { "abcdef", "A" }, { "  ", "B" }, { "ghij", "C" } } }
+local text_of = function(chunks)
+  local out = {}
+  for _, c in ipairs(chunks) do
+    table.insert(out, c[1])
+  end
+  return table.concat(out)
+end
+assert(text_of(nb.cut(wide[1], 4, 4)) == "ef  ", text_of(nb.cut(wide[1], 4, 4)))
+assert(nb.cut(wide[1], 4, 4)[1][2] == "A" and nb.cut(wide[1], 4, 4)[2][2] == "B")
+local view = { width = 6, off = 100 }
+local lines = nb.hscroll_lines(wide, view)
+assert(view.max == 6, view.max)
+assert(text_of(lines[1]) == "  ghij", "the scroll stops at the table's end: " .. text_of(lines[1]))
+assert(text_of(lines[2]) == "───━━━", text_of(lines[2]))
+assert(#nb.hscroll_lines(wide, { width = 20, off = 0 }) == 1, "a table that fits has no bar")

@@ -79,7 +79,7 @@ fn parse(text: &str) -> BTreeMap<String, u32> {
         .collect()
 }
 
-fn mix(a: u32, b: u32, t: f64) -> u32 {
+pub fn mix(a: u32, b: u32, t: f64) -> u32 {
     let ch = |c: u32, s: u32| (c >> s) & 0xff;
     let m = |s: u32| ((ch(a, s) as f64) * (1.0 - t) + (ch(b, s) as f64) * t).round() as u32;
     (m(16) << 16) | (m(8) << 8) | m(0)
