@@ -50,6 +50,15 @@ pub enum Outcome {
     Rebind(&'static str),
     /// Settings page: open the file manager or the colour picker for this setting.
     Browse(&'static str, Pick),
+    /// A file opened beside the page's tile, the page staying open (a boxed popup shows the
+    /// picture full size in itself instead: `SettingsPage::lightbox`).
+    OpenBeside(PathBuf),
+    /// Plugins page: this repo's README, rendered beside the page.
+    Readme(String),
+    /// Plugins page: update this lazy.nvim plugin (`None`: all of them).
+    Update(Option<String>),
+    /// Plugins page: open this address in the web browser.
+    Web(String),
 }
 
 /// What the file manager or colour picker picks for a setting.
@@ -72,6 +81,8 @@ pub enum Opt {
 /// comma-separated list and stay open.
 /// The sections dropdown's key: not a setting (`SettingsPage::picked`).
 const SECTION_PICK: &str = "vvim.section";
+/// Discover's category dropdown: not a setting either.
+const CATEGORY_PICK: &str = "vvim.category";
 
 pub struct Dropdown {
     key: &'static str,
@@ -214,6 +225,12 @@ pub(crate) fn clipped(cr: &Context, layout: &pango::Layout, f: &pango::FontDescr
     w
 }
 
+/// "look" → "Look".
+fn capitalised(t: &str) -> String {
+    let mut c = t.chars();
+    c.next().map_or_else(String::new, |first| first.to_uppercase().chain(c).collect())
+}
+
 pub(crate) fn width_of(layout: &pango::Layout, f: &pango::FontDescription, t: &str) -> f64 {
     width(layout, f, t)
 }
@@ -277,8 +294,7 @@ fn prompt(s: &Settings) -> &'static str {
 /// key hints. Header: the tag as the title, context, the key text and ×; then a `❯`
 /// message row with the footer's notice (an item with no key), and a one-line footer.
 fn pane_shell(cr: &Context, s: &Settings, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
-    // Design 002 §1.5: no key hints; the version and words like "quit" stay.
-    let key = if head.key.starts_with("Alt+") || head.key.chars().count() == 1 { "" } else { head.key };
+    let key = shown_key(head.key);
     if IN_TILE.get() {
         let mut title = head.tag.to_string();
         // Design 003: the title names the page; extras such as the exit code are in its body.
@@ -353,6 +369,11 @@ fn pane_shell(cr: &Context, s: &Settings, r: Rect, head: &Header, footer: &[(&st
     Rect { x: r.x + 16.0, y: r.y + hh + 16.0, w: r.w - 32.0, h: my - r.y - hh - 32.0 }
 }
 
+/// Design 002 §1.5 and 006: a header's key text without key hints; the version and words like "quit" stay.
+fn shown_key(key: &str) -> &str {
+    if key.starts_with("Alt+") || key.chars().count() == 1 { "" } else { key }
+}
+
 /// vrex: a popup pane's `❯` message row (above its one-line footer), where notices show.
 pub fn message_row(s: &Settings, frame: Rect) -> Rect {
     let fh = ((s.ui_px("statusline.font_size") - 2.0) * 1.7 + 18.0).round();
@@ -383,21 +404,12 @@ pub fn close_rect(s: &Settings, frame: Rect) -> Rect {
 }
 
 /// Dims what's behind, draws the frame, header and footer; returns the body's rect.
-/// Footer items are `(key, action)`; the last one sits on the right (`Esc close`).
+/// Footer items are `(key, action)`; the default rice shows only the notices (no key).
 pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Header, footer: &[(&str, &str)]) -> Rect {
     if crate::chrome::vrex(s) {
         return pane_shell(cr, s, r, head, footer);
     }
-    let bg = s.color("colors.popup_bg");
-    let (rr, gg, bb) = (((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0);
-    cr.set_source_rgba(rr * 0.5, gg * 0.5, bb * 0.5, 1.0 - s.num("popup.dim"));
-    cr.rectangle(dim.x, dim.y, dim.w, dim.h);
-    let _ = cr.fill();
-    rgb(cr, s.color("colors.popup_shadow"));
-    cr.rectangle(r.x + 12.0, r.y + 12.0, r.w, r.h);
-    let _ = cr.fill();
-    cr.rectangle(r.x, r.y, r.w, r.h);
-    back(cr, bg);
+    backdrop(cr, s, dim, r);
     let layout = pangocairo::functions::create_layout(cr);
     let (f, bold) = (font(s, false), font(s, true));
     let hh = 30.0;
@@ -422,23 +434,47 @@ pub(crate) fn shell(cr: &Context, s: &Settings, dim: Rect, r: Rect, head: &Heade
         x += tw + left - SLANT + 4.0;
     }
     text(cr, &layout, &f, head.context, s.color("colors.bar_text"), x + 14.0, (r.y, hh));
-    let kw = width(&layout, &f, head.key);
-    text(cr, &layout, &f, head.key, s.color("colors.name_tag"), r.x + r.w - 16.0 - kw, (r.y, hh));
-    let fh = 32.0;
-    let fy = r.y + r.h - fh;
-    rgb(cr, s.color("colors.gap"));
-    cr.rectangle(r.x, fy, r.w, 1.0);
-    let _ = cr.fill();
-    let mut fx = r.x + 24.0;
-    for (i, (k, a)) in footer.iter().enumerate() {
-        let last = i + 1 == footer.len() && footer.len() > 1;
-        let total = width(&layout, &f, k) + 8.0 + width(&layout, &f, a);
-        let at = if last { r.x + r.w - 24.0 - total } else { fx };
-        let kw = text(cr, &layout, &f, k, s.color("colors.fg"), at, (fy, fh));
-        text(cr, &layout, &f, a, s.color("colors.bar_text"), at + kw + 8.0, (fy, fh));
-        fx += total + 28.0;
+    let key = shown_key(head.key);
+    let kw = width(&layout, &f, key);
+    text(cr, &layout, &f, key, s.color("colors.name_tag"), r.x + r.w - 16.0 - kw, (r.y, hh));
+    // Design 006: the footer keeps notices (items with no key) only; Alt+K lists the keys.
+    let notice: Vec<&str> = footer.iter().filter(|(k, _)| k.is_empty()).map(|(_, a)| *a).collect();
+    let fh = if notice.is_empty() { 0.0 } else { 32.0 };
+    if fh > 0.0 {
+        let fy = r.y + r.h - fh;
+        rgb(cr, s.color("colors.gap"));
+        cr.rectangle(r.x, fy, r.w, 1.0);
+        let _ = cr.fill();
+        clipped(cr, &layout, &f, &notice.join(" · "), s.color("colors.bar_text"), r.x + 24.0, (fy, fh), r.w - 48.0);
     }
     Rect { x: r.x + 28.0, y: r.y + hh + 24.0, w: r.w - 56.0, h: r.h - hh - fh - 40.0 }
+}
+
+/// The default rice's popup ground: what's behind dimmed, the frame with its hard shadow.
+fn backdrop(cr: &Context, s: &Settings, dim: Rect, r: Rect) {
+    let bg = s.color("colors.popup_bg");
+    let (rr, gg, bb) = (((bg >> 16) & 0xff) as f64 / 255.0, ((bg >> 8) & 0xff) as f64 / 255.0, (bg & 0xff) as f64 / 255.0);
+    cr.set_source_rgba(rr * 0.5, gg * 0.5, bb * 0.5, 1.0 - s.num("popup.dim"));
+    cr.rectangle(dim.x, dim.y, dim.w, dim.h);
+    let _ = cr.fill();
+    rgb(cr, s.color("colors.popup_shadow"));
+    cr.rectangle(r.x + 12.0, r.y + 12.0, r.w, r.h);
+    let _ = cr.fill();
+    cr.rectangle(r.x, r.y, r.w, r.h);
+    back(cr, bg);
+}
+
+/// Design 006: a slanted tag sitting on a box's top border at `x`, as the mockup's `settings`.
+fn tag006(cr: &Context, s: &Settings, layout: &pango::Layout, f: &pango::FontDescription, t: &str, fill: u32, (x, y): (f64, f64)) {
+    let w = width(layout, f, t) + 30.0;
+    rgb(cr, fill);
+    cr.move_to(x, y - 12.0);
+    cr.line_to(x + w, y - 12.0);
+    cr.line_to(x + w - 8.0, y + 12.0);
+    cr.line_to(x, y + 12.0);
+    cr.close_path();
+    let _ = cr.fill();
+    text(cr, layout, f, t, s.color("colors.on_fill"), x + 12.0, (y - 12.0, 24.0));
 }
 
 /// A bar along a list that holds more than it shows (`chrome::scrollbar`), its right 6 px in `track`.
@@ -475,7 +511,9 @@ pub(crate) fn boxed(cr: &Context, s: &Settings, r: Rect, title: &str, count: Opt
         back(cr, s.color("colors.popup_bg"));
         text(cr, &layout, &f, t, colour, x + 8.0, (y - 11.0, 22.0));
     };
-    on_border(title, s.color(if vrex { "colors.name_tag" } else { "colors.box_title" }), -1.0, r.y);
+    if !title.is_empty() {
+        on_border(title, s.color(if vrex { "colors.name_tag" } else { "colors.box_title" }), -1.0, r.y);
+    }
     if let Some(c) = count {
         on_border(c, s.color("colors.name_tag"), r.x + r.w - 16.0, r.y + r.h);
     }
@@ -588,8 +626,11 @@ fn places003(s: &Settings, layout: &pango::Layout, rows: &[&'static crate::setti
             // Visual choices show their result; the theme row shows its name instead.
             let help = if matches!(d.key, "theme" | "rice" | "rice.corners") { String::new() } else { crate::settings::short_help(d.key, d.help) };
             let label_w = SETTINGS_LABEL_W + 12.0 - if indent { INDENT_003 } else { 0.0 };
+            // The catalog's ~1300 rows have one short line each: measuring them every frame is wasted.
             let lines = if help.is_empty() {
                 0.0
+            } else if d.key.starts_with("github:") {
+                1.0
             } else {
                 layout.set_attributes(None);
                 layout.set_font_description(Some(&small));
@@ -679,9 +720,10 @@ fn theme_cards(cr: &Context, s: &Settings, themes: &[String], strips: &[[u32; 5]
         }
         let _ = cr.restore();
         if on {
-            rgb(cr, s.color("colors.focus"));
-            cr.set_line_width(2.0);
-            crate::chrome::rounded(cr, Rect { x: card.x - 3.0, y: card.y - 3.0, w: card.w + 6.0, h: card.h + 6.0 }, 6.0);
+            // Selected (design 005): one thin edge in the text colour, on the card itself.
+            rgb(cr, s.color("colors.fg"));
+            cr.set_line_width(1.0);
+            crate::chrome::rounded(cr, Rect { x: card.x + 0.5, y: card.y + 0.5, w: card.w - 1.0, h: card.h - 1.0 }, 4.0);
             let _ = cr.stroke();
         }
         hits.push((card, SettingsHit::Theme(k)));
@@ -690,7 +732,7 @@ fn theme_cards(cr: &Context, s: &Settings, themes: &[String], strips: &[[u32; 5]
 }
 
 /// Design 003's visual choices: a small picture of each option (the rice's layout, the corner's
-/// shape) with its name under it, the chosen one ringed. The pictures share the control's
+/// shape) with its name under it, the chosen one edged in the text colour. The pictures share the control's
 /// width evenly, so a click maps to its option as a segment does.
 fn previews(cr: &Context, s: &Settings, layout: &pango::Layout, key: &str, options: &[&str], now: &str, (x, y): (f64, f64)) -> Rect {
     let (w, h, gap) = if key == "rice" { (126.0, 80.0, 12.0) } else { (74.0, 56.0, 14.0) };
@@ -750,17 +792,12 @@ fn previews(cr: &Context, s: &Settings, layout: &pango::Layout, key: &str, optio
             }
         }
         let _ = cr.restore();
-        rgb(cr, line);
+        let on = *o == now;
+        // Selected (design 005): the picture's own edge turns the text colour; no second ring.
+        rgb(cr, if on { s.color("colors.fg") } else { line });
         cr.set_line_width(1.0);
         crate::chrome::rounded(cr, Rect { x: t.x + 0.5, y: t.y + 0.5, w: t.w - 1.0, h: t.h - 1.0 }, 6.0);
         let _ = cr.stroke();
-        let on = *o == now;
-        if on {
-            rgb(cr, s.color("colors.focus"));
-            cr.set_line_width(2.0);
-            crate::chrome::rounded(cr, Rect { x: t.x - 3.0, y: t.y - 3.0, w: t.w + 6.0, h: t.h + 6.0 }, 8.0);
-            let _ = cr.stroke();
-        }
         let ow = width(layout, &f, o);
         text(cr, layout, &f, o, s.color(if on { "colors.fg" } else { "colors.name_tag" }), t.x + (w - ow) / 2.0, (t.y + h + 4.0, 20.0));
     }
@@ -807,28 +844,38 @@ fn slider003(cr: &Context, s: &Settings, layout: &pango::Layout, v: f64, (min, m
     Rect { x, y: mid - 12.0, w: tw, h: 24.0 }
 }
 
+/// A dropdown's arrow: a chevron drawn as lines, as wide as 0.7 of the popup text (at least
+/// 8 px), so it stays a V at small zooms where a ▾ glyph shrank to a dot (user, design 006).
+fn chevron(cr: &Context, s: &Settings, right: f64, cy: f64, colour: u32) {
+    let w = (s.ui_px("popup.font_size") * 0.7).max(8.0);
+    rgb(cr, colour);
+    cr.set_line_width(1.6);
+    cr.move_to(right - w, cy - w / 4.0);
+    cr.line_to(right - w / 2.0, cy + w / 4.0);
+    cr.line_to(right, cy - w / 4.0);
+    let _ = cr.stroke();
+}
+
 /// Design 003's control edge: 3:1 against the popup's background.
 pub(crate) fn boundary(s: &Settings) -> u32 {
     crate::themes::mix(s.color("colors.popup_bg"), s.color("colors.fg"), 0.38)
 }
 
-/// Design 003's text field frame: the window colour, a 3:1 edge and the light focus ring.
+/// Design 003's text field frame, always focused: a 3:1 edge on the window colour lightened,
+/// as focus is shown everywhere (a lighter fill, no ring around the edge).
 fn field003(cr: &Context, s: &Settings, f: Rect) {
     let radius = s.num("rice.radius").min(8.0);
-    rgb(cr, s.color("colors.bg"));
+    rgb(cr, crate::themes::mix(s.color("colors.bg"), s.color("colors.fg"), 0.08));
     crate::chrome::rounded(cr, f, radius);
     let _ = cr.fill();
     cr.set_line_width(1.0);
     rgb(cr, boundary(s));
     crate::chrome::rounded(cr, Rect { x: f.x + 0.5, y: f.y + 0.5, w: f.w - 1.0, h: f.h - 1.0 }, radius);
     let _ = cr.stroke();
-    rgb(cr, s.color("colors.fg"));
-    crate::chrome::rounded(cr, Rect { x: f.x - 2.5, y: f.y - 2.5, w: f.w + 5.0, h: f.h + 5.0 }, radius + 2.5);
-    let _ = cr.stroke();
 }
 
-/// Design 003's search field, 34 px: an outlined field on the window colour with a light focus
-/// ring (typing always goes to it), a magnifier, the query in the code font and a thin caret.
+/// Design 003's search field, 34 px: an outlined field, its fill a little lighter than the window
+/// as the focus mark (typing always goes to it), a magnifier, the query in the code font and a thin caret.
 /// `hint`: the placeholder (shown while nothing is typed) and the count, inside on the right.
 fn search003(cr: &Context, s: &Settings, r: Rect, prefix: &str, query: &str, hint: (&str, &str)) {
     let h = r.h.min(34.0);
@@ -1064,6 +1111,7 @@ fn describe(action: &str) -> (&'static str, String) {
         "keys" => ("view", "this list"),
         "settings" => ("view", "settings"),
         "setup" => ("view", "first-start setup again"),
+        "arrange" => ("view", "arrange the window (drag the parts to an edge)"),
         "browser" => ("browser", "browser mode on / off"),
         "web_address" => ("browser", "type an address or a search"),
         "web_new_tab" => ("browser", "new tab"),
@@ -1377,7 +1425,7 @@ impl Variables {
         for (i, row) in shown.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + head_h + (i - self.top) as f64 * row_h, w: list.w - 20.0, h: row_h };
             if i == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             let band = (rr.y, rr.h);
             let mut x = rr.x + 14.0;
@@ -1601,7 +1649,7 @@ impl Files {
             let y = list.y + pad + (n - self.top) as f64 * row_h;
             let rr = if p3 { Rect { x: list.x, y, w: list.w - 8.0, h: row_h } } else { Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h } };
             if n == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             let full = self.root.join(path);
             crate::tree::icon(cr, s, &full, false, false, rr.x + 14.0, y + row_h / 2.0);
@@ -1655,29 +1703,18 @@ impl Files {
             self.preview003(cr, s, &layout, Rect { y: list.y, h: list.h, ..right });
             return hits;
         }
-        let info = Rect { h: 134.0, ..right };
-        boxed(cr, s, info, "info", None);
-        let preview = Rect { y: right.y + 160.0, h: right.h - 160.0, ..right };
+        // Design 006: one box, Telescope-like; its title carries what the info box held.
+        let preview = right;
         if let Some((path, lines, count, size)) = &self.preview {
-            let rel = path.strip_prefix(&self.root).unwrap_or(path).display().to_string();
             let changed = std::fs::metadata(path).and_then(|m| m.modified()).ok().map(when).unwrap_or_default();
-            let (state, colour) = match self.git.get(path) {
-                Some('M') => ("modified", s.color("colors.modified")),
-                Some('A') => ("added", s.color("colors.added")),
-                Some('?') => ("untracked", s.color("colors.name_tag")),
-                _ if self.git.is_empty() => ("", 0),
-                _ => ("clean", s.color("colors.added")),
+            let state = match self.git.get(path) {
+                Some('M') => " · modified",
+                Some('A') => " · added",
+                Some('?') => " · untracked",
+                _ => "",
             };
-            let size_text = format!("{} · {}", plural(*count, "line"), bytes(*size));
-            for (i, (k, v)) in [("path", rel.as_str()), ("size", size_text.as_str()), ("changed", changed.as_str())].into_iter().enumerate() {
-                let y = info.y + 18.0 + i as f64 * 32.0;
-                text(cr, &layout, &f, k, s.color("colors.name_tag"), info.x + 24.0, (y, 30.0));
-                let vw = text(cr, &layout, &f, v, s.color("colors.fg"), info.x + 140.0, (y, 30.0));
-                if i == 2 && !state.is_empty() {
-                    text(cr, &layout, &f, &format!(" · {state}"), colour, info.x + 140.0 + vw, (y, 30.0));
-                }
-            }
-            boxed(cr, s, preview, &format!("{}:1", path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())), Some(&plural(*count, "line")));
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            boxed(cr, s, preview, &format!("{name} · {} · {} · {changed}{state}", plural(*count, "line"), bytes(*size)), None);
             let code = code_font(s);
             let line_h = 28.0;
             let _ = cr.save();
@@ -1978,7 +2015,7 @@ impl Folder {
             slot += 1;
             let rr = Rect { x: list.x + 8.0, y, w: list.w - 16.0, h: row_h };
             if n == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             crate::tree::icon(cr, s, path, true, false, rr.x + 14.0, y + row_h / 2.0);
             layout.set_font_description(Some(&f));
@@ -2100,7 +2137,7 @@ impl Folder {
             slot += 1;
             let rr = Rect { x: list.x, y, w: list.w - 8.0, h: row_h };
             if n == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             crate::tree::icon(cr, s, path, true, false, rr.x + 8.0, y + row_h / 2.0);
             let a = when.map(|t| ago(now.saturating_sub(t))).unwrap_or_default();
@@ -2171,6 +2208,9 @@ pub struct SettingsPage {
     pub drop: Option<Dropdown>,
     /// Design 003: rows the last frame drew as segmented controls (a click picks the segment).
     segments: Vec<&'static str>,
+    /// The last frame's controls drawn smaller than their click area: (hit, drawn shape, corner radius),
+    /// so the hover fill takes the control's shape instead of a box around it.
+    pub shapes: Vec<(Rect, Rect, f64)>,
     /// Each of `themes`' palette (`themes::strip`), for design 003's theme cards; empty draws none.
     pub strips: Vec<[u32; 5]>,
     /// Design 003: px the selected row opens by (the keys being changed), pushing the rows under it down.
@@ -2195,6 +2235,61 @@ pub struct SettingsPage {
     pub searched: String,
     /// Repos (`owner/name`) whose search spec file exists: their rows show on.
     pub added: std::collections::HashSet<String>,
+    /// awesome-neovim's plugins (`settings::catalog_def`) and each one's description.
+    pub catalog: Vec<(&'static crate::settings::Def, String)>,
+    /// The plugins page's tab.
+    pub tab: Tab,
+    /// Discover's category chip: 0 = all, else `categories()[chip - 1]`.
+    pub chip: usize,
+    /// Discover's selected card, its first row of cards shown, how many cards a row held and how
+    /// many whole rows fit last frame.
+    pub card: usize,
+    card_top: usize,
+    cols: usize,
+    card_fit: usize,
+    /// The plugin whose details view replaces the tab's list.
+    pub details: Option<&'static crate::settings::Def>,
+    /// Pictures and GitHub facts per repo (`owner/name`): the cards on screen and the details
+    /// view ask for theirs (`ShotImage::Ask`); the app fetches them.
+    pub info: std::collections::HashMap<String, Shot>,
+    /// The repos the last frame showed: pictures of the others may be dropped.
+    pub seen: Vec<String>,
+    /// The details view's picture full size over the page (boxed popups).
+    pub lightbox: bool,
+    /// The details view's focused button (`detail_buttons`); ←/→ move it.
+    act_focus: usize,
+    /// Updates tab: lazy.nvim plugins with updates, or why the check failed; None while it runs.
+    pub updates: Option<Result<Vec<String>, String>>,
+    /// The Updates tab was opened: the app started the check.
+    pub updates_asked: bool,
+}
+
+/// The plugins page's tabs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tab {
+    Installed,
+    Discover,
+    Updates,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Installed, Tab::Discover, Tab::Updates];
+}
+
+/// A plugin's picture (the first of its README) and GitHub's facts, fetched when first shown.
+pub struct Shot {
+    pub image: ShotImage,
+    /// GitHub's facts (author, last update…), or why they're missing; None while loading.
+    pub facts: Option<Result<crate::settings::Facts, String>>,
+}
+
+pub enum ShotImage {
+    /// Opened, not fetched yet: the app starts the download.
+    Ask,
+    Loading,
+    Missing,
+    /// The picture and its cached file (a click opens it in a tile).
+    Image(gtk4::cairo::ImageSurface, PathBuf),
 }
 
 /// One keybinds-section row per action (`bind.<action>`), its words from `describe`.
@@ -2239,7 +2334,7 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, drop: None, segments: Vec::new(), strips: Vec::new(), open: 0.0, folder: std::env::current_dir().unwrap_or_default(), setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default() }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, drop: None, segments: Vec::new(), shapes: Vec::new(), strips: Vec::new(), open: 0.0, folder: std::env::current_dir().unwrap_or_default(), setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default(), catalog: Vec::new(), tab: Tab::Installed, chip: 0, card: 0, card_top: 0, cols: 1, card_fit: usize::MAX, details: None, info: Default::default(), seen: Vec::new(), lightbox: false, act_focus: 0, updates: None, updates_asked: false }
     }
 
     pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
@@ -2276,16 +2371,16 @@ impl SettingsPage {
         let found = |d: &&crate::settings::Def| [d.key, d.label, d.help].iter().any(|t| t.to_lowercase().contains(&q));
         let here = self.sections()[self.section];
         if self.plugin_box() && !self.plugin_query.trim().is_empty() {
-            // Installed plugins matching, then GitHub's; a repo lazy.nvim already has shows as its plugin row.
             let pq = self.plugin_query.trim().to_lowercase();
-            let known = |d: &&crate::settings::Def| self.plugins.iter().any(|p| d.label.rsplit('/').next() == Some(p.label));
-            return self.plugins.iter().copied().filter(|d| d.label.to_lowercase().contains(&pq)).chain(self.found.iter().copied().filter(|d| !known(d))).collect();
+            return self.plugins.iter().copied().filter(|d| d.label.to_lowercase().contains(&pq)).collect();
         }
         let mut rows: Vec<&'static crate::settings::Def> = crate::settings::DEFS
             .iter()
             .chain(self.plugins.iter().copied())
             .chain(bind_rows().iter().copied())
             .filter(|d| crate::settings::applies(d.key, crate::chrome::VREX.get()))
+            // Each plugin row's switch shows its place in this list: the list itself would say it twice (vvim.lua keeps it).
+            .filter(|d| !(q.is_empty() && d.key == "plugins.off"))
             .filter(|d| self.section_of(d.key).is_some_and(|sec| if q.is_empty() { sec == here } else { found(d) }))
             .collect();
         // Design 003: a page's rows come in its named groups (a stable sort keeps their order).
@@ -2305,6 +2400,77 @@ impl SettingsPage {
             rows = order.into_iter().map(|i| rows[i]).collect();
         }
         rows
+    }
+
+    /// A repo lazy.nvim already has: it shows as its plugin row, not as a Discover card.
+    fn known(&self, d: &crate::settings::Def) -> bool {
+        let name = d.label.rsplit('/').next();
+        // lazy.nvim runs the plugins but has no row of its own.
+        name == Some("lazy.nvim") || self.plugins.iter().any(|p| name == Some(p.label))
+    }
+
+    /// The catalog's categories (awesome-neovim's headings), in its order.
+    pub fn categories(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = Vec::new();
+        for (d, _) in &self.catalog {
+            let c = crate::settings::catalog_category(d);
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Discover's cards: the catalog's plugins lazy.nvim lacks (in the chosen category,
+    /// matching the search), then GitHub's for the search; each with its one-line description.
+    pub fn cards(&self) -> Vec<(&'static crate::settings::Def, String)> {
+        let pq = self.plugin_query.trim().to_lowercase();
+        let chip = self.chip.checked_sub(1).and_then(|i| self.categories().get(i).copied());
+        let mut out: Vec<(&'static crate::settings::Def, String)> = self
+            .catalog
+            .iter()
+            .filter(|(d, _)| !self.known(d) && chip.is_none_or(|c| crate::settings::catalog_category(d) == c))
+            .filter(|(d, about)| pq.is_empty() || [d.label, d.help, about].iter().any(|t| t.to_lowercase().contains(&pq)))
+            .map(|(d, about)| (*d, about.clone()))
+            .collect();
+        if !pq.is_empty() {
+            let listed = |d: &&crate::settings::Def| self.catalog.iter().any(|(c, _)| std::ptr::eq(*c, *d));
+            out.extend(self.found.iter().filter(|d| !self.known(d) && !listed(d)).map(|d| (*d, d.help.split_once(" · ").map_or("", |(_, about)| about).to_string())));
+        }
+        out
+    }
+
+    /// The GitHub repo behind a plugin row: its own for catalog and search rows, the catalog's
+    /// same-named one for a plugin lazy.nvim has.
+    pub fn repo_of(&self, d: &crate::settings::Def) -> Option<&'static str> {
+        if let Some(repo) = d.key.strip_prefix("github:") {
+            return Some(repo);
+        }
+        let name = d.key.strip_prefix("plugin:")?;
+        self.catalog.iter().find(|(c, _)| c.label.rsplit('/').next() == Some(name)).map(|(c, _)| c.label)
+    }
+
+    /// The details view's picture file, once fetched.
+    fn shot_file(&self) -> Option<PathBuf> {
+        let repo = self.repo_of(self.details?)?;
+        match &self.info.get(repo)?.image {
+            ShotImage::Image(_, path) => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Opens the details view of plugin `d` (no view for a plugin with no GitHub repo known).
+    fn show_details(&mut self, d: &'static crate::settings::Def) {
+        if let Some(repo) = self.repo_of(d) {
+            self.info.entry(repo.to_string()).or_insert(Shot { image: ShotImage::Ask, facts: None });
+            self.details = Some(d);
+            self.act_focus = 0;
+        }
+    }
+
+    /// Whether `d` is installed: lazy.nvim has it, or VVIM wrote its spec (it installs on the next start).
+    fn installed(&self, d: &crate::settings::Def) -> bool {
+        self.known(d) || self.repo_of(d).is_some_and(|r| self.added.contains(r))
     }
 
     /// The plugins section, not the settings search, is shown: it has its plugin search box.
@@ -2407,7 +2573,7 @@ impl SettingsPage {
             }
             _ => {}
         }
-        // A free row with nothing to offer (the welcome hint) opens with its text, to edit it.
+        // A free row with nothing to offer opens with its text, to edit it.
         let query = if d.kind == Kind::Text && options.is_empty() { current.clone() } else { String::new() };
         if !multi {
             for v in [current.as_str(), d.default] {
@@ -2458,31 +2624,15 @@ impl SettingsPage {
             }
             return self.picked(outcome);
         }
-        let rows = self.rows();
-        if self.plugin_focus && !matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab) {
-            match key {
-                gdk::Key::Up => {
-                    self.plugin_focus = false;
-                    self.selected = rows.len().saturating_sub(1);
-                }
-                gdk::Key::Down => {}
-                gdk::Key::Return | gdk::Key::KP_Enter if !rows.is_empty() => {
-                    self.plugin_focus = false;
-                    self.selected = 0;
-                    self.top = 0;
-                }
-                _ => {
-                    if edit_query(&mut self.plugin_query, key, state) {
-                        self.selected = 0;
-                        self.top = 0;
-                    }
-                }
-            }
-            return Outcome::Keep;
+        if self.plugin_box()
+            && let Some(outcome) = self.market_key(s, key, state)
+        {
+            return outcome;
         }
+        let rows = self.rows();
         let row = rows.get(self.selected).copied();
         match key {
-            gdk::Key::Down if self.plugin_box() && self.selected + 1 >= rows.len() => self.plugin_focus = true,
+            gdk::Key::Up if self.plugin_box() && self.selected == 0 => self.plugin_focus = true,
             gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
                 let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
                 self.section = (self.section as isize + if back { -1 } else { 1 }).rem_euclid(self.sections().len() as isize) as usize;
@@ -2504,6 +2654,13 @@ impl SettingsPage {
                 self.top = 0;
             }
             gdk::Key::Left | gdk::Key::Right => return row.map_or(Outcome::Keep, |d| self.change(s, d, if key == gdk::Key::Left { -1.0 } else { 1.0 })),
+            // The setup's welcome and done have no rows: Enter is their main button.
+            gdk::Key::Return | gdk::Key::KP_Enter if self.setup && self.sections()[self.section] == "welcome" => return Outcome::Close,
+            gdk::Key::Return | gdk::Key::KP_Enter if self.setup && self.sections()[self.section] == "done" => return Outcome::Pick("setup_folder"),
+            // The keys step's cards are chosen with the arrows; Enter goes on, as Next.
+            gdk::Key::Return | gdk::Key::KP_Enter if self.setup && self.sections()[self.section] == "keys" => self.go_section(self.section + 1),
+            // A plugin row: Enter opens its details, Space switches it.
+            gdk::Key::Return | gdk::Key::KP_Enter if let Some(d) = row.filter(|d| self.repo_of(d).is_some()) => self.show_details(d),
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if self.query.is_empty() || key != gdk::Key::space => match row {
                 Some(d) if Self::locked(s, d) => {}
                 Some(d) if d.key.starts_with("bind.") => return Outcome::Rebind(&d.key[5..]),
@@ -2511,7 +2668,8 @@ impl SettingsPage {
                 None => {}
             },
             _ if list_move(&mut self.selected, rows.len(), key, state) => {}
-            _ if edit_query(&mut self.query, key, state) => {
+            // The setup has no search field to type into.
+            _ if !self.setup && edit_query(&mut self.query, key, state) => {
                 self.selected = 0;
                 self.top = 0;
             }
@@ -2520,10 +2678,301 @@ impl SettingsPage {
         Outcome::Keep
     }
 
+    /// The plugins page's keys before the rows' (`None`: the Installed tab's rows, or the
+    /// page's Tab / F2, take it). Typing searches the plugins; Ctrl+Tab changes the tab and
+    /// Ctrl+←/→ Discover's category.
+    fn market_key(&mut self, s: &Settings, key: gdk::Key, state: gdk::ModifierType) -> Option<Outcome> {
+        use gdk::Key as K;
+        let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+        let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
+        if self.lightbox {
+            self.lightbox = false;
+            return Some(Outcome::Keep);
+        }
+        if let Some(d) = self.details {
+            return Some(match key {
+                K::Escape | K::BackSpace => {
+                    self.details = None;
+                    Outcome::Keep
+                }
+                K::Left => {
+                    self.act_focus = self.act_focus.saturating_sub(1);
+                    Outcome::Keep
+                }
+                K::Right => {
+                    self.act_focus = (self.act_focus + 1).min(self.detail_buttons(s, d).len() - 1);
+                    Outcome::Keep
+                }
+                K::Return | K::KP_Enter => self.detail_buttons(s, d).get(self.act_focus).map_or(Outcome::Keep, |&(_, i)| self.act(s, d, i)),
+                K::space => self.act(s, d, 0),
+                _ => Outcome::Keep,
+            });
+        }
+        if ctrl && matches!(key, K::Tab | K::ISO_Left_Tab) {
+            let i = Tab::ALL.iter().position(|t| *t == self.tab).unwrap_or(0) as isize;
+            let back = key == K::ISO_Left_Tab || shift;
+            self.set_tab(Tab::ALL[(i + if back { -1 } else { 1 }).rem_euclid(3) as usize]);
+            return Some(Outcome::Keep);
+        }
+        if ctrl && self.tab == Tab::Discover && matches!(key, K::Left | K::Right) {
+            let n = self.categories().len() as isize + 1;
+            self.chip = (self.chip as isize + if key == K::Left { -1 } else { 1 }).rem_euclid(n) as usize;
+            self.reset_lists();
+            return Some(Outcome::Keep);
+        }
+        if matches!(key, K::Tab | K::ISO_Left_Tab | K::F2) {
+            return None;
+        }
+        let printable = !ctrl && key != K::space && key.to_unicode().is_some_and(|c| !c.is_control());
+        if self.plugin_focus || printable {
+            match key {
+                K::Down | K::Return | K::KP_Enter | K::Escape if self.plugin_focus => self.plugin_focus = false,
+                _ => {
+                    self.plugin_focus = true;
+                    if edit_query(&mut self.plugin_query, key, state) {
+                        self.reset_lists();
+                    }
+                }
+            }
+            return Some(Outcome::Keep);
+        }
+        let len = match self.tab {
+            Tab::Installed => return None,
+            Tab::Discover => self.cards().len(),
+            Tab::Updates => self.update_names().len() + 1,
+        };
+        let last = len.saturating_sub(1);
+        let cols = if self.tab == Tab::Discover { self.cols.max(1) } else { 1 };
+        match key {
+            K::Up if self.card < cols => self.plugin_focus = true,
+            K::Up => self.card -= cols,
+            K::Down => self.card = (self.card + cols).min(last),
+            K::Left if self.tab == Tab::Discover => self.card = self.card.saturating_sub(1),
+            K::Right if self.tab == Tab::Discover => self.card = (self.card + 1).min(last),
+            K::Page_Down => self.card = (self.card + cols * 3).min(last),
+            K::Page_Up => self.card = self.card.saturating_sub(cols * 3),
+            K::Return | K::KP_Enter if self.tab == Tab::Updates => return Some(self.update_row(self.card)),
+            K::Return | K::KP_Enter => {
+                if let Some((d, _)) = self.cards().get(self.card) {
+                    self.show_details(d);
+                }
+            }
+            K::space if self.tab == Tab::Discover => return Some(self.cards().get(self.card).map_or(Outcome::Keep, |(d, _)| self.act(s, d, 0))),
+            _ => {}
+        }
+        Some(Outcome::Keep)
+    }
+
+    fn set_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.details = None;
+        self.plugin_focus = false;
+        self.reset_lists();
+    }
+
+    /// The pointer's focus: a card in Discover's half-cut last row is left alone, since focusing
+    /// it scrolls the grid under a pointer that has not moved off it.
+    pub fn hover(&mut self, i: usize) {
+        if self.tab != Tab::Discover || i / self.cols < self.card_top + self.card_fit {
+            self.card = i;
+        }
+    }
+
+    fn reset_lists(&mut self) {
+        self.selected = 0;
+        self.top = 0;
+        self.card = 0;
+        self.card_top = 0;
+    }
+
+    /// The Updates tab's plugins, matching the search.
+    fn update_names(&self) -> Vec<String> {
+        let pq = self.plugin_query.trim().to_lowercase();
+        match &self.updates {
+            Some(Ok(names)) => names.iter().filter(|n| n.to_lowercase().contains(&pq)).cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Updates row `i`: 0 updates every plugin, the rest one each.
+    fn update_row(&self, i: usize) -> Outcome {
+        match i.checked_sub(1) {
+            None if self.update_names().is_empty() => Outcome::Keep,
+            None => Outcome::Update(None),
+            Some(k) => self.update_names().get(k).map_or(Outcome::Keep, |n| Outcome::Update(Some(n.clone()))),
+        }
+    }
+
+    /// The details view's buttons as (label, `act` index): install / remove (a plugin of your
+    /// own config: on / off), README, the picture (once there is one), GitHub.
+    fn detail_buttons(&self, s: &Settings, d: &'static crate::settings::Def) -> Vec<(&'static str, usize)> {
+        let first = if d.key.starts_with("github:") {
+            if self.installed(d) { "Remove" } else { "Install" }
+        } else if self.on(s, d) {
+            "Turn off"
+        } else {
+            "Turn on"
+        };
+        let mut out = vec![(first, 0), ("README", 1)];
+        if self.shot_file().is_some() {
+            out.push(("Open picture", 2));
+        }
+        out.push(("GitHub", 3));
+        out
+    }
+
+    fn act(&self, s: &Settings, d: &'static crate::settings::Def, i: usize) -> Outcome {
+        let Some(repo) = self.repo_of(d) else { return Outcome::Keep };
+        match i {
+            0 if d.key.starts_with("github:") => Outcome::Set(d.key, crate::settings::Val::Bool(!self.installed(d))),
+            0 if Self::locked(s, d) => Outcome::Keep,
+            0 => self.change(s, d, 1.0),
+            1 => Outcome::Readme(repo.to_string()),
+            2 => self.shot_file().map_or(Outcome::Keep, Outcome::OpenBeside),
+            3 => Outcome::Web(format!("https://github.com/{repo}")),
+            _ => Outcome::Keep,
+        }
+    }
+
     /// The wheel over the sections list, `notches` down (negative: up).
     pub fn wheel_sections(&mut self, notches: isize) {
         let max = self.sections().len().saturating_sub(self.sec_fit);
         self.sec_top = self.sec_top.saturating_add_signed(notches).min(max);
+    }
+
+    /// Design 005: the setup's steps across the top (the welcome has none), Back / Next at the
+    /// bottom, and the welcome and done screens, which have no rows. `true`: the page is drawn.
+    fn setup_frame(&mut self, cr: &Context, s: &Settings, right: &mut Rect, hits: &mut Vec<(Rect, SettingsHit)>) -> bool {
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let d003 = crate::chrome::popups003(s);
+        let sections = self.sections();
+        let step = sections[self.section];
+        // vrex writes sentence case; the default rice is lower case throughout.
+        let say = |t: &str| if d003 { t.to_string() } else { t.to_lowercase() };
+        let (fg, muted) = (s.color("colors.fg"), s.color("colors.name_tag"));
+        let button = |cr: &Context, x: f64, y: f64, label: &str, primary: bool| page_button(cr, s, x, y, label, primary);
+        let button_w = |label: &str| page_button_w(cr, s, label);
+        let heading = crate::chrome::frame(s, s.ui_px("popup.font_size") * 1.6, true);
+        if step != "welcome" {
+            let labels: Vec<String> = sections[1..].iter().enumerate().map(|(i, n)| format!("{} {}", if i + 1 < self.section { "✓".to_string() } else { (i + 1).to_string() }, say(&capitalised(n)))).collect();
+            let sep = "  —  ";
+            let total = labels.iter().map(|l| width(&layout, &bold, l)).sum::<f64>() + width(&layout, &f, sep) * (labels.len() - 1) as f64;
+            let band = (right.y + 4.0, 32.0);
+            let mut x = right.x + right.w - total - 8.0;
+            for (i, l) in labels.iter().enumerate() {
+                let here = i + 1 == self.section;
+                let w = text(cr, &layout, if here { &bold } else { &f }, l, if here { fg } else { muted }, x, band);
+                hits.push((Rect { x, y: band.0, w, h: band.1 }, SettingsHit::Section(i + 1)));
+                x += w;
+                if i + 1 < labels.len() {
+                    x += text(cr, &layout, &f, sep, muted, x, band);
+                }
+            }
+            right.y += 44.0;
+            right.h -= 44.0;
+            // Back on every step after the welcome; Next on those with rows (done has its own buttons).
+            let by = right.y + right.h - 38.0;
+            right.h -= 56.0;
+            let back = button(cr, right.x + right.w - button_w(&say("Back")) - if step == "done" { 8.0 } else { 20.0 + button_w(&say(&format!("Next: {}", sections.get(self.section + 1).copied().unwrap_or("")))) }, by, &say("Back"), false);
+            hits.push((back, SettingsHit::Section(self.section - 1)));
+            if step != "done" {
+                let next = say(&format!("Next: {}", sections[self.section + 1]));
+                let nr = button(cr, right.x + right.w - button_w(&next) - 8.0, by, &next, true);
+                hits.push((nr, SettingsHit::Section(self.section + 1)));
+            }
+        }
+        if step == "keys" {
+            // Design 005: the two ways to type as cards, each with the keys it means; the chosen
+            // one edged in the text colour. Cards take the hover fill's corner radius.
+            let code = code_font(s);
+            let mut y = right.y + 8.0;
+            text(cr, &layout, &heading, &say("How you type"), fg, right.x + 8.0, (y, 32.0));
+            y += 36.0;
+            text(cr, &layout, &f, "Pick what your hands already know. You can switch any time.", muted, right.x + 8.0, (y, 24.0));
+            y += 40.0;
+            let cards = [
+                (true, "Vim keys", "Keys are commands until you start typing. Fast once learnt.", [("i", "start typing"), ("Esc", "stop typing"), ("dd", "delete the line"), ("/word", "find \"word\"")]),
+                (false, "Plain keys", "You type right away, as in most editors.", [("Ctrl+S", "save"), ("Ctrl+C / V", "copy / paste"), ("Shift+arrows", "select"), ("Ctrl+F", "find")]),
+            ];
+            let cw = ((right.w - 24.0) / 2.0).min(420.0);
+            let radius = s.num("rice.radius").min(6.0);
+            for (k, (vim, name, help, keys)) in cards.iter().enumerate() {
+                let c = Rect { x: right.x + 8.0 + k as f64 * (cw + 16.0), y, w: cw, h: 178.0 };
+                let chosen = s.flag("editor.vim_keys") == *vim;
+                rgb(cr, s.color("colors.popup_bg"));
+                crate::chrome::rounded(cr, c, radius);
+                let _ = cr.fill();
+                rgb(cr, if chosen { fg } else { boundary(s) });
+                cr.set_line_width(1.0);
+                crate::chrome::rounded(cr, Rect { x: c.x + 0.5, y: c.y + 0.5, w: c.w - 1.0, h: c.h - 1.0 }, radius);
+                let _ = cr.stroke();
+                text(cr, &layout, &bold, &say(name), fg, c.x + 14.0, (c.y + 10.0, 26.0));
+                clipped(cr, &layout, &f, help, muted, c.x + 14.0, (c.y + 36.0, 22.0), c.w - 28.0);
+                for (n, (key, does)) in keys.iter().enumerate() {
+                    let ky = c.y + 70.0 + n as f64 * 24.0;
+                    text(cr, &layout, &code, key, fg, c.x + 14.0, (ky, 22.0));
+                    text(cr, &layout, &f, does, muted, c.x + 140.0, (ky, 22.0));
+                }
+                hits.push((c, SettingsHit::VimKeys(*vim)));
+            }
+            y += 196.0;
+            text(cr, &layout, &f, "Either way, the window's keys are the same: Alt+arrows move between tiles, Alt+Enter opens a terminal, Alt+K lists every key.", muted, right.x + 8.0, (y, 24.0));
+            return true;
+        }
+        if step != "welcome" && step != "done" {
+            return false;
+        }
+        // The welcome and done screens: a centred column.
+        let col = Rect { x: right.x + (right.w - right.w.min(640.0)) / 2.0, w: right.w.min(640.0), ..*right };
+        let centred = |cr: &Context, font: &pango::FontDescription, t: &str, colour: u32, y: f64| {
+            text(cr, &layout, font, t, colour, col.x + (col.w - width(&layout, font, t)) / 2.0, (y, 28.0));
+        };
+        let rice = if s.text("rice") == "vrex" { "vrex" } else { "default" };
+        let zoom = format!("{} %", s.num("ui.scale").round());
+        let keys = if s.flag("editor.vim_keys") { "Vim keys" } else { "Plain keys" };
+        if step == "welcome" {
+            let mut y = col.y + (col.h - 360.0).max(0.0) / 2.0;
+            crate::chrome::logo(cr, s, Rect { y, h: 92.0, ..col });
+            y += 112.0;
+            centred(cr, &heading, &say("Your versatile vim is ready"), fg, y);
+            y += 34.0;
+            centred(cr, &f, "It starts with the setup below. Change any of it now, or later in Settings.", muted, y);
+            y += 44.0;
+            centred(cr, &f, &format!("{rice} · {} · {keys} · text {zoom}", s.text("theme")), fg, y);
+            y += 52.0;
+            let (start, change) = (say("Start with these defaults"), say("Change them"));
+            let x = col.x + (col.w - button_w(&start) - 12.0 - button_w(&change)) / 2.0;
+            let sr = button(cr, x, y, &start, true);
+            hits.push((sr, SettingsHit::Finish));
+            let cr2 = button(cr, sr.x + sr.w + 12.0, y, &change, false);
+            hits.push((cr2, SettingsHit::Section(1)));
+            return true;
+        }
+        let mut y = col.y + 8.0;
+        text(cr, &layout, &heading, &say("You're set"), fg, col.x, (y, 32.0));
+        y += 36.0;
+        text(cr, &layout, &f, "Open a folder to start working in it.", muted, col.x, (y, 24.0));
+        y += 44.0;
+        let on = self.plugins.iter().filter(|d| self.on(s, d)).count();
+        let layout_name = format!("{} · tree on the {}", s.text("layout"), s.text("tree.side"));
+        let plugins = format!("{on} of {} on", self.plugins.len());
+        let theme = s.text("theme");
+        let summary: [(&str, &str, usize); 6] = [("Frame", rice, 1), ("Theme", theme, 1), ("Text size", &zoom, 1), ("Layout", &layout_name, 2), ("Keys", keys, 3), ("Plugins", &plugins, 4)];
+        for (label, value, to) in summary {
+            let rr = Rect { x: col.x, y, w: col.w, h: 36.0 };
+            text(cr, &layout, &f, &say(label), muted, rr.x + 10.0, (rr.y, rr.h));
+            text(cr, &layout, &f, value, fg, rr.x + 170.0, (rr.y, rr.h));
+            text(cr, &layout, &f, "›", muted, rr.x + rr.w - 20.0, (rr.y, rr.h));
+            hits.push((rr, SettingsHit::Section(to)));
+            y += 38.0;
+        }
+        y += 22.0;
+        let fr = button(cr, col.x, y, &say("Open a folder"), true);
+        hits.push((fr, SettingsHit::Folder));
+        let er = button(cr, fr.x + fr.w + 12.0, y, &say("Start empty"), false);
+        hits.push((er, SettingsHit::Finish));
+        true
     }
 
     fn go_section(&mut self, i: usize) {
@@ -2537,6 +2986,11 @@ impl SettingsPage {
     /// A dropdown's pick: the sections dropdown's moves to that section, the rest set a value.
     fn picked(&mut self, outcome: Outcome) -> Outcome {
         match outcome {
+            Outcome::Set(CATEGORY_PICK, crate::settings::Val::Text(v)) => {
+                self.chip = self.categories().iter().position(|c| *c == v).map_or(0, |i| i + 1);
+                self.reset_lists();
+                Outcome::Keep
+            }
             Outcome::Set(SECTION_PICK, crate::settings::Val::Text(v)) => {
                 if let Some(i) = self.sections().iter().position(|n| *n == v) {
                     self.go_section(i);
@@ -2572,6 +3026,10 @@ impl SettingsPage {
             return self.picked(outcome);
         }
         self.plugin_focus = hit == SettingsHit::PluginSearch;
+        if self.lightbox {
+            self.lightbox = false;
+            return Outcome::Keep;
+        }
         match hit {
             SettingsHit::Option(_) | SettingsHit::Dropdown => Outcome::Keep,
             SettingsHit::PluginSearch => Outcome::Keep,
@@ -2585,13 +3043,60 @@ impl SettingsPage {
                 Outcome::Keep
             }
             SettingsHit::Row(i) => {
+                if let Some(d) = self.rows().get(i).copied().filter(|d| self.repo_of(d).is_some()) {
+                    self.show_details(d);
+                }
                 self.selected = i;
                 Outcome::Keep
             }
+            SettingsHit::Shot => self.shot_file().map_or(Outcome::Keep, Outcome::OpenBeside),
+            SettingsHit::Lightbox => {
+                self.lightbox = false;
+                Outcome::Keep
+            }
+            SettingsHit::Tab(i) => {
+                self.set_tab(Tab::ALL[i.min(2)]);
+                Outcome::Keep
+            }
+            SettingsHit::Chip(_) => {
+                let options = std::iter::once("All categories").chain(self.categories()).map(|c| (Opt::Value(c.to_string()), c.to_string())).collect();
+                self.drop = Some(Dropdown { key: CATEGORY_PICK, options, multi: false, free: false, query: String::new(), selected: self.chip, top: 0, fonts: false });
+                Outcome::Keep
+            }
+            SettingsHit::Card(i) => {
+                self.card = i;
+                if let Some((d, _)) = self.cards().get(i) {
+                    self.show_details(d);
+                }
+                Outcome::Keep
+            }
+            SettingsHit::Install(i) => {
+                self.card = i;
+                self.cards().get(i).map_or(Outcome::Keep, |(d, _)| self.act(s, d, 0))
+            }
+            SettingsHit::UpdateRow(i) => {
+                self.card = i;
+                self.update_row(i)
+            }
+            SettingsHit::Back => {
+                self.details = None;
+                Outcome::Keep
+            }
+            SettingsHit::Act(i) => match self.details {
+                Some(d) => {
+                    self.act_focus = self.detail_buttons(s, d).iter().position(|&(_, k)| k == i).unwrap_or(0);
+                    self.act(s, d, i)
+                }
+                None => Outcome::Keep,
+            },
             SettingsHit::Theme(k) => self.themes.get(k).map_or(Outcome::Keep, |name| Outcome::Set("theme", Val::Text(name.clone()))),
             SettingsHit::AllThemes => Outcome::Pick("themes"),
+            SettingsHit::Finish => Outcome::Close,
+            SettingsHit::Folder => Outcome::Pick("setup_folder"),
+            SettingsHit::VimKeys(on) => Outcome::Set("editor.vim_keys", Val::Bool(on)),
             SettingsHit::Control(i) => {
                 self.selected = i;
+                let m006 = !crate::chrome::vrex(s) && !self.setup;
                 let Some(d) = self.rows().get(i).copied() else { return Outcome::Keep };
                 match d.kind {
                     _ if Self::locked(s, d) => Outcome::Keep,
@@ -2606,8 +3111,8 @@ impl SettingsPage {
                         Outcome::Set(d.key, Val::Text(options[k].into()))
                     }
                     // `◀ value ▶`: the arrows step, the value opens the dropdown.
-                    _ if self.steps(d) && at < ARROW_W => self.change(s, d, -1.0),
-                    _ if self.steps(d) && at > w - ARROW_W => self.change(s, d, 1.0),
+                    _ if self.steps(d) && at < ARROW_W && !m006 => self.change(s, d, -1.0),
+                    _ if self.steps(d) && at > w - ARROW_W && !m006 => self.change(s, d, 1.0),
                     _ => self.open(s, d),
                 }
             }
@@ -2619,23 +3124,40 @@ impl SettingsPage {
         let accent = s.color("colors.tools");
         let (setup, web, sections) = (self.setup, self.web, self.sections());
         let title = if self.query.is_empty() { sections[self.section].to_string() } else { "search".to_string() };
-        let version = concat!("VVIM ", env!("CARGO_PKG_VERSION"));
-        let head = Header { tag: if web { "browser" } else if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context: &title, key: version };
-        let mut hints = vec![("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Tab", "next section")];
+        let vrex = crate::chrome::vrex(s);
+        // Design 006: the sections list already names the page; the version is in `vvim --version`.
+        let (context, version) = if vrex { (title.as_str(), concat!("VVIM ", env!("CARGO_PKG_VERSION"))) } else if self.query.is_empty() { ("", "") } else { (title.as_str(), "") };
+        let head = Header { tag: if web { "browser" } else if setup { "setup" } else { "settings" }, tag_colour: accent, extra: &[], context, key: version };
+        let mut hints = vec![("", "changes apply now · kept in state.lua · vvim.lua wins"), ("Tab", if setup { "next step" } else { "next section" })];
         if !web {
             hints.push(("F2", if setup { "settings" } else { "setup again" }));
         }
         hints.push(("Esc", if setup { "done" } else { "close" }));
-        let body = shell(cr, s, dim, r, &head, &hints);
+        // Design 006 (the default rice's settings; the setup keeps its own): no header or footer,
+        // the tag on the search box, the code font, a label column and drawn controls.
+        let m006 = !vrex && !setup;
+        let body = if m006 {
+            backdrop(cr, s, dim, r);
+            Rect { x: r.x + 18.0, y: r.y + 24.0, w: r.w - 36.0, h: r.h - 42.0 }
+        } else {
+            shell(cr, s, dim, r, &head, &hints)
+        };
         let layout = pangocairo::functions::create_layout(cr);
-        let (f, bold) = (font(s, false), font(s, true));
-        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
-        let left_w = (body.w * 0.26).clamp(200.0, 320.0);
+        let px = s.ui_px("popup.font_size");
+        let mono = |px: f64, b: bool| {
+            let mut m = pango::FontDescription::from_string(&format!("{} {px}px", s.text("code.font")));
+            if b {
+                m.set_weight(pango::Weight::Bold);
+            }
+            m
+        };
+        let (f, bold) = if m006 { (mono(px, false), mono(px, true)) } else { (font(s, false), font(s, true)) };
+        let small = if m006 { mono(px - 1.5, false) } else { crate::chrome::frame(s, px - 1.5, false) };
+        let left_w = if m006 { 220.0 } else { (body.w * 0.26).clamp(200.0, 320.0) };
         let mut hits = Vec::new();
-        let vrex = crate::chrome::vrex(s);
         let d003 = crate::chrome::popups003(s);
         let radius = s.num("rice.radius");
-        // The selected row: an accent bar on a fill, or (vrex) a rounded fill alone.
+        // The selected row: one fill, no bar on its side (design 006).
         let selected = |cr: &Context, rr: Rect| {
             rgb(cr, s.color("colors.select"));
             if vrex {
@@ -2643,11 +3165,11 @@ impl SettingsPage {
                 let _ = cr.fill();
                 return;
             }
-            crate::chrome::select_fill(cr, rr, radius, s.color("colors.select"), Some(accent));
+            crate::chrome::select_fill(cr, rr, radius, s.color("colors.select"));
         };
 
         // A narrow tile (vrex) shows the rows only; Tab still goes through the sections.
-        let narrow = narrow(body.w);
+        let narrow = narrow(body.w) || setup;
         let left_w = if narrow { 0.0 } else { left_w };
         // The tile grew wide while the sections dropdown was open: the column replaces it.
         if !narrow && self.drop.as_ref().is_some_and(|d| d.key == SECTION_PICK) {
@@ -2657,12 +3179,6 @@ impl SettingsPage {
             self.sections_box = None;
         } else {
             let sr = Rect { w: left_w, h: 48.0, ..body };
-            if d003 {
-                // Design 003: the categories' own shade, between the page's and the window's.
-                rgb(cr, crate::themes::mix(s.color("colors.popup_bg"), s.color("colors.window"), 0.5));
-                cr.rectangle(r.x, body.y, body.x - r.x + left_w + 16.0, body.h);
-                let _ = cr.fill();
-            }
             if d003 {
                 // Design 003: a quiet search row over a hairline, at the top of the categories.
                 let band = (sr.y, 40.0);
@@ -2681,6 +3197,24 @@ impl SettingsPage {
                 rgb(cr, s.color("colors.gap"));
                 cr.rectangle(sr.x + 8.0, sr.y + 44.0, sr.w - 16.0, 1.0);
                 let _ = cr.fill();
+            } else if m006 {
+                let sb = Rect { h: 40.0, ..sr };
+                boxed(cr, s, sb, "", None);
+                tag006(cr, s, &layout, &bold, if web { "browser" } else { "settings" }, accent, (sb.x, sb.y));
+                let band = (sb.y + 10.0, 30.0);
+                let pw = text(cr, &layout, &f, "❯", s.color("colors.picker"), sb.x + 14.0, band);
+                let tx = sb.x + 24.0 + pw;
+                let tw = if self.query.is_empty() {
+                    text(cr, &layout, &f, "Search settings", s.color("colors.name_tag"), tx, band);
+                    0.0
+                } else {
+                    text(cr, &layout, &f, &self.query, s.color("colors.fg"), tx, band)
+                };
+                if !self.query.is_empty() {
+                    rgb(cr, s.color("colors.fg"));
+                    cr.rectangle(tx + tw + 2.0, band.0 + band.1 / 2.0 - 8.0, 8.0, 16.0);
+                    let _ = cr.fill();
+                }
             } else if self.query.is_empty() {
                 search_field(cr, s, sr);
                 let band = (sr.y, sr.h);
@@ -2689,11 +3223,12 @@ impl SettingsPage {
             } else {
                 search(cr, s, sr, &self.query, accent, ("", ""));
             }
-            let below = if d003 { 52.0 } else { 72.0 };
+            let below = if d003 { 52.0 } else if m006 { 54.0 } else { 72.0 };
             let list = Rect { y: body.y + below, w: left_w, h: body.h - below, ..body };
-            let row_h = 32.0;
+            let row_h = if m006 { 28.0 } else { 32.0 };
+            let top_pad = if m006 { 8.0 } else { 16.0 };
             if !vrex {
-                boxed(cr, s, list, if setup { "make it yours" } else if web { "browser" } else { "sections" }, Some(&format!("{} / {}", self.section + 1, sections.len())));
+                boxed(cr, s, list, if m006 { "" } else if setup { "make it yours" } else if web { "browser" } else { "sections" }, None);
             }
             self.sections_box = Some(list);
             // vrex groups the main page's sections under look / work / system labels.
@@ -2706,7 +3241,7 @@ impl SettingsPage {
             for (i, name) in sections.iter().enumerate().skip(self.sec_top).take(self.sec_fit) {
                 if grouped && crate::settings::section_group(name) != group {
                     group = crate::settings::section_group(name);
-                    let y = list.y + 16.0 + (i - self.sec_top) as f64 * row_h + labels;
+                    let y = list.y + top_pad + (i - self.sec_top) as f64 * row_h + labels;
                     if d003 {
                         caps(cr, s, &layout, group, list.x + 18.0, (y + 4.0, row_h));
                     } else {
@@ -2714,7 +3249,7 @@ impl SettingsPage {
                     }
                     labels += row_h;
                 }
-                let rr = Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.sec_top) as f64 * row_h + labels, w: list.w - 16.0, h: row_h };
+                let rr = if m006 { Rect { x: list.x + 1.0, y: list.y + top_pad + (i - self.sec_top) as f64 * row_h, w: list.w - 2.0, h: row_h } } else { Rect { x: list.x + 8.0, y: list.y + 16.0 + (i - self.sec_top) as f64 * row_h + labels, w: list.w - 16.0, h: row_h } };
                 if i == self.section && self.query.is_empty() {
                     selected(cr, rr);
                 }
@@ -2724,11 +3259,14 @@ impl SettingsPage {
                 } else {
                     rr.x + 18.0
                 };
-                text(cr, &layout, if i == self.section { &bold } else { &f }, name, s.color("colors.fg"), label_x, (rr.y, rr.h));
+                let ink = if m006 && (i != self.section || !self.query.is_empty()) { s.color("colors.bar_text") } else { s.color("colors.fg") };
+                // Bold goes with the fill: a search shows no section as the current one.
+                let current = i == self.section && (self.query.is_empty() || !m006);
+                text(cr, &layout, if current { &bold } else { &f }, name, ink, if m006 { rr.x + 13.0 } else { label_x }, (rr.y, rr.h));
                 hits.push((rr, SettingsHit::Section(i)));
             }
         }
-        let gutter = if narrow { 0.0 } else { 32.0 };
+        let gutter = if narrow { 0.0 } else if m006 { 14.0 } else { 32.0 };
         if d003 && !narrow {
             // Design 003: the categories are a column of their own.
             rgb(cr, s.color("colors.gap"));
@@ -2737,23 +3275,37 @@ impl SettingsPage {
         }
         let mut right = Rect { x: body.x + left_w + gutter, w: body.w - left_w - gutter, ..body };
         let rows = self.rows();
+        if setup && self.setup_frame(cr, s, &mut right, &mut hits) {
+            return hits;
+        }
         if self.plugin_box() {
-            right.h -= 72.0;
-            let pr = Rect { y: right.y + right.h + 24.0, h: 48.0, ..right };
-            if self.plugin_focus || !self.plugin_query.is_empty() {
-                search(cr, s, pr, &self.plugin_query, accent, ("search plugins on GitHub…", ""));
-            } else {
-                search_field(cr, s, pr);
-                let band = (pr.y, pr.h);
-                let pw = text(cr, &layout, &bold, prompt(s), accent, pr.x + 20.0, band);
-                text(cr, &layout, &f, "search plugins: yours and GitHub's  (↓ or click)", s.color("colors.name_tag"), pr.x + 34.0 + pw, band);
+            self.seen.clear();
+            if self.lightbox && self.shot_file().is_some() {
+                self.draw_lightbox(cr, s, r, &mut hits);
+                return hits;
             }
-            hits.push((pr, SettingsHit::PluginSearch));
+            self.lightbox = false;
+            let category = self.market_head(cr, s, &mut right, &mut hits);
+            if self.details.is_some() || self.tab != Tab::Installed {
+                let _ = cr.save();
+                cr.rectangle(right.x, right.y, right.w, right.h);
+                cr.clip();
+                match self.details {
+                    Some(d) => self.draw_details(cr, s, d, right, &mut hits),
+                    None if self.tab == Tab::Discover => self.draw_cards(cr, s, right, &mut hits),
+                    None => self.draw_updates(cr, s, right, &mut hits),
+                }
+                let _ = cr.restore();
+                if let (Some(drop), Some(anchor)) = (&mut self.drop, category) {
+                    hits.extend(drop.draw(cr, s, anchor, body, anchor.w.max(280.0)));
+                }
+                return hits;
+            }
         }
         let mut section_anchor = None;
         let count = if self.plugin_box() && !self.plugin_query.trim().is_empty() { format!("{} plugins", rows.len()) } else { format!("{} settings", rows.len()) };
-        if d003 && !narrow {
-            // Design 003: the selected category already names the page; no block repeats it.
+        if (d003 && !narrow) || (setup && vrex) {
+            // Design 003: the selected category (the setup: its step strip) already names the page; no block repeats it.
         } else if vrex {
             // Design 002 §11.2: a prompt block names the section, its count and what vvim.lua locks.
             let block = Rect { h: 44.0, ..right };
@@ -2773,11 +3325,13 @@ impl SettingsPage {
             }
             right.y += 52.0;
             right.h -= 52.0;
+        } else if self.query.is_empty() || m006 {
+            boxed(cr, s, right, "", None);
         } else {
             boxed(cr, s, right, &title, Some(&count));
         }
         // vrex rows are taller: the help wraps onto a second line instead of being cut.
-        let row_h = if d003 { 70.0 } else if vrex { 78.0 } else { 64.0 };
+        let row_h = if d003 { 70.0 } else if vrex { 78.0 } else if m006 { 58.0 } else { 64.0 };
         // Design 003, with room for its label column: named groups, dependent rows indented,
         // the help under the label, and rows as tall as they need.
         let grouped = d003 && right.w >= 380.0 + SETTINGS_LABEL_W;
@@ -2787,6 +3341,7 @@ impl SettingsPage {
             if self.selected < self.top {
                 self.top = self.selected;
             }
+            // The selected row scrolls up enough to show whole.
             while self.top < self.selected && places[self.top..=self.selected].iter().map(|p| p.h).sum::<f64>() > avail {
                 self.top += 1;
             }
@@ -2803,10 +3358,11 @@ impl SettingsPage {
                 .max(1)
         } else {
             let fit = ((right.h - 24.0) / row_h).max(1.0) as usize;
+            let keep = ((right.h - 24.0) / row_h).max(1.0) as usize;
             if self.selected < self.top {
                 self.top = self.selected;
-            } else if self.selected >= self.top + fit {
-                self.top = self.selected + 1 - fit;
+            } else if self.selected >= self.top + keep {
+                self.top = self.selected + 1 - keep;
             }
             fit
         };
@@ -2816,6 +3372,7 @@ impl SettingsPage {
         cr.clip();
         let mut anchor = None;
         self.segments.clear();
+        self.shapes.clear();
         let mut next_y = right.y + 14.0;
         for (i, d) in rows.iter().enumerate().skip(self.top).take(fit) {
             let below = if i > self.selected { self.open } else { 0.0 };
@@ -2829,9 +3386,14 @@ impl SettingsPage {
                     next_y += p.h;
                     r
                 }
+                None if m006 => Rect { x: right.x + 1.0, y: right.y + 10.0 + (i - self.top) as f64 * row_h + below, w: right.w - 2.0, h: row_h },
                 None => Rect { x: right.x + 8.0, y: right.y + 14.0 + (i - self.top) as f64 * row_h + below, w: right.w - 16.0, h: row_h },
             };
-            let indent = if place.is_some_and(|p| p.indent) { INDENT_003 } else { 0.0 };
+            // Design 006: a row that only matters under the row above it sits indented under it.
+            // Only under its parent's own run of rows: a parent further up (the theme above "follow Omarchy") doesn't nest it.
+            let nested = m006
+                && crate::settings::group(d.key).1.is_some_and(|parent| rows[..i].iter().rev().take_while(|r| r.key == parent || crate::settings::group(r.key).1 == Some(parent)).any(|r| r.key == parent));
+            let indent = if place.is_some_and(|p| p.indent) { INDENT_003 } else if nested { 20.0 } else { 0.0 };
             // Targets inside the row (theme cards, "all themes"): listed after the row, so they win a click.
             let mut inner = Vec::new();
             let locked = Self::locked(s, d);
@@ -2850,35 +3412,48 @@ impl SettingsPage {
             // A narrow row (vrex, a narrow tile) stacks: the label, then the control in the
             // help's line, so every control keeps room to be read and clicked.
             let stack = vrex && rr.w < 380.0;
-            if indent > 0.0 {
+            if indent > 0.0 && !m006 {
                 // The guide line down the dependent rows, under their parent's label.
                 rgb(cr, s.color("colors.gap"));
                 cr.rectangle(rr.x + 8.0, rr.y - 4.0, 1.0, rr.h + 4.0);
                 let _ = cr.fill();
             }
-            let label_w = if grouped { SETTINGS_LABEL_W + 12.0 - indent } else { rr.w - 36.0 };
-            clipped(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0 + indent, (rr.y + if vrex { 8.0 } else { 6.0 }, 26.0), label_w);
+            let half = !vrex && rr.w >= 2.0 * SETTINGS_LABEL_W + 60.0;
+            let label_col = match (half, m006) {
+                (false, _) => 0.0,
+                (true, true) => 300.0_f64.min((rr.w - 44.0) * 0.5),
+                (true, false) => ((rr.w - 36.0) * 0.5).clamp(SETTINGS_LABEL_W, 360.0),
+            };
+            let label_w = if grouped { SETTINGS_LABEL_W + 12.0 - indent } else if m006 && half { label_col - indent } else { rr.w - 36.0 };
+            if m006 {
+                clipped(cr, &layout, &bold, d.label, s.color("colors.fg"), rr.x + 20.0 + indent, (rr.y + 9.0, 20.0), label_w);
+            } else {
+                clipped(cr, &layout, &f, d.label, s.color("colors.fg"), rr.x + 18.0 + indent, (rr.y + if vrex { 8.0 } else { 6.0 }, 26.0), label_w);
+            }
             // One short sentence: the long help is cut off on one line (the full text is in vvim.lua).
             let mut short = crate::settings::short_help(d.key, d.help);
             // Design 003's number field shows the unit; elsewhere the help keeps it.
             let unit = crate::settings::unit(d.help);
-            if !d003 && !unit.is_empty() {
+            // Design 006: the default rice's number shows the unit after it.
+            if vrex && !d003 && !unit.is_empty() {
                 short = format!("{unit} · {short}");
             }
+            let inert = crate::settings::inert(s, d.key);
             let help = match (locked, short.is_empty()) {
                 (true, true) => "Set in vvim.lua, locked here.".to_string(),
                 (true, false) => format!("{short} Set in vvim.lua, locked here."),
-                (false, _) => short,
+                (false, _) => inert.map_or(short, str::to_string),
             };
             // vrex: the control keeps the row's right 42 %, so narrow windows don't overlap it with the help.
             // Design 003: a fixed label column, the control right after it, the help under both.
+            // Design 006 (default rice): the label and help in the left half, the control after them.
             let column = d003 && !stack;
-            let help_w = if column { (rr.w - 36.0).min(560.0) } else if vrex { rr.w * 0.58 - 30.0 } else { rr.w * 0.58 - 18.0 };
+            let help_w = if column { (rr.w - 36.0).min(560.0) } else if half { label_col } else if vrex { rr.w * 0.58 - 30.0 } else { rr.w * 0.58 - 18.0 };
             if let Some(p) = place {
                 if d.key == "theme" {
                     inner.extend(theme_facts(cr, s, &layout, &self.themes, Rect { x: rr.x + 18.0, y: rr.y + 34.0, w: label_w, h: 20.0 }));
-                } else if !p.help.is_empty() {
-                    let help = if locked { format!("{} Set in vvim.lua, locked here.", p.help) } else { p.help.clone() };
+                } else if !p.help.is_empty() || inert.is_some() {
+                    let help = if locked { format!("{} Set in vvim.lua, locked here.", p.help) } else { inert.map_or_else(|| p.help.clone(), str::to_string) };
                     wrapped(cr, &layout, &small, &help, (s.color("colors.name_tag"), rr.x + 18.0 + indent, rr.y + 32.0), label_w, 3);
                 }
             } else if !stack && vrex {
@@ -2895,23 +3470,32 @@ impl SettingsPage {
                 layout.set_height(-1);
                 layout.set_width(-1);
                 layout.set_ellipsize(pango::EllipsizeMode::None);
+            } else if m006 {
+                clipped(cr, &layout, &small, &help, s.color("colors.name_tag"), rr.x + 20.0 + indent, (rr.y + 30.0, 18.0), label_w);
             } else if !stack {
                 clipped(cr, &layout, &f, &help, s.color("colors.name_tag"), rr.x + 18.0, (rr.y + 32.0, 26.0), help_w);
             }
 
             // The control, right-aligned; `cap`: the widest a sized control may be.
             let band = if stack { (rr.y + 28.0, 34.0) } else if column { (rr.y + 2.0, 34.0) } else { (rr.y + (row_h - 36.0) / 2.0, 36.0) };
-            let col_x = rr.x + 18.0 + SETTINGS_LABEL_W + if grouped { 24.0 } else { 0.0 };
-            let cap = if stack { rr.w - 34.0 } else if column { (rr.x + rr.w - 16.0 - col_x).min(360.0) } else { rr.w * 0.42 - 16.0 };
-            // Where a control of width w starts: after the label column (003), else right-aligned.
+            let col_x = if half { rr.x + if m006 { 20.0 } else { 18.0 } + label_col + 24.0 } else { rr.x + 18.0 + SETTINGS_LABEL_W + if grouped { 24.0 } else { 0.0 } };
+            let cap = if stack { rr.w - 34.0 } else if column || half { (rr.x + rr.w - 16.0 - col_x).min(360.0) } else { rr.w * 0.42 - 16.0 };
+            // Where a control of width w starts: after the label column (003, 006), else right-aligned.
             let right_edge = rr.x + rr.w - 16.0;
-            let start = |w: f64| if column { col_x } else { right_edge - w };
+            let start = |w: f64| if column || half { col_x } else { right_edge - w };
+            // 0.48: 3.4:1 on kanagawa-dragon's popup, 3.8:1 on bbs; `boundary()`'s 0.38 measures 2.6:1 (its fix waits on the user, alpha.71).
+            let edge = crate::themes::mix(s.color("colors.popup_bg"), s.color("colors.fg"), 0.48);
             let pill = |cr: &Context, label: &str, fill: u32, ink: u32| -> Rect {
                 let w = width(&layout, &f, label) + 28.0;
                 let c = Rect { x: start(w), y: band.0, w, h: band.1 };
                 rgb(cr, fill);
                 cr.rectangle(c.x, c.y, c.w, c.h);
                 let _ = cr.fill();
+                // Design 006: a 3.4:1 edge (as the slider's empty cells), so a control still shows on the selected row's fill.
+                rgb(cr, if fill == s.color("colors.focus") { fill } else { edge });
+                cr.set_line_width(1.0);
+                cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                let _ = cr.stroke();
                 text(cr, &layout, &f, label, ink, c.x + 14.0, band);
                 c
             };
@@ -2925,17 +3509,25 @@ impl SettingsPage {
                 c
             };
             let mid = (band.0 + 5.0, 26.0);
+            let mut shape = None;
             let control = if locked {
                 let value = match d.kind {
                     Kind::Bool => if self.on(s, d) { "on" } else { "off" }.to_string(),
                     Kind::Number { min, max } => shown_num(s.num(d.key), step(min, max)),
                     _ => Self::current(s, d),
                 };
-                let w = width(&layout, &f, &value) + 56.0;
-                let c = Rect { x: start(w), y: band.0, w, h: band.1 };
+                let w = (width(&layout, &f, &value) + 56.0).min(cap);
+                // vrex: the same rounded 26 px box as the editable fields, dashed.
+                let c = if vrex { Rect { x: start(w), y: band.0 + 5.0, w, h: 26.0 } } else { Rect { x: start(w), y: band.0, w, h: band.1 } };
                 rgb(cr, s.color("colors.box"));
                 cr.set_dash(&[3.0, 3.0], 0.0);
-                cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                cr.set_line_width(1.0);
+                let edge = Rect { x: c.x + 0.5, y: c.y + 0.5, w: c.w - 1.0, h: c.h - 1.0 };
+                if vrex {
+                    crate::chrome::rounded(cr, edge, 4.0);
+                } else {
+                    cr.rectangle(edge.x, edge.y, edge.w, edge.h);
+                }
                 let _ = cr.stroke();
                 cr.set_dash(&[], 0.0);
                 // Padlock: shackle arc over a small body.
@@ -2946,8 +3538,11 @@ impl SettingsPage {
                 let _ = cr.stroke();
                 cr.rectangle(lx, ly - 2.0, 10.0, 8.0);
                 let _ = cr.fill();
-                text(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 36.0, band);
-                c
+                clipped(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 36.0, (c.y, c.h), c.w - 50.0);
+                if vrex {
+                    shape = Some((c, 4.0));
+                }
+                Rect { y: band.0, h: band.1, ..c }
             } else {
                 match d.kind {
                     _ if grouped && d.key == "theme" && self.strips.len() == self.themes.len() && !self.themes.is_empty() => {
@@ -2982,6 +3577,7 @@ impl SettingsPage {
                         cr.set_line_width(1.0);
                         crate::chrome::rounded(cr, Rect { x: c.x + 0.5, y: c.y + 0.5, w: c.w - 1.0, h: c.h - 1.0 }, r6);
                         let _ = cr.stroke();
+                        shape = Some((c, r6));
                         Rect { y: band.0, h: band.1, ..c }
                     }
                     Kind::Number { min, max } if d003 => {
@@ -3009,6 +3605,64 @@ impl SettingsPage {
                         // The hit area is the track (24 px tall), so a click maps along it.
                         Rect { x: c.x - 8.0, y: band.0, w: tw + 16.0, h: band.1 }
                     }
+                    Kind::Choice(options) if m006 && segmented(options) && (options.iter().map(|o| width(&layout, &f, o)).fold(0.0, f64::max) + 20.0) * options.len() as f64 <= cap => {
+                        // Design 006: 2–5 named options, all visible; the chosen one filled.
+                        self.segments.push(d.key);
+                        let seg = options.iter().map(|o| width(&layout, &f, o)).fold(0.0, f64::max) + 20.0;
+                        let c = Rect { x: start(seg * options.len() as f64), y: band.0 + (band.1 - 26.0) / 2.0, w: seg * options.len() as f64, h: 26.0 };
+                        let now = s.text(d.key);
+                        for (k, o) in options.iter().enumerate() {
+                            let cell = Rect { x: c.x + k as f64 * seg, w: seg, ..c };
+                            let on = *o == now;
+                            if on {
+                                rgb(cr, s.color("colors.focus"));
+                                cr.rectangle(cell.x, cell.y, cell.w, cell.h);
+                                let _ = cr.fill();
+                            }
+                            let ow = width(&layout, if on { &bold } else { &f }, o);
+                            text(cr, &layout, if on { &bold } else { &f }, o, s.color(if on { "colors.on_fill" } else { "colors.bar_text" }), cell.x + (seg - ow) / 2.0, (c.y, c.h));
+                        }
+                        rgb(cr, edge);
+                        cr.set_line_width(1.0);
+                        cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                        let _ = cr.stroke();
+                        shape = Some((c, 0.0));
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
+                    Kind::Bool if m006 => {
+                        // Design 006: a switch; its knob's side and the fill say on or off, no word.
+                        let on = self.on(s, d);
+                        let c = Rect { x: start(64.0), y: band.0 + (band.1 - 24.0) / 2.0, w: 64.0, h: 24.0 };
+                        if on {
+                            rgb(cr, s.color("colors.focus"));
+                            cr.rectangle(c.x, c.y, c.w, c.h);
+                            let _ = cr.fill();
+                        }
+                        rgb(cr, if on { s.color("colors.focus") } else { edge });
+                        cr.set_line_width(1.0);
+                        cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                        let _ = cr.stroke();
+                        rgb(cr, if on { s.color("colors.on_fill") } else { edge });
+                        cr.rectangle(if on { c.x + c.w - 31.0 } else { c.x + 3.0 }, c.y + 3.0, 28.0, 18.0);
+                        let _ = cr.fill();
+                        shape = Some((c, 0.0));
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
+                    Kind::Text | Kind::Font { .. } | Kind::Choice(_) | Kind::List | Kind::Folder | Kind::Path if m006 => {
+                        // Design 006: a bordered dropdown, its value and a drawn arrow.
+                        let value = if d.key == "theme" { Self::current(s, d) } else { Self::shown_value(s, d) };
+                        let chev = (px * 0.7).max(8.0);
+                        let w = (width(&layout, &f, &value) + 34.0 + chev).min(cap);
+                        let c = Rect { x: start(w), y: band.0 + (band.1 - 26.0) / 2.0, w, h: 26.0 };
+                        rgb(cr, edge);
+                        cr.set_line_width(1.0);
+                        cr.rectangle(c.x + 0.5, c.y + 0.5, c.w - 1.0, c.h - 1.0);
+                        let _ = cr.stroke();
+                        clipped(cr, &layout, &f, &value, s.color("colors.fg"), c.x + 10.0, (c.y, c.h), c.w - 24.0 - chev);
+                        chevron(cr, s, c.x + c.w - 10.0, c.y + c.h / 2.0, s.color("colors.name_tag"));
+                        shape = Some((c, 0.0));
+                        Rect { y: band.0, h: band.1, ..c }
+                    }
                     _ if vrex && self.steps(d) => {
                         let value = Self::current(s, d);
                         let c = outlined(cr, (width(&layout, &f, &value) + 2.0 * ARROW_W).max((150.0 + 2.0 * 28.0_f64).min(cap)), s.color("colors.box"));
@@ -3016,6 +3670,7 @@ impl SettingsPage {
                         text(cr, &layout, &f, "‹", muted, c.x + 12.0, mid);
                         text(cr, &layout, &f, "›", muted, c.x + c.w - 18.0, mid);
                         text(cr, &layout, &f, &value, s.color("colors.fg"), c.x + (c.w - width(&layout, &f, &value)) / 2.0, mid);
+                        shape = Some((c, 4.0));
                         Rect { y: band.0, h: band.1, ..c }
                     }
                     Kind::Bool if vrex => {
@@ -3035,6 +3690,7 @@ impl SettingsPage {
                         rgb(cr, s.color(if on { "colors.on_fill" } else { "colors.bar_text" }));
                         cr.arc(if on { track.x + track.w - 10.0 } else { track.x + 10.0 }, track.y + 10.0, 7.0, 0.0, 2.0 * std::f64::consts::PI);
                         let _ = cr.fill();
+                        shape = Some((track, track.h / 2.0));
                         Rect { y: band.0, h: band.1, ..track }
                     }
                     Kind::Color if vrex => {
@@ -3043,6 +3699,7 @@ impl SettingsPage {
                         crate::chrome::rounded(cr, Rect { x: c.x + 10.0, y: c.y + 6.0, w: 14.0, h: 14.0 }, 3.0);
                         let _ = cr.fill();
                         text(cr, &layout, &code_font(s), &Self::current(s, d), s.color("colors.fg"), c.x + 32.0, mid);
+                        shape = Some((c, 4.0));
                         Rect { y: band.0, h: band.1, ..c }
                     }
                     Kind::Text | Kind::Font { .. } | Kind::Choice(_) | Kind::List | Kind::Folder | Kind::Path if vrex => {
@@ -3054,7 +3711,8 @@ impl SettingsPage {
                             _ => f.clone(),
                         };
                         clipped(cr, &layout, &face, &value, s.color("colors.fg"), c.x + 12.0, mid, c.w - 40.0);
-                        text(cr, &layout, &f, "⌄", s.color("colors.name_tag"), c.x + c.w - 22.0, (mid.0 - 3.0, mid.1));
+                        chevron(cr, s, c.x + c.w - 12.0, mid.0 + mid.1 / 2.0, s.color("colors.name_tag"));
+                        shape = Some((c, 4.0));
                         Rect { y: band.0, h: band.1, ..c }
                     }
                     _ if self.steps(d) => {
@@ -3075,7 +3733,9 @@ impl SettingsPage {
                         let v = s.num(d.key);
                         let value = shown_num(v, st);
                         let vw = 64.0;
-                        text(cr, &layout, &f, &value, s.color("colors.fg"), right_edge - width(&layout, &f, &value), band);
+                        if vrex {
+                            text(cr, &layout, &f, &value, s.color("colors.fg"), right_edge - width(&layout, &f, &value), band);
+                        }
                         if vrex {
                             // A thin track, filled up to a round knob.
                             let c = Rect { x: right_edge - vw - (cap - vw).clamp(100.0, 220.0), y: band.0 + band.1 / 2.0 - 2.0, w: (cap - vw).clamp(100.0, 220.0), h: 4.0 };
@@ -3090,15 +3750,19 @@ impl SettingsPage {
                             let _ = cr.fill();
                             Rect { y: band.0, h: band.1, ..c }
                         } else {
-                        let cells = 20;
+                        let cells = if m006 { 16 } else { 20 };
                         let filled = (((v - min) / (max - min)) * cells as f64).round() as usize;
-                        let (pitch, ch) = (12.0, 12.0);
-                        let c = Rect { x: right_edge - vw - pitch * cells as f64, y: band.0 + (band.1 - ch) / 2.0, w: pitch * cells as f64, h: ch };
+                        // Design 006: the number and its unit 10 px after the cells, which shrink to fit.
+                        let shown = format!("{value} {unit}").trim_end().to_string();
+                        let pitch = if m006 { 10.0 } else { ((cap - width(&layout, &f, &shown) - 10.0) / cells as f64).clamp(6.0, 12.0) };
+                        let ch = 12.0;
+                        let c = Rect { x: start(pitch * cells as f64 + 10.0 + vw), y: band.0 + (band.1 - ch) / 2.0, w: pitch * cells as f64, h: ch };
                         for k in 0..cells {
-                            rgb(cr, if k < filled { s.color("colors.focus") } else { s.color("colors.box") });
+                            rgb(cr, if k < filled { s.color("colors.focus") } else { edge });
                             cr.rectangle(c.x + k as f64 * pitch, c.y, pitch - 2.0, c.h);
                             let _ = cr.fill();
                         }
+                        text(cr, &layout, &f, &shown, s.color("colors.fg"), c.x + c.w + 8.0, band);
                         Rect { y: band.0, h: band.1, ..c }
                         }
                     }
@@ -3109,13 +3773,21 @@ impl SettingsPage {
                         let _ = cr.fill();
                         c
                     }
-                    _ => pill(cr, &format!("{}  ▾", Self::shown_value(s, d)), s.color("colors.select"), s.color("colors.fg")),
+                    _ => {
+                        // Room after the value for the arrow.
+                        let c = pill(cr, &format!("{}     ", Self::shown_value(s, d)), s.color("colors.select"), s.color("colors.fg"));
+                        chevron(cr, s, c.x + c.w - 14.0, c.y + c.h / 2.0, s.color("colors.fg"));
+                        c
+                    }
                 }
             };
             let _ = cr.pop_group_to_source();
-            let _ = cr.paint_with_alpha(if locked { 0.6 } else { 1.0 });
+            let _ = cr.paint_with_alpha(if locked || inert.is_some() { 0.6 } else { 1.0 });
             hits.push((rr, SettingsHit::Row(i)));
             hits.push((control, SettingsHit::Control(i)));
+            if let Some((drawn, radius)) = shape {
+                self.shapes.push((control, drawn, radius));
+            }
             hits.extend(inner);
             if i == self.selected {
                 anchor = Some(control);
@@ -3174,7 +3846,8 @@ impl Dropdown {
         let _ = cr.stroke();
 
         let layout = pangocairo::functions::create_layout(cr);
-        let (f, bold) = (font(s, false), font(s, true));
+        // Design 006: the default rice's settings page, this dropdown's only home, is in the code font.
+        let (f, bold) = if crate::chrome::vrex(s) { (font(s, false), font(s, true)) } else { (code_font(s), { let mut b = code_font(s); b.set_weight(pango::Weight::Bold); b }) };
         let accent = s.color("colors.tools");
         let band = (r.y + 4.0, head_h - 8.0);
         let pw = text(cr, &layout, &bold, ">", accent, r.x + 14.0, band);
@@ -3197,11 +3870,11 @@ impl Dropdown {
         let list = Rect { x: r.x, y: r.y + head_h, w: r.w, h: fit as f64 * row_h };
         scrollbar(cr, s, Rect { x: r.x + r.w - 6.0, y: list.y, w: 3.0, h: list.h }, self.top, fit, rows.len());
         // The sections dropdown isn't a setting: no value to mark.
-        let current = if self.key == SECTION_PICK { "" } else { s.text(self.key) };
+        let current = if self.key.starts_with("vvim.") { "" } else { s.text(self.key) };
         for (i, (opt, label)) in rows.iter().enumerate().skip(self.top).take(fit) {
             let rr = Rect { x: r.x + 4.0, y: list.y + (i - self.top) as f64 * row_h, w: r.w - 12.0, h: row_h };
             if i == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(accent));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             let band = (rr.y, rr.h);
             let (mark, chosen) = match opt {
@@ -3239,6 +3912,322 @@ impl Dropdown {
     }
 }
 
+impl SettingsPage {
+    /// The plugins page's head: its search field, then the tabs with (Discover) the category
+    /// dropdown at their right; `right` shrinks to what is under them. Returns the category
+    /// control, which its open dropdown hangs from.
+    fn market_head(&mut self, cr: &Context, s: &Settings, right: &mut Rect, hits: &mut Vec<(Rect, SettingsHit)>) -> Option<Rect> {
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let (fg, muted, accent) = (s.color("colors.fg"), s.color("colors.name_tag"), s.color("colors.tools"));
+        let say = |t: &str| if crate::chrome::popups003(s) { t.to_string() } else { t.to_lowercase() };
+        let radius = s.num("rice.radius").min(8.0);
+        let pr = Rect { h: 44.0, ..*right };
+        if self.plugin_focus || !self.plugin_query.is_empty() {
+            search(cr, s, pr, &self.plugin_query, accent, ("", ""));
+        } else {
+            search_field(cr, s, pr);
+            let band = (pr.y, pr.h);
+            let pw = text(cr, &layout, &bold, prompt(s), accent, pr.x + 20.0, band);
+            text(cr, &layout, &f, &say("Search plugins"), muted, pr.x + 34.0 + pw, band);
+        }
+        hits.push((pr, SettingsHit::PluginSearch));
+        let counts = [Some(self.plugins.len()), (!self.catalog.is_empty()).then(|| self.cards().len()), self.updates.as_ref().and_then(|u| u.as_ref().ok()).map(Vec::len)];
+        let band = (right.y + 54.0, 32.0);
+        let mut x = right.x + 4.0;
+        for (i, label) in ["Installed", "Discover", "Updates"].iter().enumerate() {
+            let on = Tab::ALL[i] == self.tab;
+            let t = counts[i].map_or_else(|| say(label), |n| format!("{} {n}", say(label)));
+            let font = if on { &bold } else { &f };
+            let tr = Rect { x, y: band.0, w: width(&layout, font, &t) + 28.0, h: band.1 };
+            if on {
+                rgb(cr, s.color("colors.select"));
+                crate::chrome::rounded(cr, tr, radius);
+                let _ = cr.fill();
+            }
+            text(cr, &layout, font, &t, if on { fg } else { muted }, x + 14.0, band);
+            hits.push((tr, SettingsHit::Tab(i)));
+            x += tr.w + 6.0;
+        }
+        right.y += 96.0;
+        right.h -= 96.0;
+        if self.tab != Tab::Discover || self.details.is_some() || self.catalog.is_empty() {
+            return None;
+        }
+        // About 80 categories: a menu, not a row of chips (refine-me 4.8, a long list).
+        let all = say("All categories");
+        let name = self.chip.checked_sub(1).and_then(|i| self.categories().get(i).copied()).map_or(all, str::to_string);
+        let w = (width(&layout, &f, &name) + 46.0).min(right.w * 0.45);
+        let cr_box = Rect { x: right.x + right.w - w - 4.0, y: band.0, w, h: band.1 };
+        if cr_box.x > x + 12.0 {
+            field003(cr, s, cr_box);
+            clipped(cr, &layout, &f, &name, fg, cr_box.x + 12.0, band, cr_box.w - 36.0);
+            chevron(cr, s, cr_box.x + cr_box.w - 12.0, band.0 + band.1 / 2.0, muted);
+            hits.push((cr_box, SettingsHit::Chip(usize::MAX)));
+            return Some(cr_box);
+        }
+        None
+    }
+
+    /// A note centred in `r` (a picture not there yet, an empty list).
+    fn note(cr: &Context, s: &Settings, words: &str, r: Rect) {
+        let layout = pangocairo::functions::create_layout(cr);
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
+        let w = width(&layout, &small, words).min(r.w);
+        clipped(cr, &layout, &small, words, s.color("colors.name_tag"), r.x + (r.w - w) / 2.0, (r.y + r.h / 2.0 - 12.0, 24.0), r.w);
+    }
+
+    /// Discover: the cards, `plugins.card_width` wide at most, each asking for its picture and
+    /// facts as it comes into view.
+    fn draw_cards(&mut self, cr: &Context, s: &Settings, r: Rect, hits: &mut Vec<(Rect, SettingsHit)>) {
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
+        let (fg, muted) = (s.color("colors.fg"), s.color("colors.name_tag"));
+        let cards = self.cards();
+        if cards.is_empty() {
+            let why = if self.catalog.is_empty() { "loading the plugin catalog (awesome-neovim)…" } else { "no plugins match" };
+            return Self::note(cr, s, why, Rect { h: 80.0, ..r });
+        }
+        let gap = 14.0;
+        let cols = (((r.w - 8.0 + gap) / (s.num("plugins.card_width") + gap)).floor() as usize).max(1);
+        self.cols = cols;
+        let cw = (r.w - 8.0 - gap * (cols - 1) as f64) / cols as f64;
+        let pic_h = (cw * 0.5).round();
+        let ch = pic_h + 124.0;
+        let fit = (((r.h + gap) / (ch + gap)).floor() as usize).max(1);
+        self.card_fit = fit;
+        self.card = self.card.min(cards.len() - 1);
+        let row = self.card / cols;
+        if row < self.card_top {
+            self.card_top = row;
+        } else if row >= self.card_top + fit {
+            self.card_top = row + 1 - fit;
+        }
+        scrollbar(cr, s, Rect { x: r.x + r.w - 4.0, y: r.y, w: 3.0, h: r.h }, self.card_top, fit, cards.len().div_ceil(cols));
+        let radius = s.num("rice.radius").min(8.0);
+        let thumbs = s.flag("plugins.thumbnails");
+        // One more row than fits, cut by the clip: the cue that the list goes on.
+        for (k, (d, about)) in cards.iter().enumerate().skip(self.card_top * cols).take((fit + 1) * cols) {
+            let (row, col) = (k / cols - self.card_top, k % cols);
+            let c = Rect { x: r.x + col as f64 * (cw + gap), y: r.y + row as f64 * (ch + gap), w: cw, h: ch };
+            rgb(cr, s.color("colors.popup_bg"));
+            crate::chrome::rounded(cr, c, radius);
+            let _ = cr.fill();
+            let repo = d.label;
+            if thumbs {
+                self.info.entry(repo.to_string()).or_insert(Shot { image: ShotImage::Ask, facts: None });
+                self.seen.push(repo.to_string());
+            }
+            let pic = Rect { x: c.x + 1.0, y: c.y + 1.0, w: c.w - 2.0, h: pic_h };
+            let info = self.info.get(repo);
+            let _ = cr.save();
+            // The card's rounded top corners, square at the picture's foot.
+            crate::chrome::rounded(cr, Rect { h: pic_h + radius, ..pic }, radius);
+            cr.clip();
+            cr.rectangle(pic.x, pic.y, pic.w, pic.h);
+            cr.clip();
+            rgb(cr, s.color("colors.bg"));
+            let _ = cr.paint();
+            match info.map(|i| &i.image) {
+                Some(ShotImage::Image(img, _)) => drop(picture(cr, img, pic, true, 1.0)),
+                Some(ShotImage::Missing) => Self::note(cr, s, "no picture", pic),
+                Some(_) => Self::note(cr, s, "loading…", pic),
+                None => Self::note(cr, s, repo, pic),
+            }
+            let _ = cr.restore();
+            if k == self.card && !self.plugin_focus {
+                lit(cr, s, c, radius);
+            }
+            rgb(cr, boundary(s));
+            cr.set_line_width(1.0);
+            crate::chrome::rounded(cr, Rect { x: c.x + 0.5, y: c.y + 0.5, w: c.w - 1.0, h: c.h - 1.0 }, radius);
+            let _ = cr.stroke();
+            self.shapes.push((c, c, radius));
+            let (owner, name) = repo.split_once('/').unwrap_or(("", repo));
+            let (tx, tw) = (c.x + 12.0, c.w - 24.0);
+            let y = pic.y + pic.h + 8.0;
+            clipped(cr, &layout, &bold, name, fg, tx, (y, 24.0), tw);
+            clipped(cr, &layout, &small, owner, muted, tx, (y + 22.0, 20.0), tw);
+            wrapped(cr, &layout, &small, about, (fg, tx, y + 44.0), tw, 2);
+            let by = c.y + c.h - 38.0;
+            let stars = match info.and_then(|i| i.facts.as_ref()) {
+                Some(Ok(facts)) => format!("★ {}", crate::settings::stars_text(facts.stars)),
+                _ => String::new(),
+            };
+            text(cr, &layout, &f, &stars, muted, tx, (by, 30.0));
+            let added = self.installed(d);
+            let label = if added { "Remove" } else { "Install" };
+            // Quiet: six primaries on one screen would leave none primary (the details view has the main one).
+            let br = page_button(cr, s, c.x + c.w - 12.0 - page_button_w(cr, s, label), by, label, false);
+            hits.push((c, SettingsHit::Card(k)));
+            hits.push((br, SettingsHit::Install(k)));
+        }
+    }
+
+    /// The details view: facts, description, buttons and the large picture.
+    fn draw_details(&mut self, cr: &Context, s: &Settings, d: &'static crate::settings::Def, r: Rect, hits: &mut Vec<(Rect, SettingsHit)>) {
+        let layout = pangocairo::functions::create_layout(cr);
+        let f = font(s, false);
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
+        let heading = crate::chrome::frame(s, s.ui_px("popup.font_size") * 1.4, true);
+        let (fg, muted) = (s.color("colors.fg"), s.color("colors.name_tag"));
+        let repo = self.repo_of(d).unwrap_or(d.label);
+        self.seen.push(repo.to_string());
+        let to = format!("‹ {}", if self.tab == Tab::Discover { "Discover" } else { "Installed" });
+        let back = text(cr, &layout, &f, &to, muted, r.x + 4.0, (r.y, 26.0));
+        hits.push((Rect { x: r.x, y: r.y, w: back + 8.0, h: 26.0 }, SettingsHit::Back));
+        let mut y = r.y + 32.0;
+        // The name alone: the facts line says who made it.
+        clipped(cr, &layout, &heading, repo.rsplit('/').next().unwrap_or(repo), fg, r.x + 4.0, (y, 34.0), r.w - 8.0);
+        y += 38.0;
+        let info = self.info.get(repo);
+        let (facts, red) = match info.and_then(|i| i.facts.as_ref()) {
+            None => ("looking it up on GitHub…".to_string(), false),
+            Some(Ok(facts)) => (facts.line(), facts.archived),
+            Some(Err(e)) => (format!("github.com/{repo} · details unavailable ({e})"), false),
+        };
+        clipped(cr, &layout, &small, &facts, if red { s.color("colors.error") } else { muted }, r.x + 4.0, (y, 22.0), r.w - 8.0);
+        y += 26.0;
+        let about = self.catalog.iter().find(|(c, _)| c.label == repo).map_or_else(|| d.help.to_string(), |(_, a)| a.clone());
+        wrapped(cr, &layout, &f, &about, (fg, r.x + 4.0, y), r.w - 8.0, 2);
+        y += 52.0;
+        let mut x = r.x + 4.0;
+        let buttons = self.detail_buttons(s, d);
+        self.act_focus = self.act_focus.min(buttons.len() - 1);
+        for (n, (label, i)) in buttons.into_iter().enumerate() {
+            let br = page_button(cr, s, x, y, label, i == 0);
+            if n == self.act_focus {
+                lit(cr, s, br, s.num("rice.radius").min(6.0));
+            }
+            hits.push((br, SettingsHit::Act(i)));
+            x += br.w + 10.0;
+        }
+        y += 48.0;
+        let pic = Rect { x: r.x + 4.0, y, w: r.w - 8.0, h: (r.y + r.h - y - 26.0).max(40.0) };
+        match info.map(|i| &i.image) {
+            Some(ShotImage::Image(img, _)) => {
+                let drawn = picture(cr, img, Rect { h: pic.h + 26.0, ..pic }, false, 2.0);
+                hits.push((drawn, SettingsHit::Shot));
+            }
+            Some(ShotImage::Missing) => drop(text(cr, &layout, &small, "no picture in its README", muted, pic.x, (pic.y, 24.0))),
+            _ => drop(text(cr, &layout, &small, "loading its picture from GitHub…", muted, pic.x, (pic.y, 24.0))),
+        }
+    }
+
+    /// Updates: lazy.nvim's check, one row per plugin with news and "update all" first.
+    fn draw_updates(&mut self, cr: &Context, s: &Settings, r: Rect, hits: &mut Vec<(Rect, SettingsHit)>) {
+        let layout = pangocairo::functions::create_layout(cr);
+        let (f, bold) = (font(s, false), font(s, true));
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
+        let (fg, muted) = (s.color("colors.fg"), s.color("colors.name_tag"));
+        let names = match &self.updates {
+            None => return Self::note(cr, s, "checking for updates (lazy.nvim)…", Rect { h: 80.0, ..r }),
+            Some(Err(e)) => return Self::note(cr, s, e, Rect { h: 80.0, ..r }),
+            Some(Ok(_)) => self.update_names(),
+        };
+        if names.is_empty() {
+            return Self::note(cr, s, "every plugin is up to date", Rect { h: 80.0, ..r });
+        }
+        let row_h = 40.0;
+        let fit = ((r.h / row_h) as usize).max(1);
+        let len = names.len() + 1;
+        self.card = self.card.min(len - 1);
+        if self.card < self.card_top {
+            self.card_top = self.card;
+        } else if self.card >= self.card_top + fit {
+            self.card_top = self.card + 1 - fit;
+        }
+        scrollbar(cr, s, Rect { x: r.x + r.w - 4.0, y: r.y, w: 3.0, h: r.h }, self.card_top, fit, len);
+        let all = format!("update all {}", names.len());
+        for i in (self.card_top..len).take(fit) {
+            let rr = Rect { x: r.x, y: r.y + (i - self.card_top) as f64 * row_h, w: r.w - 12.0, h: row_h - 4.0 };
+            if i == self.card {
+                rgb(cr, s.color("colors.select"));
+                crate::chrome::rounded(cr, rr, s.num("rice.radius").min(8.0));
+                let _ = cr.fill();
+            }
+            let (label, font) = if i == 0 { (all.as_str(), &bold) } else { (names[i - 1].as_str(), &f) };
+            clipped(cr, &layout, font, label, fg, rr.x + 14.0, (rr.y, rr.h), rr.w - 120.0);
+            // The action named on the row it would act on, not on every row.
+            if i > 0 && i == self.card {
+                let t = "update";
+                text(cr, &layout, &small, t, muted, rr.x + rr.w - width(&layout, &small, t) - 14.0, (rr.y, rr.h));
+            }
+            hits.push((rr, SettingsHit::UpdateRow(i)));
+        }
+    }
+
+    /// A boxed popup's picture, full size over the page; Esc or a click goes back.
+    fn draw_lightbox(&self, cr: &Context, s: &Settings, r: Rect, hits: &mut Vec<(Rect, SettingsHit)>) {
+        let Some(img) = self.details.and_then(|d| self.repo_of(d)).and_then(|repo| match &self.info.get(repo)?.image {
+            ShotImage::Image(img, _) => Some(img),
+            _ => None,
+        }) else {
+            return;
+        };
+        rgb(cr, s.color("colors.bg"));
+        crate::chrome::rounded(cr, r, s.num("rice.radius"));
+        let _ = cr.fill();
+        let area = Rect { x: r.x + 24.0, y: r.y + 24.0, w: r.w - 48.0, h: r.h - 72.0 };
+        let k = (area.w / img.width().max(1) as f64).min(area.h / img.height().max(1) as f64).min(4.0);
+        let (w, h) = (img.width() as f64 * k, img.height() as f64 * k);
+        picture(cr, img, Rect { x: area.x + (area.w - w) / 2.0, y: area.y + (area.h - h) / 2.0, w, h }, false, 4.0);
+        let layout = pangocairo::functions::create_layout(cr);
+        let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
+        let hint = "Esc or a click goes back";
+        text(cr, &layout, &small, hint, s.color("colors.name_tag"), r.x + (r.w - width(&layout, &small, hint)) / 2.0, (r.y + r.h - 40.0, 28.0));
+        hits.push((r, SettingsHit::Lightbox));
+    }
+}
+
+/// Keyboard focus: the pointer's hover fill (the text colour at 8 %, `App::draw`), so keys and
+/// the mouse light things alike (P-2).
+fn lit(cr: &Context, s: &Settings, r: Rect, radius: f64) {
+    let fg = s.color("colors.fg");
+    cr.set_source_rgba(((fg >> 16) & 0xff) as f64 / 255.0, ((fg >> 8) & 0xff) as f64 / 255.0, (fg & 0xff) as f64 / 255.0, 0.08);
+    crate::chrome::rounded(cr, r, radius);
+    let _ = cr.fill();
+}
+
+/// A settings-page button (the setup's, the plugins page's): design 003's, else `[ label ]` on a fill.
+fn page_button(cr: &Context, s: &Settings, x: f64, y: f64, label: &str, primary: bool) -> Rect {
+    let ink = if primary { s.color("colors.on_fill") } else { s.color("colors.fg") };
+    if crate::chrome::popups003(s) {
+        return button003(cr, s, x, y, label, "", primary, ink, boundary(s));
+    }
+    let (layout, f) = (pangocairo::functions::create_layout(cr), font(s, false));
+    let t = format!("[ {label} ]");
+    let br = Rect { x, y, w: width(&layout, &f, &t) + 24.0, h: 30.0 };
+    rgb(cr, s.color(if primary { "colors.run_tag" } else { "colors.select" }));
+    cr.rectangle(br.x, br.y, br.w, br.h);
+    let _ = cr.fill();
+    text(cr, &layout, &f, &t, ink, br.x + 12.0, (br.y, br.h));
+    br
+}
+
+fn page_button_w(cr: &Context, s: &Settings, label: &str) -> f64 {
+    if crate::chrome::popups003(s) { button003_w(cr, s, label, "") } else { width(&pangocairo::functions::create_layout(cr), &font(s, false), &format!("[ {label} ]")) + 24.0 }
+}
+
+/// `img` scaled to fit `r` (`cover`: to fill it, cut to it), at most `max` times its size;
+/// returns where it was drawn.
+fn picture(cr: &Context, img: &gtk4::cairo::ImageSurface, r: Rect, cover: bool, max: f64) -> Rect {
+    let (iw, ih) = (img.width().max(1) as f64, img.height().max(1) as f64);
+    let k = if cover { (r.w / iw).max(r.h / ih) } else { (r.w / iw).min(r.h / ih).min(max) };
+    let drawn = if cover { r } else { Rect { w: iw * k, h: ih * k, ..r } };
+    let _ = cr.save();
+    cr.rectangle(drawn.x, drawn.y, drawn.w, drawn.h);
+    cr.clip();
+    cr.translate(r.x + if cover { (r.w - iw * k) / 2.0 } else { 0.0 }, r.y);
+    cr.scale(k, k);
+    let _ = cr.set_source_surface(img, 0.0, 0.0);
+    cr.source().set_filter(gtk4::cairo::Filter::Good);
+    let _ = cr.paint();
+    let _ = cr.restore();
+    drawn
+}
+
 /// What a click on the settings page landed on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SettingsHit {
@@ -3252,9 +4241,28 @@ pub enum SettingsHit {
     Section(usize),
     Row(usize),
     Control(usize),
+    /// The details view's picture: opens it beside the page.
+    Shot,
+    /// The plugins page: a tab (`Tab::ALL`), the category control (opens its dropdown), a Discover card and its
+    /// Install button, an Updates row, the details view's back link and its buttons, and the
+    /// full-size picture (a click closes it).
+    Tab(usize),
+    Chip(usize),
+    Card(usize),
+    Install(usize),
+    UpdateRow(usize),
+    Back,
+    Act(usize),
+    Lightbox,
     /// Design 003: a theme's palette card (its index in `themes`), and the "all themes" link.
     Theme(usize),
     AllThemes,
+    /// The setup: close it, keeping what is set ("Start with these defaults", "Start empty").
+    Finish,
+    /// The setup's last step: "Open a folder".
+    Folder,
+    /// The setup's keys step: the Vim keys card (`true`) or the plain keys one.
+    VimKeys(bool),
 }
 
 /// `today 08:51`, `yesterday 17:02` or `Nov 08 14:02`.
@@ -3425,10 +4433,10 @@ impl Run {
             let bx = if b == RunButton::Close { r.x + r.w - 24.0 - tw } else { x };
             let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
             let ink = if fill {
-                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.run_tag"), None);
+                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.run_tag"));
                 s.color("colors.on_fill")
             } else {
-                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.select"), None);
+                crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color("colors.select"));
                 if b == RunButton::Stop && self.exit.is_some() { s.color("colors.name_tag") } else { s.color("colors.fg") }
             };
             text(cr, &layout, if fill { &bold } else { &f }, &t, ink, br.x + 12.0, (br.y, br.h));
@@ -3769,7 +4777,7 @@ fn buttons(cr: &Context, s: &Settings, r: Rect, list: &[(&str, &str, &str)], sec
         let tw = width(&layout, if fill { &bold } else { &f }, &t) + 24.0;
         let bx = if id.is_empty() { r.x + r.w - 24.0 - tw } else { x };
         let br = Rect { x: bx, y: fy - 2.0, w: tw, h: 32.0 };
-        crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color(if fill { "colors.run_tag" } else { "colors.select" }), None);
+        crate::chrome::select_fill(cr, br, s.num("rice.radius"), s.color(if fill { "colors.run_tag" } else { "colors.select" }));
         let ink = s.color(match i {
             0 => "colors.on_fill",
             1 => second_ink,
@@ -4120,7 +5128,7 @@ impl Menu {
             }
             if icons && *id != "-" {
                 if i == self.selected {
-                    crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(s.color(if *danger { "colors.error" } else { "colors.focus" })));
+                    crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
                 }
                 let colour = if *danger { s.color("colors.error") } else { s.color("colors.fg") };
                 let slot = Rect { x: rr.x + 6.0, y: rr.y, w: 20.0, h: rr.h };
@@ -4157,7 +5165,7 @@ impl Menu {
                 continue;
             }
             if i == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(s.color(if *danger { "colors.error" } else { "colors.box_title" })));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             let colour = if *danger { s.color("colors.error") } else { s.color("colors.fg") };
             text(cr, &layout, &f, label, colour, rr.x + 18.0, (rr.y, rr.h));
@@ -4530,6 +5538,16 @@ mod tests {
     }
 
     #[test]
+    fn hover_leaves_the_half_cut_card_row_alone() {
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        (p.tab, p.cols, p.card_fit, p.card_top) = (Tab::Discover, 3, 2, 1);
+        p.hover(8);
+        assert_eq!(p.card, 8, "a card in the last whole row takes the focus");
+        p.hover(9);
+        assert_eq!(p.card, 8, "the cut row past the fit would scroll the grid");
+    }
+
+    #[test]
     fn sections_list_scrolls_on_its_own() {
         use crate::settings::{Settings, SECTIONS};
         let mut p = SettingsPage::new(Vec::new(), Vec::new());
@@ -4577,26 +5595,75 @@ mod tests {
         let mut plugins = SettingsPage::new(Vec::new(), vec![crate::settings::plugin_def("gitsigns.nvim", true)]);
         plugins.section = SECTIONS.iter().position(|n| *n == "plugins").unwrap();
         plugins.selected = plugins.rows().iter().position(|d| d.key == "plugin:gitsigns.nvim").unwrap();
-        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Set("plugins.off", Val::Text("gitsigns.nvim".into())));
-        // The plugin search box: ↓ past the last row, its own query, the settings search untouched.
-        plugins.selected = plugins.rows().len() - 1;
+        assert_eq!(plugins.key(&s, gdk::Key::space, gdk::ModifierType::empty()), Outcome::Set("plugins.off", Val::Text("gitsigns.nvim".into())));
+        // Discover lists the catalog's plugins lazy.nvim lacks; Enter opens a card's details, Esc closes them.
+        plugins.catalog = vec![(crate::settings::catalog_def("lewis6991/gitsigns.nvim", "Git"), "Signs.".into()), (crate::settings::catalog_def("folke/trouble.nvim", "Diagnostics"), "A list.".into())];
+        assert!(!plugins.rows().iter().any(|d| d.key.starts_with("github:")), "Installed lists no catalog rows");
+        assert!(!plugins.rows().iter().any(|d| d.key == "plugins.off"), "the rows' switches already show the off list");
+        plugins.key(&s, gdk::Key::Tab, gdk::ModifierType::CONTROL_MASK);
+        assert_eq!(plugins.tab, Tab::Discover);
+        assert_eq!(plugins.cards().iter().map(|(d, _)| d.key).collect::<Vec<_>>(), ["github:folke/trouble.nvim"]);
+        assert_eq!(plugins.categories(), ["Git", "Diagnostics"]);
+        plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty());
+        assert_eq!(plugins.details.map(|d| d.key), Some("github:folke/trouble.nvim"));
+        assert!(matches!(plugins.info.get("folke/trouble.nvim").map(|i| &i.image), Some(ShotImage::Ask)), "the details view asks for its picture");
+        // Round 1: a click on the picture keeps the page open (`OpenBeside`), never `Open`, which closes it.
+        let pic = std::env::temp_dir().join("vvim-test-shot.png");
+        let img = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 4, 4).unwrap();
+        plugins.info.get_mut("folke/trouble.nvim").unwrap().image = ShotImage::Image(img, pic.clone());
+        assert_eq!(plugins.click(&s, SettingsHit::Shot, (0.0, 1.0)), Outcome::OpenBeside(pic.clone()));
+        assert!(plugins.details.is_some());
+        // ←/→ walk the buttons (Install, README, Open picture, GitHub); Enter presses the focused one.
+        plugins.key(&s, gdk::Key::Right, gdk::ModifierType::empty());
+        plugins.key(&s, gdk::Key::Right, gdk::ModifierType::empty());
+        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::OpenBeside(pic));
+        plugins.key(&s, gdk::Key::Right, gdk::ModifierType::empty());
+        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Web("https://github.com/folke/trouble.nvim".into()));
+        plugins.lightbox = true;
+        plugins.key(&s, gdk::Key::Escape, gdk::ModifierType::empty());
+        assert!(!plugins.lightbox && plugins.details.is_some(), "Esc closes the full-size picture first");
+        assert_eq!(plugins.key(&s, gdk::Key::space, gdk::ModifierType::empty()), Outcome::Set("github:folke/trouble.nvim", crate::settings::Val::Bool(true)));
+        plugins.key(&s, gdk::Key::Escape, gdk::ModifierType::empty());
+        assert!(plugins.details.is_none());
+        // A chip narrows Discover to its category.
+        plugins.key(&s, gdk::Key::Right, gdk::ModifierType::CONTROL_MASK);
+        assert!(plugins.cards().is_empty(), "Git's only plugin is installed");
+        plugins.chip = 0;
+        // The category menu: its pick filters Discover the same way.
+        plugins.click(&s, SettingsHit::Chip(usize::MAX), (0.0, 1.0));
         plugins.key(&s, gdk::Key::Down, gdk::ModifierType::empty());
-        assert!(plugins.plugin_focus);
+        plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty());
+        assert!(plugins.drop.is_none() && plugins.chip == 1);
+        plugins.chip = 0;
+        // Typing searches the plugins, not the settings; GitHub's finds join the cards.
         for k in [gdk::Key::g, gdk::Key::i, gdk::Key::t] {
             plugins.key(&s, k, gdk::ModifierType::empty());
         }
+        assert!(plugins.plugin_focus);
         assert_eq!((plugins.plugin_query.as_str(), plugins.query.as_str()), ("git", ""));
         plugins.found = vec![crate::settings::github_def("lewis6991/gitsigns.nvim", "", 1), crate::settings::github_def("x/git-blame.nvim", "", 1)];
-        assert_eq!(plugins.rows().iter().map(|d| d.key).collect::<Vec<_>>(), ["plugin:gitsigns.nvim", "github:x/git-blame.nvim"]);
+        assert_eq!(plugins.cards().iter().map(|(d, _)| d.key).collect::<Vec<_>>(), ["github:x/git-blame.nvim"]);
         plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty());
-        assert!(!plugins.plugin_focus && plugins.selected == 0);
+        assert!(!plugins.plugin_focus);
+        // Installed: the search filters your plugins; Updates: row 0 updates them all.
+        plugins.key(&s, gdk::Key::ISO_Left_Tab, gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK);
+        assert_eq!(plugins.tab, Tab::Installed);
+        assert_eq!(plugins.rows().iter().map(|d| d.key).collect::<Vec<_>>(), ["plugin:gitsigns.nvim"]);
+        plugins.tab = Tab::Updates;
+        plugins.updates = Some(Ok(vec!["gitsigns.nvim".into()]));
+        plugins.plugin_query.clear();
+        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Update(None));
+        plugins.key(&s, gdk::Key::Down, gdk::ModifierType::empty());
+        assert_eq!(plugins.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Update(Some("gitsigns.nvim".into())));
+        plugins.tab = Tab::Installed;
+        plugins.plugin_query = "git".into();
         plugins.query = "git".into();
         assert!(plugins.rows().iter().all(|d| !d.key.starts_with("github:")), "the settings search never lists GitHub");
         let mut setup = SettingsPage::setup(vec!["bbs".into(), "kanagawa-dragon".into()], vec![crate::settings::plugin_def("gitsigns.nvim", true)]);
-        assert!(crate::settings::SETUP_SECTIONS.iter().enumerate().all(|(i, _)| {
+        assert!(crate::settings::SETUP_SECTIONS.iter().enumerate().all(|(i, name)| {
             setup.section = i;
-            !setup.rows().is_empty()
-        }), "no empty setup section");
+            setup.rows().is_empty() == matches!(*name, "welcome" | "done")
+        }), "rows on every setup step but welcome and done");
         setup.section = 2;
         setup.key(&s, gdk::Key::F2, gdk::ModifierType::empty());
         assert!(!setup.setup && setup.section == 0, "F2 switches to all settings");
@@ -4625,7 +5692,10 @@ mod tests {
         let mut all = SettingsPage::new(Vec::new(), Vec::new());
         all.query = "cookie".into();
         assert!(all.rows().iter().all(|d| !d.key.starts_with("browser.")), "and the settings page none of them");
-        assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("kanagawa-dragon".into())));
+        setup.section = 1;
+        assert_eq!(setup.key(&s, gdk::Key::Right, gdk::ModifierType::empty()), Outcome::Set("theme", Val::Text("bbs".into())));
+        setup.section = 0;
+        assert_eq!(setup.key(&s, gdk::Key::Return, gdk::ModifierType::empty()), Outcome::Close, "Enter on the welcome starts with the defaults");
         setup.query = "tree".into();
         assert!(setup.rows().iter().all(|d| crate::settings::setup_section(d.key).is_some()), "search stays in the setup's rows");
     }

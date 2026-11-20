@@ -185,6 +185,59 @@ local function preview_close()
     M.page_close(p.win, math.max(vim.fn.bufwinid(p.source), 0))
   end
 end
+-- The plugins page (Settings › plugins). Install: the spec file VVIM just wrote is read,
+-- installed and loaded now; VVIM hears `market` (name, ok), not ok meaning "restart".
+function M.market_install(name)
+  local ok, Plugin = pcall(require, "lazy.core.plugin")
+  if not ok then
+    return notify("market", name, false)
+  end
+  local Config = require("lazy.core.config")
+  -- distro.lua imports lua/plugins only when it had files at the start.
+  local spec = Config.options.spec
+  if type(spec) == "table" and not vim.iter(spec):any(function(s) return type(s) == "table" and s.import == "plugins" end) then
+    table.insert(spec, { import = "plugins" })
+  end
+  Plugin.load()
+  if not Config.plugins[name] then
+    return notify("market", name, false)
+  end
+  require("lazy.manage").install({ plugins = { name }, show = false }):wait(function()
+    local p = Config.plugins[name]
+    local loaded = p and p._.installed and pcall(require("lazy").load, { plugins = { name } })
+    notify("market", name, loaded == true)
+  end)
+end
+
+-- lazy.nvim's check: VVIM hears `market_updates` (names with updates) or (nil, why).
+function M.market_check()
+  local ok, manage = pcall(require, "lazy.manage")
+  if not ok then
+    return notify("market_updates", vim.NIL, "lazy.nvim isn't loaded (your own config?)")
+  end
+  manage.check({ show = false }):wait(function()
+    local names = {}
+    for name, p in pairs(require("lazy.core.config").plugins) do
+      if p._.updates then
+        table.insert(names, name)
+      end
+    end
+    table.sort(names)
+    notify("market_updates", names)
+  end)
+end
+
+-- Updates `name` (nil: every plugin); VVIM hears `market_updated`.
+function M.market_update(name)
+  local ok, manage = pcall(require, "lazy.manage")
+  if not ok then
+    return notify("market_updated")
+  end
+  manage.update({ plugins = name and { name } or nil, show = false }):wait(function()
+    notify("market_updated")
+  end)
+end
+
 function M.preview_toggle()
   local buf = vim.api.nvim_get_current_buf()
   if preview and (preview.source == buf or preview.buf == buf) then
@@ -306,6 +359,7 @@ vim.keymap.set({ "n", "i", "v" }, "<MouseMove>", M.hover_move, { desc = "vvim: h
 --- Agent mode: runs `cmd` in a terminal tile (the current tile when it is empty, else a
 --- split). Returns its window and tabpage; VVIM hears `agent_closed` when the window goes.
 function M.agent_open(cmd, here, dir)
+  M.agent_baseline(dir)
   -- An empty tile of this workspace (the welcome) takes the agent.
   for _, w in ipairs(tiles(0)) do
     if not here and vim.api.nvim_win_call(w, empty_here) then
@@ -393,6 +447,53 @@ local function agent_hunks(old, path)
   return hunks
 end
 
+-- agent.signs: + on the lines the agent added or changed, − on the line before ones it
+-- removed, each file counted from how it was when the agent started (git's last commit when
+-- it wasn't open then). They stay through later writes until the agent ends.
+-- shortcut: one baseline for all agents in this Neovim (any agent's end clears them), until people run several agents on the same files.
+local marks = { ns = vim.api.nvim_create_namespace("vvim_agent_signs"), base = {}, bufs = {} }
+
+--- The open files under `dir` as the agent starts: what its signs count from. (By the
+--- time a write is reported, Neovim may have reloaded the buffer already.)
+function M.agent_baseline(dir)
+  local root = vim.fs.normalize(vim.fn.fnamemodify(dir, ":p"))
+  for _, b in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.fs.normalize(vim.api.nvim_buf_get_name(b))
+    if vim.api.nvim_buf_is_loaded(b) and vim.bo[b].buftype == "" and name ~= "" and vim.startswith(name, root) and marks.base[name] == nil then
+      marks.base[name] = vim.api.nvim_buf_get_lines(b, 0, -1, false)
+    end
+  end
+end
+
+--- Marks the current buffer, the agent's file `path`.
+local function agent_signs(path)
+  local buf = vim.api.nvim_get_current_buf()
+  local key = vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
+  local hunks = agent_hunks(marks.base[key], path)
+  vim.api.nvim_buf_clear_namespace(buf, marks.ns, 0, -1)
+  marks.bufs[buf] = true
+  local last = vim.api.nvim_buf_line_count(buf) - 1
+  for _, h in ipairs(hunks) do
+    if h[4] == 0 then
+      pcall(vim.api.nvim_buf_set_extmark, buf, marks.ns, math.max(0, math.min(h[3] - 1, last)), 0, { sign_text = "−", sign_hl_group = "Removed", priority = 20 })
+    else
+      for l = h[3], h[3] + h[4] - 1 do
+        pcall(vim.api.nvim_buf_set_extmark, buf, marks.ns, math.min(l - 1, last), 0, { sign_text = "+", sign_hl_group = "Added", priority = 20 })
+      end
+    end
+  end
+end
+
+local function agent_signs_clear()
+  for buf in pairs(marks.bufs) do
+    if vim.api.nvim_buf_is_valid(buf) then
+      vim.api.nvim_buf_clear_namespace(buf, marks.ns, 0, -1)
+    end
+  end
+  marks.base, marks.bufs = {}, {}
+end
+M.agent_signs_clear = agent_signs_clear
+
 -- agent.follow = cursor: each save replayed in the live tile, the cursor walking down its
 -- changed lines. Agents write a whole file at once, so this shows the change, not the typing.
 local follow = { gen = 0, ns = vim.api.nvim_create_namespace("vvim_agent_follow"), buf = nil }
@@ -475,6 +576,9 @@ local function follow_run(live, queue, speed, gen)
       return
     end
     local hunks, count = agent_hunks(old, path), vim.api.nvim_buf_line_count(0)
+    if follow.signs then
+      agent_signs(path)
+    end
     steps = follow_steps(hunks, speed, count)
     -- A big save (a new long file) goes from change to change, so it stays within the cap.
     if #steps > 300 then
@@ -526,7 +630,8 @@ end
 --- agent's right when `live` is gone), reloaded from the disk unless the user changed them
 --- there. `follow`: "line" shows the last one at its first changed line; "cursor" replays
 --- each in turn. The focus stays where it is. Returns the live window.
-function M.agent_show(agent, live, paths, how, speed)
+function M.agent_show(agent, live, paths, how, speed, with_signs)
+  follow.signs = with_signs
   -- shortcut: an agent's write within 2 s of the user saving the same file is skipped too, until that race shows up in practice.
   local queue = vim.tbl_filter(function(path)
     local b = vim.fn.bufnr(path)
@@ -556,6 +661,9 @@ function M.agent_show(agent, live, paths, how, speed)
       pcall(vim.cmd, "silent edit!")
     end
     local same = vim.fs.normalize(vim.api.nvim_buf_get_name(0)) == vim.fs.normalize(vim.fn.fnamemodify(path, ":p"))
+    if same and with_signs then
+      agent_signs(path)
+    end
     local first = same and agent_hunks(old, path)[1]
     if first then
       local line = first[3] + (first[4] == 0 and 1 or 0)
@@ -1152,6 +1260,25 @@ vim.api.nvim_create_autocmd("BufReadCmd", {
   pattern = "*.ipynb",
   callback = function(ev)
     require("vvim.notebook").read(ev.buf, vim.api.nvim_buf_get_name(ev.buf), bridge_source)
+  end,
+})
+
+-- Image files: VVIM draws the picture (`image.render`); the buffer stays empty and read-only.
+-- SVG is left out: it is text people edit.
+vim.api.nvim_create_autocmd("BufReadCmd", {
+  group = group,
+  pattern = { "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.bmp", "*.ico", "*.tif", "*.tiff", "*.PNG", "*.JPG", "*.JPEG" },
+  callback = function(ev)
+    local path, buf = vim.fn.fnamemodify(ev.match, ":p"), ev.buf
+    local bo = vim.bo[buf]
+    if M.get("image.render") == false then
+      vim.cmd("silent keepalt read ++bin " .. vim.fn.fnameescape(path))
+      vim.api.nvim_buf_set_lines(buf, 0, 1, false, {})
+      bo.modified = false
+      return
+    end
+    bo.modifiable, bo.readonly, bo.buftype, bo.modified, bo.swapfile = false, true, "nowrite", false, false
+    bo.filetype = "image"
   end,
 })
 

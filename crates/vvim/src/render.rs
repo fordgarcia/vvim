@@ -15,21 +15,21 @@ pub fn rgb(cr: &Context, c: u32) {
 }
 
 thread_local! {
-    /// How opaque backgrounds are (`window.transparency` turned around); all drawing is on the GTK thread.
+    /// How opaque backgrounds are (`window.transparency` turned around, or `background.dim` over
+    /// the background picture); all drawing is on the GTK thread.
     static OPACITY: Cell<f64> = const { Cell::new(1.0) };
 }
 
-pub fn set_transparency(share: f64) {
-    OPACITY.set(1.0 - share.clamp(0.0, 0.9));
+pub fn set_opacity(o: f64) {
+    OPACITY.set(o.clamp(0.0, 1.0));
+}
+
+pub fn opacity() -> f64 {
+    OPACITY.get()
 }
 
 pub fn see_through() -> bool {
     OPACITY.get() < 1.0
-}
-
-/// Whether `share` is what the backgrounds are drawn with now.
-pub fn transparency_is(share: f64) -> bool {
-    (OPACITY.get() - (1.0 - share.clamp(0.0, 0.9))).abs() < 1e-9
 }
 
 /// Background `c` as the source, replacing what is under it: backgrounds drawn over each
@@ -406,15 +406,6 @@ fn colours(attr: &Attr, defaults: Colours) -> (u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn back_to_no_transparency_is_a_change() {
-        super::set_transparency(0.4);
-        assert!(super::transparency_is(0.4));
-        // A slider saved 0 before applying: the painter still draws 0.4, so 0 must apply.
-        assert!(!super::transparency_is(0.0));
-        super::set_transparency(0.0);
-        assert!(super::transparency_is(0.0) && !super::see_through());
-    }
 
     use super::*;
     use rmpv::Value;
@@ -438,7 +429,7 @@ mod tests {
     /// Backgrounds over each other stay one see-through layer; other colours stay solid.
     #[test]
     fn layered_backgrounds_do_not_add_up() {
-        set_transparency(0.5);
+        set_opacity(0.5);
         let mut surface = ImageSurface::create(cairo::Format::ARgb32, 2, 1).unwrap();
         let cr = Context::new(&surface).unwrap();
         back_all(&cr, 0xffffff);
@@ -447,7 +438,7 @@ mod tests {
         cr.rectangle(1.0, 0.0, 1.0, 1.0);
         let _ = cr.fill();
         drop(cr);
-        set_transparency(0.0);
+        set_opacity(1.0);
         surface.flush();
         let data = surface.data().unwrap();
         assert!((126..=129).contains(&data[3]), "alpha {}", data[3]);

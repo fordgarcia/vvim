@@ -4,6 +4,7 @@
 //! Arguments go to Neovim unchanged (`vvim file.py`, `vvim --clean`).
 
 mod agent;
+mod arrange;
 mod blocklist;
 mod audio;
 mod browser;
@@ -206,6 +207,8 @@ struct App {
     nofolder: bool,
     /// A first start: the setup popup opens once the config is read.
     setup: bool,
+    /// Rices whose setup was shown (`setup-seen` beside state.lua); `None` until the config is read.
+    setup_seen: Option<Vec<String>>,
     /// Size last asked of each window grid, so relayouts only send changes.
     asked: HashMap<u64, (usize, usize)>,
     window: gtk4::ApplicationWindow,
@@ -223,6 +226,8 @@ struct App {
     rows: (u64, u64),
     /// lazy.nvim's plugins as settings rows (reported once by `distro.lua`).
     plugins: Vec<&'static settings::Def>,
+    /// awesome-neovim's plugins (`settings::catalog_def`, description), loaded when settings first open.
+    catalog: Vec<(&'static settings::Def, String)>,
     /// Notebook plots per window (`win` → text column offset, plots), and loaded PNGs.
     plots: HashMap<i64, (f64, Vec<Plot>)>,
     /// PDF windows' pages (`pdf.rs`).
@@ -236,7 +241,16 @@ struct App {
     contents_drawn: Vec<(i64, Rect)>,
     /// Horizontal scrollbars drawn this frame: window, track, widest line, columns shown, first column.
     hbars: Vec<(i64, Rect, f64, f64, f64)>,
+    /// Arranging the window (Alt+Shift+G, the setup's layout step): handles on the parts.
+    arrange: Option<arrange::Arrange>,
     pngs: HashMap<String, Option<gtk4::cairo::ImageSurface>>,
+    /// `PICTURES`' setting values and their pictures (`None`: unreadable, so not tried again).
+    pictures: [Option<(String, Option<gtk4::cairo::ImageSurface>)>; 2],
+    /// `background` is custom and its picture loaded: the window shows it.
+    backdrop: bool,
+    /// The background and the logo's pictures cut to the window, at its size in device px, so
+    /// a frame paints them 1:1 instead of scaling a big picture every time.
+    fitted: Option<((i32, i32), gtk4::cairo::ImageSurface, Option<gtk4::cairo::ImageSurface>)>,
     /// The cell size last told to Neovim (`g:vvim_cell`, for the notebook's plot rows).
     cell_sent: (f64, f64),
     debug: debug::Debug,
@@ -440,6 +454,102 @@ fn image_surface(path: &Path) -> Option<gtk4::cairo::ImageSurface> {
     Some(surface)
 }
 
+/// The background settings with a picture, and VVIM's own picture for each (design 006: gold
+/// streaks behind the window, a nebula in the logo).
+const PICTURES: [(&str, &[u8]); 2] = [("background.image", include_bytes!("../assets/background.jpg")), ("background.logo_image", include_bytes!("../assets/logo.jpg"))];
+
+/// `path`'s picture at most `max` px wide or high: plugin READMEs hold screenshots of any size.
+fn picture_surface(path: &Path, max: i32) -> Option<gtk4::cairo::ImageSurface> {
+    pixbuf_surface(&gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(path, max, max, true).ok()?)
+}
+
+/// `picture_surface` for a picture held in memory.
+fn picture_bytes(bytes: &'static [u8], max: i32) -> Option<gtk4::cairo::ImageSurface> {
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(bytes));
+    pixbuf_surface(&gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, max, max, true, gio::Cancellable::NONE).ok()?)
+}
+
+fn pixbuf_surface(pixbuf: &gtk4::gdk_pixbuf::Pixbuf) -> Option<gtk4::cairo::ImageSurface> {
+    let surface = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, pixbuf.width(), pixbuf.height()).ok()?;
+    let cr = gtk4::cairo::Context::new(&surface).ok()?;
+    cr.set_source_pixbuf(pixbuf, 0.0, 0.0);
+    cr.paint().ok()?;
+    drop(cr);
+    Some(surface)
+}
+
+/// `owner/name`'s README (kept as `<owner>-<name>.md` for the README button) and its first
+/// picture, in ~/.cache/vvim/plugins. Offline (no README fetched) is not remembered.
+fn plugin_readme(repo: &str) -> Option<PathBuf> {
+    let dir = xdg("XDG_CACHE_HOME", ".cache").join("vvim/plugins");
+    let _ = std::fs::create_dir_all(&dir);
+    let file = dir.join(format!("{}.md", repo.replace('/', "-")));
+    if file.exists() {
+        return Some(file);
+    }
+    let part = file.with_extension("md.part");
+    let found = ["README.md", "readme.md", "Readme.md", "README.markdown"].iter().any(|f| curl_to(&format!("https://raw.githubusercontent.com/{repo}/HEAD/{f}"), &part));
+    (found && std::fs::rename(&part, &file).is_ok()).then_some(file)
+}
+
+fn curl_to(url: &str, to: &Path) -> bool {
+    std::process::Command::new("curl").args(["-sfL", "-m", "20", "--max-filesize", "20M", "-o"]).arg(to).arg(url).status().is_ok_and(|s| s.success())
+}
+
+/// Fetches `repo`'s picture and facts on a thread; `App::plugin_fetched` gets them.
+fn plugin_fetch(repo: String) {
+    let dir = xdg("XDG_CACHE_HOME", ".cache").join("vvim/plugins");
+    let name = repo.replace('/', "-");
+    std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        let cached = || settings::IMAGE_EXTS.iter().map(|e| dir.join(format!("{name}.{e}"))).find(|p| p.exists());
+        let none = dir.join(format!("{name}.none"));
+        if cached().is_none()
+            && !none.exists()
+            && let Some(md) = plugin_readme(&repo).and_then(|f| std::fs::read_to_string(f).ok())
+        {
+            let part = dir.join(format!("{name}.part"));
+            // Named by its bytes: README links rarely say the format, and the image tile opens by extension.
+            let ext = settings::readme_image(&repo, &md).filter(|url| curl_to(url, &part)).and_then(|_| std::fs::read(&part).ok()).and_then(|b| settings::image_ext(&b));
+            match ext {
+                Some(ext) => drop(std::fs::rename(&part, dir.join(format!("{name}.{ext}")))),
+                None => {
+                    let _ = std::fs::remove_file(&part);
+                    let _ = std::fs::write(&none, "");
+                }
+            }
+        }
+        let pic = cached();
+        let json = dir.join(format!("{name}.json"));
+        let fresh = std::fs::metadata(&json).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < Duration::from_secs(86400)));
+        if !fresh {
+            let part = dir.join(format!("{name}.json.part"));
+            let ok = std::process::Command::new("curl")
+                .args(["-sL", "-m", "15", "--max-filesize", "1M", "-H", "Accept: application/vnd.github+json", "-o"])
+                .arg(&part)
+                .arg(format!("https://api.github.com/repos/{repo}"))
+                .status()
+                .is_ok_and(|s| s.success());
+            // A rate-limit answer is shown but not cached over older facts.
+            let answer = std::fs::read_to_string(&part).unwrap_or_default();
+            if ok && settings::repo_facts(&answer).is_ok() {
+                let _ = std::fs::rename(&part, &json);
+            } else if !json.exists() {
+                let _ = std::fs::rename(&part, json.with_extension("err"));
+            }
+            let _ = std::fs::remove_file(&part);
+        }
+        let facts = std::fs::read_to_string(&json)
+            .or_else(|_| std::fs::read_to_string(json.with_extension("err")))
+            .map_err(|_| "GitHub didn't answer (offline?)".to_string())
+            .and_then(|j| settings::repo_facts(&j));
+        let _ = std::fs::remove_file(json.with_extension("err"));
+        glib::idle_add_once(move || {
+            with(|a| a.plugin_fetched(repo, pic, facts));
+        });
+    });
+}
+
 fn field<'a>(map: &'a Value, key: &str) -> Option<&'a Value> {
     map.as_map()?.iter().find(|(k, _)| k.as_str() == Some(key)).map(|(_, v)| v)
 }
@@ -638,7 +748,8 @@ impl App {
     /// A press on the merged top bar's empty space: true when it is the window's to move.
     fn bar_grabs(&self, x: f64, y: f64) -> bool {
         let top = self.topbar_y();
-        self.merged && y >= top && y < top + self.top_h() && !self.popup_at(x, y) && chrome::hit_at(&self.hits, x, y).is_none()
+        // Edit mode: a press on a bar is a part's grip, never a window move.
+        self.arrange.is_none() && self.merged && y >= top && y < top + self.top_h() && !self.popup_at(x, y) && chrome::hit_at(&self.hits, x, y).is_none()
     }
 
     /// Browser mode always shows it (its search bar is there); leaving it, the setting rules again.
@@ -763,9 +874,9 @@ impl App {
         self.wins.get(&screen::handle_number(self.screen.wins.get(&grid)?)?)
     }
 
-    /// Height of the tiles' title bars (vertical layout); 0 without them.
+    /// Height of the tiles' title bars (the default rice's winbars); 0 without them.
     fn title_h(&self) -> f64 {
-        let on = self.vrex() || self.ws().layout.kind() == LayoutKind::Stack && self.settings.flag("tiles.title_bar") && !self.zen();
+        let on = self.vrex() || self.settings.flag("tiles.title_bar") && !self.zen();
         if on { (self.settings.ui_px("tiles.name_tag_size") * 2.6).round() } else { 0.0 }
     }
 
@@ -830,6 +941,180 @@ impl App {
         self.apply_settings(settings);
     }
 
+    /// Edit mode: each part's rect where it is drawn now (`None`: hidden, or not on screen).
+    fn part_rects(&self) -> Vec<Option<Rect>> {
+        let s = &self.settings;
+        let (w, h) = self.size;
+        let tiles = self.tiles_area();
+        let on = |k: &str| s.flag(k);
+        arrange::parts(self.vrex())
+            .iter()
+            .map(|p| match p.name {
+                "Sidebar" => self.sidebar_area(),
+                "Tile buttons" => on("rice.pane_actions").then(|| Rect { h: self.title_h(), ..tiles }),
+                "Tile footers" => on("rice.footer").then(|| Rect { y: tiles.y + tiles.h - self.pad_bottom(), h: self.pad_bottom(), ..tiles }),
+                "Clock" if self.vrex() => self.sidebar_area().filter(|_| on("topbar.clock")).map(|sb| Rect { y: sb.y + sb.h - 36.0, h: 36.0, ..sb }),
+                "Clock" => (on("topbar.clock") && self.top_h() > 0.0).then(|| Rect { x: w - 140.0, y: self.topbar_y(), w: 140.0, h: self.top_h() }),
+                "Debug panel" => self.debug_area(),
+                "Top bar" => (self.top_h() > 0.0).then(|| Rect { x: 0.0, y: self.topbar_y(), w, h: self.top_h() }),
+                "Statusline" => (self.status_h() > 0.0).then(|| Rect { x: 0.0, y: self.status_y(), w, h: self.status_h() }),
+                "Tree" => self.tree_area(),
+                "Name tags" => on("tiles.name_tags").then_some(Rect { x: tiles.x + tiles.w - 220.0, y: tiles.y, w: 220.0, h: 28.0 }),
+                "Message line" => (on("message_line") && self.message_h() > 0.0).then(|| Rect { x: 0.0, y: h - self.message_h(), w, h: self.message_h() }),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The edges part `i` may be dropped on, each with the place value it sets.
+    fn part_zones(&self, i: usize) -> Vec<(Rect, &'static str)> {
+        let Some(key) = arrange::parts(self.vrex()).get(i).and_then(|p| p.place) else { return Vec::new() };
+        let (w, h) = self.size;
+        let (side, deep) = match key {
+            "tree.side" => (self.settings.num("tree.width").min(w / 3.0), 0.0),
+            "debug.side" => ((w / 3.0).min(360.0), (h / 3.0).min(260.0)),
+            _ => (0.0, 48.0),
+        };
+        let pad = 8.0;
+        arrange::places(key)
+            .iter()
+            .map(|&v| {
+                let r = match v {
+                    "left" => Rect { x: pad, y: pad, w: side, h: h - 2.0 * pad },
+                    "right" => Rect { x: w - side - pad, y: pad, w: side, h: h - 2.0 * pad },
+                    "top" => Rect { x: pad, y: pad, w: w - 2.0 * pad, h: deep },
+                    _ => Rect { x: pad, y: h - deep - pad, w: w - 2.0 * pad, h: deep },
+                };
+                (r, v)
+            })
+            .collect()
+    }
+
+    /// Opens edit mode; `setup`: the setup page it came from (its layout step).
+    fn arrange_open(&mut self, setup: Option<Box<popup::SettingsPage>>) {
+        self.arrange = Some(arrange::Arrange { setup, ..Default::default() });
+        self.area.queue_draw();
+    }
+
+    /// Leaves edit mode; from the setup, back to it at the step after layout (`forward`) or before.
+    fn arrange_close(&mut self, forward: bool) {
+        let Some(a) = self.arrange.take() else { return };
+        if let Some(mut page) = a.setup {
+            let layout = page.sections().iter().position(|n| *n == "layout").unwrap_or(0);
+            page.section = if forward { layout + 1 } else { layout.saturating_sub(1) };
+            self.show(popup::Popup::Settings(page));
+        }
+        self.area.queue_draw();
+    }
+
+    /// A part's setting changed from edit mode: saved and applied as the settings page does.
+    fn arrange_set(&mut self, key: &'static str, value: Val) {
+        if key == "tree.open" {
+            self.tree_open = Some(value == Val::Bool(true));
+        }
+        self.outcome(popup::Outcome::Set(key, value));
+    }
+
+    fn arrange_toggle(&mut self, i: usize) {
+        if let Some(key) = arrange::parts(self.vrex()).get(i).and_then(|p| p.show) {
+            let on = self.settings.flag(key);
+            self.arrange_set(key, Val::Bool(!on));
+        }
+    }
+
+    fn arrange_move(&mut self, i: usize, by: isize) {
+        let Some(key) = arrange::parts(self.vrex()).get(i).and_then(|p| p.place) else { return };
+        let all = arrange::places(key);
+        let now = all.iter().position(|v| *v == self.settings.text(key)).unwrap_or(0);
+        let next = all[(now as isize + by).rem_euclid(all.len() as isize) as usize];
+        self.arrange_set(key, Val::Text(next.into()));
+    }
+
+    fn arrange_reset(&mut self) {
+        for key in arrange::keys(self.vrex()).collect::<Vec<_>>() {
+            let Some(d) = settings::DEFS.iter().find(|d| d.key == key) else { continue };
+            let value = if matches!(d.kind, settings::Kind::Bool) { Val::Bool(d.default == "true") } else { Val::Text(d.default.into()) };
+            self.arrange_set(key, value);
+        }
+    }
+
+    fn arrange_press(&mut self, x: f64, y: f64) {
+        match self.arrange.as_ref().and_then(|a| a.hit(x, y)) {
+            Some(arrange::Hit::Grip(i)) => {
+                if let Some(a) = &mut self.arrange {
+                    a.held = Some(i);
+                    a.picked = i;
+                }
+            }
+            Some(arrange::Hit::Eye(i)) => self.arrange_toggle(i),
+            Some(arrange::Hit::Reset) => self.arrange_reset(),
+            Some(arrange::Hit::Back) => self.arrange_close(false),
+            Some(arrange::Hit::Next) => self.arrange_close(true),
+            None => {}
+        }
+        self.area.queue_draw();
+    }
+
+    /// The held part let go: on a lit edge it moves there, elsewhere it stays.
+    fn arrange_drop(&mut self, x: f64, y: f64) {
+        let Some(i) = self.arrange.as_mut().and_then(|a| a.held.take()) else { return };
+        let key = arrange::parts(self.vrex())[i].place;
+        if let (Some(key), Some((_, v))) = (key, self.part_zones(i).into_iter().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)) {
+            self.arrange_set(key, Val::Text(v.into()));
+        }
+        self.area.queue_draw();
+    }
+
+    fn arrange_key(&mut self, key: gdk::Key, state: gdk::ModifierType) {
+        let n = arrange::parts(self.vrex()).len();
+        let picked = self.arrange.as_ref().map_or(0, |a| a.picked);
+        match key {
+            gdk::Key::Tab | gdk::Key::ISO_Left_Tab => {
+                let back = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+                if let Some(a) = &mut self.arrange {
+                    a.picked = (picked as isize + if back { -1 } else { 1 }).rem_euclid(n as isize) as usize;
+                }
+            }
+            gdk::Key::Left | gdk::Key::Up => self.arrange_move(picked, -1),
+            gdk::Key::Right | gdk::Key::Down => self.arrange_move(picked, 1),
+            gdk::Key::h | gdk::Key::H => self.arrange_toggle(picked),
+            gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::Escape => self.arrange_close(true),
+            _ => {}
+        }
+        self.area.queue_draw();
+    }
+
+    /// The setup reached its layout step: the page steps aside and edit mode takes the window.
+    fn setup_layout_step(&mut self) {
+        if !matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.setup && p.sections()[p.section] == "layout") {
+            return;
+        }
+        if let Some(popup::Popup::Settings(page)) = self.popup.take() {
+            self.arrange_open(Some(page));
+            // Its page tile closes with it (vrex).
+            self.sync_page();
+        }
+    }
+
+    fn show_setup(&mut self) {
+        let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
+        self.show(popup::Popup::Settings(Box::new(popup::SettingsPage::setup(themes, self.plugins.clone()))));
+    }
+
+    /// A rice used for the first time shows its own setup, unless a setup is already open
+    /// (choosing the rice there): then it counts as seen.
+    fn rice_setup(&mut self) {
+        let rice = self.settings.text("rice").to_string();
+        let Some(seen) = &mut self.setup_seen else { return };
+        if !first_use(seen, &rice) {
+            return;
+        }
+        let _ = std::fs::write(self.state_file.with_file_name("setup-seen"), seen.join("\n"));
+        if !matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.setup) {
+            self.show_setup();
+        }
+    }
+
     fn apply_settings(&mut self, mut new: Settings) {
         self.browser.apply(&new);
         let corners = settings::CORNERS.iter().copied().find(|c| *c == new.text("rice.corners")).unwrap_or("rice");
@@ -861,14 +1146,24 @@ impl App {
             self.tree.flat = chrome::vrex(&new);
             self.tree.rebuild();
         }
-        let see = new.num("window.transparency");
-        // Against what is drawn, not `self.settings`: a slider saves there before this runs.
-        if !render::transparency_is(see) {
-            render::set_transparency(see);
-            self.painter.forget();
-            // GTK's own window background would show behind the see-through parts.
-            if see > 0.0 { self.window.add_css_class("see-through") } else { self.window.remove_css_class("see-through") }
+        if new.text("background") == "custom" {
+            self.load_pictures(&new);
         }
+        self.backdrop = new.text("background") == "custom" && self.pictures[0].as_ref().is_some_and(|(_, img)| img.is_some());
+        // The picture covers the whole window, so the window itself stays opaque.
+        let see = if self.backdrop { 0.0 } else { new.num("window.transparency") };
+        let opacity = match self.backdrop {
+            true if new.flag("background.tiles") => new.num("background.dim") / 100.0,
+            true => 1.0,
+            false => 1.0 - see.clamp(0.0, 0.9),
+        };
+        // Against what is drawn, not `self.settings`: a slider saves there before this runs.
+        if (render::opacity() - opacity).abs() > 1e-9 {
+            render::set_opacity(opacity);
+            self.painter.forget();
+        }
+        // GTK's own window background would show behind the see-through parts.
+        if see > 0.0 { self.window.add_css_class("see-through") } else { self.window.remove_css_class("see-through") }
         let opaque = (new.flag("window.opaque"), see > 0.0);
         if self.opaque_told != Some(opaque) {
             self.opaque_told = Some(opaque);
@@ -878,6 +1173,7 @@ impl App {
         let font_changed = font_keys.iter().any(|k| format!("{:?}", new.text_or_num(k)) != format!("{:?}", self.settings.text_or_num(k)));
         let kind = layout_kind(new.text("layout"));
         self.settings = new;
+        self.rice_setup();
         // Toggles save to self.settings before applying, so the painter tells what was applied.
         let rezoom = self.painter.scale != scale(&self.area) * self.zoom();
         if rezoom {
@@ -911,7 +1207,7 @@ impl App {
         let own = if statusline == "nvim" { "laststatus=3 showmode ruler" } else { "laststatus=0 noshowmode noruler" };
         let tabline = if self.settings.flag("topbar.show") || self.zen() || self.vrex() { 0 } else { 1 };
         // Design 002 §9 shows `~` past the end of a file; design 004 blank rows.
-        let eob = if self.vrex() { "~" } else { "\\ " };
+        let eob = if self.settings.flag("editor.end_of_buffer") { "~" } else { "\\ " };
         self.rpc.command(&format!("set {own} cmdheight={} showtabline={tabline} shortmess+=I fillchars+=eob:{eob}", u8::from(message_line)));
         // Only a change (or turning it on at start) touches the windows, so a config's own
         // relativenumber stays.
@@ -1103,6 +1399,31 @@ impl App {
                     self.lua("require('vvim').report_state()", vec![]);
                 }
             }
+            // The plugins page's live install, lazy.nvim's update check and its updates.
+            "market" => {
+                let name = data.first().and_then(Value::as_str).unwrap_or("");
+                let ok = data.get(1).and_then(Value::as_bool).unwrap_or(false);
+                self.notice = Some(if ok { format!("{name} installed and loaded") } else { format!("{name}: restart VVIM to finish installing") });
+                self.area.queue_draw();
+            }
+            "market_updates" => {
+                if let Some(popup::Popup::Settings(p)) = &mut self.popup {
+                    p.updates = Some(match data.first().and_then(Value::as_array) {
+                        Some(names) => Ok(names.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+                        None => Err(data.get(1).and_then(Value::as_str).unwrap_or("lazy.nvim couldn't check").to_string()),
+                    });
+                    self.area.queue_draw();
+                }
+            }
+            "market_updated" => {
+                self.notice = Some("plugins updated · restart VVIM if one misbehaves".into());
+                if let Some(popup::Popup::Settings(p)) = &mut self.popup {
+                    p.updates = None;
+                    p.updates_asked = false;
+                }
+                self.plugin_shot();
+                self.area.queue_draw();
+            }
             "agent_closed" => {
                 if let Some(win) = data.first().and_then(|v| screen::handle_number(v).or_else(|| v.as_i64())) {
                     self.agent_closed(win);
@@ -1175,7 +1496,8 @@ impl App {
                     self.plots.insert(win, (textoff, list));
                 }
                 let plots = &self.plots;
-                self.pngs.retain(|path, _| plots.values().any(|(_, l)| l.iter().any(|p| &p.path == path)));
+                // Image tiles' pictures (keyed path + NUL + change time) aren't plots: they stay.
+                self.pngs.retain(|path, _| path.contains('\0') || plots.values().any(|(_, l)| l.iter().any(|p| &p.path == path)));
                 self.area.queue_draw();
             }
             // A notebook's kernel needs a Python: the one VVIM runs files with (chosen for
@@ -1562,6 +1884,7 @@ impl App {
                 self.save_state("tree.open", Val::Bool(self.tree_shown()));
                 self.relayout();
             }
+            "arrange" => self.arrange_open(None),
             "settings" | "setup" => {
                 let themes = themes::all(&self.vvim_lua.with_file_name("themes"));
                 let page = match action {
@@ -1570,6 +1893,12 @@ impl App {
                     _ => popup::SettingsPage::new(themes, self.plugins.clone()),
                 };
                 let mut page = page;
+                if !page.web {
+                    // Loads the cached copy now; a download lands in the open page later.
+                    self.load_catalog();
+                    page.catalog = self.catalog.clone();
+                    page.added = self.catalog_added();
+                }
                 page.folder = self.tree.root.clone();
                 let dir = self.vvim_lua.with_file_name("themes");
                 page.strips = page.themes.iter().map(|n| themes::load(n, &dir).map(|r| themes::strip(&r)).unwrap_or_default()).collect();
@@ -1636,6 +1965,11 @@ impl App {
     }
 
     fn key(&mut self, key: gdk::Key, state: gdk::ModifierType) -> bool {
+        // Edit mode takes every key, in browser mode too (its Esc and arrows).
+        if self.arrange.is_some() {
+            self.arrange_key(key, state);
+            return true;
+        }
         // Browser mode's keys are noted by the window's capture handler, which sees them first.
         if self.browser.on {
             return self.web_key(key, state);
@@ -2192,6 +2526,7 @@ impl App {
             cr.rectangle(r.x, r.y, r.w, r.h);
         }
         cr.clip();
+        // shortcut: the overlay fades text with the background (kanagawa-dragon at 0.3: 3.4:1), until each grid's surface can repaint its background alone on a focus change.
         render::rgb(cr, s.color(if vrex { "colors.window" } else { "colors.gap" }));
         let _ = cr.paint_with_alpha(amount);
         let _ = cr.restore();
@@ -2316,7 +2651,9 @@ impl App {
     }
 
     fn status(&self) -> chrome::Status<'_> {
-        self.status_of(self.focused_grid())
+        let st = self.status_of(self.focused_grid());
+        // Design 006: the winbar names the file, so the statusline doesn't repeat it.
+        if !self.vrex() && self.title_h() > 0.0 { chrome::Status { file: String::new(), modified: false, ..st } } else { st }
     }
 
     /// The statusline's (vrex: a pane footer's) facts about `grid`'s window. Only the
@@ -2380,6 +2717,8 @@ impl App {
     }
 
     fn draw(&mut self, cr: &gtk4::cairo::Context) {
+        // Every way into the setup's layout step (Next, Tab, a step click) ends here.
+        self.setup_layout_step();
         self.sync_page();
         // The widget tree can't change mid-frame: the title bar swaps right after it.
         if self.wants_merged() != self.merged {
@@ -2395,13 +2734,21 @@ impl App {
             self.tree.set_agents(self.agents.iter().filter(|a| a.tab == tab).map(|a| (a.folder.clone(), a.program.clone())).collect());
         }
         let head = self.page.as_ref().map(|p| p.head.clone());
+        self.fit_pictures();
         let z = self.zoom();
         cr.scale(z, z);
         let (w, h) = self.size;
         let s = &self.settings;
         let ch = self.painter.cell.1;
         let vrex = self.vrex();
+        let tiles_opacity = render::opacity();
+        // The window, and the sidebar when chosen, show the background picture at the dim level.
+        let dimmed = self.backdrop.then(|| s.num("background.dim") / 100.0);
+        if let Some(o) = dimmed {
+            render::set_opacity(o);
+        }
         render::back_all(cr, s.color(if vrex { "colors.window" } else { "colors.gap" }));
+        render::set_opacity(tiles_opacity);
         let mut message_slot = None;
         let command_row = self.command_row();
         let rects: HashMap<u64, Rect> = self.rects().into_iter().collect();
@@ -2445,11 +2792,47 @@ impl App {
                 // The popup draws this tile's body after the tiles (draw_popup); the browser's
                 // and the preview's pages are widgets over it (place_pages).
             } else if info.empty && s.flag("welcome.show") {
-                chrome::welcome(cr, s, body, self.cursor_on);
+                let exposures = self.fitted.as_ref().map(|(_, wall, logo)| (logo.as_ref().unwrap_or(wall), wall));
+                chrome::welcome(cr, s, body, self.cursor_on, exposures);
                 welcome.push(grid);
             } else if let Some(win) = self.screen.wins.get(&grid).and_then(screen::handle_number).filter(|_| info.filetype == "pdf" && s.flag("pdf.render"))
                 && self.pdfs.draw(cr, Rect { x: body.x + panel_w, w: (body.w - panel_w).max(0.0), ..body }, win, self.painter.scale, (s.color("colors.select"), s.color("colors.focus")), s.text("document.color_mode"))
             {
+                pages.push(grid);
+            } else if info.filetype == "image" && s.flag("image.render") {
+                // Fitted and centred, never enlarged: a small icon stays sharp at its own size.
+                // Keyed by the file's change time, so an image edited elsewhere shows anew.
+                let stamp = std::fs::metadata(&info.name).and_then(|m| m.modified()).ok();
+                let key = format!("{}\0{stamp:?}", info.name);
+                if !self.pngs.contains_key(&key) {
+                    // A newer save replaces the older copies of the same file.
+                    let older = format!("{}\0", info.name);
+                    self.pngs.retain(|k, _| !k.starts_with(&older));
+                }
+                let png = self.pngs.entry(key).or_insert_with(|| image_surface(Path::new(&info.name)));
+                let fit = png.as_ref().map(|p| ((body.w - 32.0) / p.width() as f64).min((body.h - 32.0) / p.height() as f64).min(1.0));
+                // A tile too small for the picture draws nothing: scale 0 would break the frame's drawing.
+                if fit.is_some_and(|k| k <= 0.0) {
+                } else if let Some(png) = png {
+                    let (iw, ih) = (png.width() as f64, png.height() as f64);
+                    let scale = fit.unwrap_or(1.0);
+                    let _ = cr.save();
+                    cr.translate(body.x + (body.w - iw * scale) / 2.0, body.y + (body.h - ih * scale) / 2.0);
+                    cr.scale(scale, scale);
+                    if cr.set_source_surface(png, 0.0, 0.0).is_ok() {
+                        cr.source().set_filter(gtk4::cairo::Filter::Good);
+                        let _ = cr.paint();
+                    }
+                    let _ = cr.restore();
+                } else {
+                    let layout = pangocairo::functions::create_layout(cr);
+                    layout.set_font_description(Some(&chrome::frame(s, s.ui_px("popup.font_size"), false)));
+                    layout.set_text("This image can't be read (not a picture, or a format gdk-pixbuf has no loader for).");
+                    let (tw, th) = layout.pixel_size();
+                    render::rgb(cr, s.color("colors.name_tag"));
+                    cr.move_to(body.x + (body.w - tw as f64).max(16.0) / 2.0, body.y + (body.h - th as f64) / 2.0);
+                    pangocairo::functions::show_layout(cr, &layout);
+                }
                 pages.push(grid);
             } else if let Some((x, y)) = self.origin(grid, &rects) {
                 self.blit(cr, grid, x, y);
@@ -2471,6 +2854,10 @@ impl App {
                             let (iw, ih) = (png.width() as f64, png.height() as f64);
                             let left = x + textoff * cw;
                             let scale = (p.rows * ch / ih).min((r.x + r.w - left - cw) / iw).min(1.0);
+                            // A tile narrower than the gutter: no room, and a scale at or under 0 breaks the drawing.
+                            if scale <= 0.0 {
+                                continue;
+                            }
                             let _ = cr.save();
                             cr.translate(left, y + p.row * ch);
                             cr.scale(scale, scale);
@@ -2570,8 +2957,12 @@ impl App {
                 cr.set_line_width(1.0);
                 chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, s.num("rice.radius"));
                 let _ = cr.stroke();
-            } else if title_h > 0.0 {
-                let place = format!("{} of {}", order.iter().position(|g| *g == grid).map_or(0, |i| i + 1), order.len());
+            } else if title_h > 0.0 && !(info.empty && s.flag("welcome.show")) {
+                let place = if self.ws().layout.kind() == LayoutKind::Stack {
+                    format!("{} of {}", order.iter().position(|g| *g == grid).map_or(0, |i| i + 1), order.len())
+                } else {
+                    Path::new(&info.name).parent().and_then(|d| d.strip_prefix(&self.cwd).ok()).map_or_else(String::new, |d| d.display().to_string())
+                };
                 let close = chrome::title_bar(cr, s, Rect { h: title_h, ..*r }, &Self::tag(&info), &place, info.modified, focused == Some(grid));
                 tile_hits.push((close, chrome::Hit::CloseTile(grid)));
             } else if s.flag("tiles.name_tags") && !self.zen() && rects.len() > 1 {
@@ -2696,6 +3087,9 @@ impl App {
             let _ = cr.restore();
             hits.extend(bar_hits.into_iter().map(|(r, hit)| (Rect { y: r.y + y, ..r }, hit)));
         }
+        if let Some(o) = dimmed {
+            render::set_opacity(if s.flag("background.sidebar") { o } else { 1.0 });
+        }
         if let Some(r) = self.sidebar_area() {
             let counts: HashMap<i64, usize> = self.workspaces.iter().map(|ws| (ws.tab, ws.tiles.len())).collect();
             let rows: Vec<(usize, String, usize)> = self.workspace_rows().into_iter().map(|(n, tab, name)| (n, name, counts.get(&tab).copied().unwrap_or(0))).collect();
@@ -2716,6 +3110,7 @@ impl App {
                 hits.extend(chrome::sidebar_outline(cr, s, o, grid, nb.cells, &nb.outline));
             }
         }
+        render::set_opacity(tiles_opacity);
         if let Some(r) = self.debug_area() {
             hits.extend(debug::draw(cr, s, &self.debug, r).into_iter().map(|(r, h)| (r, chrome::Hit::Debug(h))));
         }
@@ -2763,13 +3158,31 @@ impl App {
             chrome::keystrokes(cr, &self.settings, &self.strokes, Rect { h: (area.h - self.pad_bottom()).max(0.0), ..area });
         }
         self.hover = self.hover_target(self.pointer.0, self.pointer.1);
-        if let Some(r) = self.hover.filter(|_| self.tile_drag.is_none()) {
+        if let Some(r) = self.hover.filter(|_| self.tile_drag.is_none() && self.arrange.is_none()) {
             // Every button and row says it can be clicked: a faint fill (with the hand pointer).
             let s = &self.settings;
             let fg = s.color("colors.fg");
             cr.set_source_rgba(((fg >> 16) & 0xff) as f64 / 255.0, ((fg >> 8) & 0xff) as f64 / 255.0, (fg & 0xff) as f64 / 255.0, 0.08);
-            chrome::rounded(cr, r, if self.vrex() { s.num("rice.radius").min(6.0) } else { 2.0 });
+            let drawn = match &self.popup {
+                Some(popup::Popup::Settings(p)) if self.popup_at(r.x, r.y) => p.shapes.iter().find(|(hit, ..)| *hit == r).map(|&(_, shape, radius)| (shape, radius)),
+                _ => None,
+            };
+            let (r, radius) = drawn.unwrap_or((r, if self.vrex() { s.num("rice.radius").min(6.0) } else { 2.0 }));
+            chrome::rounded(cr, r, radius);
             let _ = cr.fill();
+        }
+        if let Some(mut a) = self.arrange.take() {
+            let (at, zones) = (self.part_rects(), a.held.map(|i| self.part_zones(i)).unwrap_or_default());
+            arrange::draw(cr, &self.settings, &mut a, self.vrex(), &at, &zones, Rect { x: 0.0, y: 0.0, w: self.size.0, h: self.size.1 }, self.pointer);
+            self.arrange = Some(a);
+        }
+        if let Some((_, wall, _)) = &self.fitted
+            && cr.set_source_surface(wall, 0.0, 0.0).is_ok()
+        {
+            // Under everything drawn: it shows where the backgrounds are see-through.
+            cr.set_operator(gtk4::cairo::Operator::DestOver);
+            let _ = cr.paint();
+            cr.set_operator(gtk4::cairo::Operator::Over);
         }
         self.place_pages();
     }
@@ -2785,7 +3198,9 @@ impl App {
         } else {
             self.hits.iter().rev().map(|(r, _)| *r).chain(self.hbars.iter().map(|(_, r, ..)| *r)).find(inside)
         };
-        found.filter(|r| r.w * r.h <= 60_000.0)
+        // A shape the settings page registered (a plugin card) is lit whatever its size.
+        let shaped = |r: &Rect| matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.shapes.iter().any(|(hit, ..)| hit == r));
+        found.filter(|r| r.w * r.h <= 60_000.0 || shaped(r))
     }
 
     /// The browser's address field, when shown (its tile's header, or the top bar).
@@ -2865,10 +3280,62 @@ impl App {
         }
     }
 
+    /// Loads `PICTURES` whose setting changed; an empty setting is VVIM's own picture.
+    fn load_pictures(&mut self, new: &Settings) {
+        for (slot, (key, own)) in self.pictures.iter_mut().zip(PICTURES) {
+            let path = new.text(key);
+            if slot.as_ref().is_some_and(|(p, _)| p == path) {
+                continue;
+            }
+            let img = if path.is_empty() { picture_bytes(own, 3840) } else { picture_surface(&rice::expand(path), 3840) };
+            if img.is_none() {
+                self.notice = Some(format!("{key}: {path} isn't a picture VVIM can read"));
+            }
+            *slot = Some((path.to_string(), img));
+            self.fitted = None;
+        }
+    }
+
+    /// Cuts the pictures to the window (cover, centred) when its pixel size changed; the logo's
+    /// is brightened by a fifth, as design 006's nebula exposure.
+    /// shortcut: a picture edited on disk under the same path shows on the next restart, watch the files if that's wanted.
+    fn fit_pictures(&mut self) {
+        let scale = self.zoom() * self.display_scale;
+        let (w, h) = self.size;
+        let px = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
+        if !self.backdrop || px.0 < 1 || px.1 < 1 {
+            self.fitted = None;
+            return;
+        }
+        if self.fitted.as_ref().is_some_and(|(at, ..)| *at == px) {
+            return;
+        }
+        let fit = |img: &gtk4::cairo::ImageSurface, lift: f64| -> Option<gtk4::cairo::ImageSurface> {
+            let out = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, px.0, px.1).ok()?;
+            out.set_device_scale(scale, scale);
+            let cr = gtk4::cairo::Context::new(&out).ok()?;
+            let (iw, ih) = (img.width().max(1) as f64, img.height().max(1) as f64);
+            let k = (w / iw).max(h / ih);
+            cr.translate((w - iw * k) / 2.0, (h - ih * k) / 2.0);
+            cr.scale(k, k);
+            cr.set_source_surface(img, 0.0, 0.0).ok()?;
+            cr.source().set_filter(gtk4::cairo::Filter::Good);
+            cr.paint().ok()?;
+            if lift > 0.0 {
+                cr.set_operator(gtk4::cairo::Operator::Add);
+                cr.paint_with_alpha(lift).ok()?;
+            }
+            drop(cr);
+            Some(out)
+        };
+        let picture = |i: usize| self.pictures[i].as_ref().and_then(|(_, img)| img.as_ref());
+        self.fitted = picture(0).and_then(|wall| fit(wall, 0.0)).map(|wall| (px, wall, picture(1).and_then(|logo| fit(logo, 0.2))));
+    }
+
     fn snapshot(&mut self, path: &str) -> Result<(), String> {
         let k = self.display_scale;
         // See-through backgrounds keep their alpha in the picture.
-        let format = if render::see_through() { gtk4::cairo::Format::ARgb32 } else { gtk4::cairo::Format::Rgb24 };
+        let format = if render::see_through() || self.backdrop { gtk4::cairo::Format::ARgb32 } else { gtk4::cairo::Format::Rgb24 };
         let surface = gtk4::cairo::ImageSurface::create(format, (self.pixels.0 * k).ceil() as i32, (self.pixels.1 * k).ceil() as i32).map_err(|e| e.to_string())?;
         surface.set_device_scale(k, k);
         self.draw(&gtk4::cairo::Context::new(&surface).map_err(|e| e.to_string())?);
@@ -3093,6 +3560,14 @@ impl App {
             }
             None => Vec::new(),
         };
+        // Cards that just came into view ask for their pictures; fetched after this frame.
+        if let Some(popup::Popup::Settings(p)) = &self.popup
+            && (p.seen.iter().any(|r| p.info.get(r).is_some_and(|i| matches!(i.image, popup::ShotImage::Ask))) || p.details.is_some_and(|d| p.repo_of(d).and_then(|r| p.info.get(r)).is_some_and(|i| matches!(i.image, popup::ShotImage::Ask))) || (p.tab == popup::Tab::Updates && !p.updates_asked))
+        {
+            glib::idle_add_local_once(|| {
+                with(|a| a.plugin_shot());
+            });
+        }
         if paged {
             let _ = cr.restore();
             // The keys dialog is over the window, not in the page's tile: never dimmed.
@@ -3128,7 +3603,7 @@ impl App {
             return true;
         }
         // Esc in a setting's dropdown closes the dropdown, not the page.
-        let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.drop.is_some());
+        let typing = matches!(&self.popup, Some(popup::Popup::Settings(p)) if p.drop.is_some() || p.details.is_some() || p.lightbox || (p.plugin_focus && p.plugin_box()));
         if key == gdk::Key::Escape && !typing {
             self.close_popup();
             return true;
@@ -3174,6 +3649,7 @@ impl App {
         };
         self.outcome(outcome);
         self.plugin_search();
+        self.plugin_shot();
         true
     }
 
@@ -3234,6 +3710,123 @@ impl App {
         });
     }
 
+    /// The plugins catalog: awesome-neovim's README, kept a week in ~/.cache/vvim, fetched
+    /// on a thread when missing or old (the old copy shows meanwhile).
+    fn load_catalog(&mut self) {
+        if !self.catalog.is_empty() {
+            return;
+        }
+        let file = xdg("XDG_CACHE_HOME", ".cache").join("vvim/awesome-neovim.md");
+        let fresh = std::fs::metadata(&file).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age < Duration::from_secs(7 * 86400)));
+        if let Ok(md) = std::fs::read_to_string(&file) {
+            self.catalog_loaded(&md);
+        }
+        if fresh {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _ = std::fs::create_dir_all(file.parent().unwrap_or(&file));
+            let part = file.with_extension("part");
+            let ok = std::process::Command::new("curl")
+                .args(["-sfL", "-m", "20", "--max-filesize", "5M", "-o"])
+                .arg(&part)
+                .arg("https://raw.githubusercontent.com/rockerBOO/awesome-neovim/main/README.md")
+                .status()
+                .is_ok_and(|s| s.success())
+                && std::fs::rename(&part, &file).is_ok();
+            if let Some(md) = ok.then(|| std::fs::read_to_string(&file).ok()).flatten() {
+                glib::idle_add_once(move || {
+                    with(|a| a.catalog_loaded(&md));
+                });
+            }
+        });
+    }
+
+    fn catalog_loaded(&mut self, md: &str) {
+        self.catalog = settings::catalog(md).into_iter().map(|(repo, category, about)| (settings::catalog_def(&repo, &category), about)).collect();
+        let added = self.catalog_added();
+        if let Some(popup::Popup::Settings(p)) = &mut self.popup
+            && !p.web
+        {
+            p.catalog = self.catalog.clone();
+            p.added.extend(added);
+            self.area.queue_draw();
+        }
+    }
+
+    /// Catalog repos the plugin search already wrote a spec for: their rows show on.
+    fn catalog_added(&self) -> std::collections::HashSet<String> {
+        let dir = self.vvim_lua.with_file_name("lua").join("plugins");
+        self.catalog.iter().map(|(d, _)| d.label).filter(|r| dir.join(settings::search_spec(r).0).exists()).map(str::to_string).collect()
+    }
+
+    /// The plugins page's cards and details view ask for their README's first picture and
+    /// GitHub's facts: from ~/.cache/vvim/plugins, or fetched on a thread (a few at once). A
+    /// README without a picture is remembered; facts are kept a day (GitHub allows 60 lookups
+    /// an hour without a login). The Updates tab's first opening runs lazy.nvim's check.
+    fn plugin_shot(&mut self) {
+        // Pictures fetched at once: enough to fill a screen of cards soon, few enough not to swamp the link.
+        const AT_ONCE: usize = 6;
+        let Some(popup::Popup::Settings(p)) = &mut self.popup else { return };
+        if p.tab == popup::Tab::Updates && !p.updates_asked {
+            p.updates_asked = true;
+            self.lua("require('vvim').market_check()", vec![]);
+            return self.plugin_shot();
+        }
+        let busy = p.info.values().filter(|i| matches!(i.image, popup::ShotImage::Loading)).count();
+        // The details view's picture first, then the cards' in the order they were drawn.
+        let first = p.details.and_then(|d| p.repo_of(d)).map(str::to_string);
+        let asks: Vec<String> = first.into_iter().chain(p.seen.iter().cloned()).filter(|r| p.info.get(r).is_some_and(|i| matches!(i.image, popup::ShotImage::Ask))).take(AT_ONCE.saturating_sub(busy)).collect();
+        for repo in asks {
+            if let Some(i) = p.info.get_mut(&repo) {
+                i.image = popup::ShotImage::Loading;
+            }
+            plugin_fetch(repo);
+        }
+    }
+
+    /// A plugin's picture and facts arrived: shown at most `PICTURE_PX` wide or high, and the
+    /// pictures of cards no longer on screen dropped past `KEPT` (their files stay cached).
+    fn plugin_fetched(&mut self, repo: String, pic: Option<PathBuf>, facts: Result<settings::Facts, String>) {
+        const PICTURE_PX: i32 = 1200;
+        const KEPT: usize = 24;
+        let Some(popup::Popup::Settings(p)) = &mut self.popup else { return };
+        let Some(info) = p.info.get_mut(&repo) else { return };
+        // shortcut: a GIF shows its first frame only; animate if users ask.
+        info.image = pic.and_then(|path| Some(popup::ShotImage::Image(picture_surface(&path, PICTURE_PX)?, path))).unwrap_or(popup::ShotImage::Missing);
+        info.facts = Some(facts);
+        let pictures = p.info.values().filter(|i| matches!(i.image, popup::ShotImage::Image(..))).count();
+        if pictures > KEPT {
+            let keep: Vec<String> = p.seen.iter().cloned().chain(p.details.and_then(|d| p.repo_of(d)).map(str::to_string)).collect();
+            p.info.retain(|r, i| keep.contains(r) || !matches!(i.image, popup::ShotImage::Image(..)));
+        }
+        self.plugin_shot();
+        self.area.queue_draw();
+    }
+
+    /// A plugin's README, rendered by the Markdown preview beside the page (a boxed popup
+    /// closes first: it would hide it). The source tile closes; the preview stays.
+    fn show_readme(&mut self, repo: &str, file: Option<PathBuf>) {
+        let Some(file) = file else {
+            self.notice = Some(format!("{repo}: no README found (offline?)"));
+            return;
+        };
+        let win = match self.page.as_ref() {
+            Some(p) => p.win,
+            None => {
+                self.close_popup();
+                0
+            }
+        };
+        let lua = "local win, p = ... if win == 0 then win = vim.api.nvim_get_current_win() end \
+            vim.api.nvim_set_current_win(win) vim.cmd('rightbelow vsplit ' .. vim.fn.fnameescape(p)) \
+            vim.bo.readonly = true local src = vim.api.nvim_get_current_win() \
+            require('vvim').preview_toggle() pcall(vim.api.nvim_win_close, src, false) \
+            if vim.api.nvim_win_is_valid(win) then vim.api.nvim_set_current_win(win) end";
+        self.lua(lua, vec![win.into(), file.display().to_string().into()]);
+        self.notice = None;
+    }
+
     fn plugins_found(&mut self, q: &str, found: Result<Vec<(String, String, u64)>, String>) {
         let dir = self.vvim_lua.with_file_name("lua").join("plugins");
         let Some(popup::Popup::Settings(p)) = &mut self.popup else { return };
@@ -3266,9 +3859,15 @@ impl App {
             }
         };
         self.notice = Some(match &done {
-            Ok(()) => format!("{repo} {} · restart VVIM to apply", if on { "added: lua/plugins/".to_string() + &file } else { "removed".into() }),
+            Ok(()) if on => format!("{repo}: installing… (lua/plugins/{file})"),
+            Ok(()) => format!("{repo} removed · restart VVIM to finish"),
             Err(e) => format!("{repo}: {e}"),
         });
+        if on && done.is_ok() {
+            // lazy.nvim names a plugin after its repo.
+            let name = repo.rsplit('/').next().unwrap_or(repo).to_string();
+            self.lua("require('vvim').market_install(...)", vec![name.into()]);
+        }
         if done.is_ok()
             && let Some(popup::Popup::Settings(p)) = &mut self.popup
         {
@@ -3485,6 +4084,33 @@ impl App {
                 self.open_at(&path, line);
             }
             popup::Outcome::TestAgain => self.test_again(),
+            popup::Outcome::OpenBeside(path) => match self.page.as_ref().map(|p| p.win) {
+                Some(win) => self.lua("local win, p = ... vim.api.nvim_set_current_win(win) vim.cmd('rightbelow vsplit ' .. vim.fn.fnameescape(p)) vim.api.nvim_set_current_win(win)", vec![win.into(), path.display().to_string().into()]),
+                // A boxed popup would hide a split: the picture shows full size in it instead.
+                None => {
+                    if let Some(popup::Popup::Settings(p)) = &mut self.popup {
+                        p.lightbox = true;
+                    }
+                }
+            },
+            popup::Outcome::Readme(repo) => {
+                self.notice = Some(format!("{repo}: opening its README…"));
+                std::thread::spawn(move || {
+                    let file = plugin_readme(&repo);
+                    glib::idle_add_once(move || {
+                        with(|a| a.show_readme(&repo, file));
+                    });
+                });
+            }
+            popup::Outcome::Update(name) => {
+                self.notice = Some(format!("updating {}…", name.as_deref().unwrap_or("every plugin")));
+                self.lua("require('vvim').market_update(...)", vec![name.map_or(Value::Nil, Value::from)]);
+            }
+            popup::Outcome::Web(url) => {
+                if let Err(e) = gtk4::gio::AppInfo::launch_default_for_uri(&url, None::<&gtk4::gio::AppLaunchContext>) {
+                    self.notice = Some(format!("vvim: cannot open {url}: {e}"));
+                }
+            }
             popup::Outcome::Open(path, how) => {
                 // The file opens in the tile the page came from.
                 self.leave_page();
@@ -3519,6 +4145,13 @@ impl App {
             }
             popup::Outcome::Set(key, Val::Text(source)) if key.starts_with("share.") => self.share(key, source.trim()),
             popup::Outcome::Set(key, Val::Bool(on)) if key.starts_with("github:") => self.toggle_search_plugin(&key[7..], on),
+            // Edit mode is a switch on the settings page, never saved: on closes the page and starts it.
+            popup::Outcome::Set("tiles.edit_mode", value) => {
+                if value == Val::Bool(true) {
+                    self.close_popup();
+                    self.arrange_open(None);
+                }
+            }
             popup::Outcome::Set(key, value) => {
                 if key == "theme.omarchy" {
                     // The toggle_omarchy action also tells the distro to follow Omarchy.
@@ -3591,6 +4224,10 @@ impl App {
                     // "No agent found": picking it only closes the menu.
                 } else if id == "launch" {
                     self.launch_chosen(selected);
+                } else if id == "setup_folder" {
+                    // The setup's "Open a folder": the setup closes, change folder opens.
+                    self.close_popup();
+                    self.action("folder");
                 } else if id == "themes" {
                     // The settings page's "all themes": the themes tray over it.
                     self.action("themes");
@@ -4511,6 +5148,10 @@ impl App {
 
     /// A mouse press: popups first, then the tree's right-click menu, the chrome, tiles.
     fn press(&mut self, button: &'static str, x: f64, y: f64, state: gdk::ModifierType) {
+        if self.arrange.is_some() {
+            // Edit mode takes every click: the window under it stays put.
+            return self.arrange_press(x, y);
+        }
         let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         // A click in a parked page's body makes it the open one first.
         if self.can_unpark()
@@ -4566,6 +5207,7 @@ impl App {
                 _ => popup::Outcome::Keep,
             };
             self.outcome(outcome);
+            self.plugin_shot();
         } else if button == "right"
             && let Some(chrome::Hit::Workspace(i) | chrome::Hit::CloseWorkspace(i)) = chrome::hit_at(&self.hits, x, y)
         {
@@ -4646,6 +5288,9 @@ impl App {
         } else if let Some((win, ..)) = self.pdf_at(x, y) {
             self.pdfs.wheel(win, dy * 4.0 * self.painter.cell.1, state.contains(gdk::ModifierType::SHIFT_MASK));
             self.area.queue_draw();
+        } else if state.contains(gdk::ModifierType::SHIFT_MASK) && self.cell_at(x, y).is_some() {
+            // Shift+wheel scrolls sideways, as in other editors (Neovim's own pages down).
+            self.wheel_sideways(x, y, dy, state - gdk::ModifierType::SHIFT_MASK);
         } else if let Some(at) = self.cell_at(x, y) {
             // A full-screen agent (on the alternate screen) keeps no scrollback in Neovim:
             // only the agent can scroll it, and Neovim hands it the wheel in terminal mode only.
@@ -4729,8 +5374,9 @@ impl App {
         let grid = rects.iter().find(|(_, r)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(g, _)| *g)?;
         let (ox, oy) = self.origin(grid, &rects)?;
         let g = self.screen.grids.get(&grid)?;
-        let col = (((x - ox) / cw).floor() as i64).clamp(0, g.w as i64 - 1);
-        let row = (((y - oy) / ch).floor() as i64).clamp(0, g.h as i64 - 1);
+        // An empty grid (0 columns) would give clamp a maximum below its minimum (a panic).
+        let col = (((x - ox) / cw).floor() as i64).clamp(0, (g.w as i64 - 1).max(0));
+        let row = (((y - oy) / ch).floor() as i64).clamp(0, (g.h as i64 - 1).max(0));
         Some((grid, row, col))
     }
 
@@ -5141,7 +5787,9 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
         let state = g.current_event_state();
         with(|a| {
             let (x, y) = (x / a.zoom(), y / a.zoom());
-            if let Some(drag) = a.tile_drag.take() {
+            if a.arrange.as_ref().is_some_and(|r| r.held.is_some()) {
+                a.arrange_drop(x, y);
+            } else if let Some(drag) = a.tile_drag.take() {
                 match drag {
                     TileDrag::Move { tile } => a.drop_tile(tile, x, y),
                     TileDrag::Tree => {
@@ -5182,12 +5830,31 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
                     a.drag_hbar(win, (track, width, view), x - grab);
                     Some("grabbing")
                 }
+                // GTK's click gesture may not report the release once the pointer has moved past
+                // its drag threshold: a held part with no button down is let go here.
+                None if a.arrange.as_ref().is_some_and(|r| r.held.is_some()) && !state.contains(gdk::ModifierType::BUTTON1_MASK) => {
+                    a.arrange_drop(x, y);
+                    Some("pointer")
+                }
+                None if a.arrange.as_ref().is_some_and(|r| r.held.is_some()) => {
+                    a.area.queue_draw();
+                    Some("grabbing")
+                }
+                None if a.arrange.is_some() => {
+                    a.area.queue_draw();
+                    a.arrange.as_ref().and_then(|r| r.hit(x, y)).map(|h| if matches!(h, arrange::Hit::Grip(_)) { "grab" } else { "pointer" })
+                }
                 None if (a.popup.is_none() || a.paged()) && !a.browser.on && a.tree_edge_at(x, y) => Some("col-resize"),
                 None if (a.popup.is_none() || a.paged()) && a.border_at(x, y).is_some() => a.border_at(x, y).map(|(_, v)| if v { "col-resize" } else { "row-resize" }),
                 None => a.hover_target(x, y).map(|_| "pointer"),
             };
             if a.tile_drag.is_none() && a.hover_target(x, y) != a.hover {
                 a.area.queue_draw();
+                // P-2: on the plugins page the pointer moves the focus, so one card or row is lit.
+                let under = a.popup_hits.iter().rev().find(|(r, _)| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h).map(|(_, h)| *h);
+                if let (Some(PopupHit::Setting(popup::SettingsHit::Card(i) | popup::SettingsHit::Install(i) | popup::SettingsHit::UpdateRow(i))), Some(popup::Popup::Settings(p))) = (under, &mut a.popup) {
+                    p.hover(i);
+                }
             }
             if shape != a.pointer_shape {
                 a.pointer_shape = shape;
@@ -5219,7 +5886,8 @@ fn connect_mouse(area: &gtk4::DrawingArea) {
     let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::BOTH_AXES | gtk4::EventControllerScrollFlags::DISCRETE);
     scroll.connect_scroll(|s, dx, dy| {
         let state = s.current_event_state();
-        with(|a| if dy == 0.0 { a.wheel_sideways(a.pointer.0, a.pointer.1, dx, state) } else { a.wheel(a.pointer.0, a.pointer.1, dy, state) });
+        // A touchpad swipe that is mostly sideways scrolls sideways, though it drifts a little up or down.
+        with(|a| if dx.abs() > dy.abs() { a.wheel_sideways(a.pointer.0, a.pointer.1, dx, state) } else { a.wheel(a.pointer.0, a.pointer.1, dy, state) });
         glib::Propagation::Stop
     });
     area.add_controller(scroll);
@@ -5305,6 +5973,15 @@ fn duplicate_path(path: &Path) -> PathBuf {
 /// Writes the starter init.lua and vvim.lua if they don't exist yet; never overwrites.
 /// Writes the config templates that are missing; true when vvim.lua is new (a first
 /// start: the setup popup shows).
+/// `rice` is used for the first time: it joins `seen` (its setup shows once).
+fn first_use(seen: &mut Vec<String>, rice: &str) -> bool {
+    let new = !seen.iter().any(|r| r == rice);
+    if new {
+        seen.push(rice.to_string());
+    }
+    new
+}
+
 fn first_start(vvim_lua: &Path) -> bool {
     let Some(dir) = vvim_lua.parent() else { return false };
     let new = !vvim_lua.exists();
@@ -5355,9 +6032,16 @@ fn read_config(result: Result<Value, Value>) {
             Err(e) => a.notice = Some(format!("vvim: {}", error_text(&e))),
         }
         a.attach();
+        // Each rice's setup shows once, the first time it is used; a rice already in use
+        // when this started (an update, not a first start) counts as seen.
+        let file = a.state_file.with_file_name("setup-seen");
+        let mut seen: Vec<String> = std::fs::read_to_string(&file).unwrap_or_default().lines().map(str::to_string).collect();
+        if first_use(&mut seen, a.settings.text("rice")) {
+            let _ = std::fs::write(&file, seen.join("\n"));
+        }
+        a.setup_seen = Some(seen);
         if std::mem::take(&mut a.setup) {
-            let themes = themes::all(&a.vvim_lua.with_file_name("themes"));
-            a.show(popup::Popup::Settings(Box::new(popup::SettingsPage::setup(themes, a.plugins.clone()))));
+            a.show_setup();
         }
     });
 }
@@ -5543,6 +6227,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         quote: None,
         nofolder: false,
         setup: fresh,
+        setup_seen: None,
         asked: HashMap::new(),
         window: window.clone(),
         merged: false,
@@ -5558,6 +6243,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         attached: false,
         rows: (1, 0),
         plugins: Vec::new(),
+        catalog: Vec::new(),
         plots: HashMap::new(),
         pdfs: pdf::Pdfs::default(),
         contents: HashMap::new(),
@@ -5565,7 +6251,11 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
         hover: None,
         contents_drawn: Vec::new(),
         hbars: Vec::new(),
+        arrange: None,
         pngs: HashMap::new(),
+        pictures: [None, None],
+        backdrop: false,
+        fitted: None,
         cell_sent: (0.0, 0.0),
         rel_sent: None,
         modeless_sent: None,
@@ -5831,6 +6521,15 @@ fn hbar_left(track: Rect, width: f64, view: f64, x: f64) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn each_rice_setup_shows_once() {
+        let mut seen = vec!["vrex".to_string()];
+        assert!(!super::first_use(&mut seen, "vrex"), "a rice in use at an update is seen");
+        assert!(super::first_use(&mut seen, "default"), "the first switch shows its setup");
+        assert!(!super::first_use(&mut seen, "default"), "and only once");
+        assert_eq!(seen, ["vrex", "default"]);
+    }
+
     #[test]
     fn hscrollbar_thumb_and_column_round_trip() {
         use super::{Rect, hbar_left, hbar_thumb};

@@ -262,7 +262,7 @@ impl Tests {
             };
             let t = &self.tests[i];
             if i == self.selected {
-                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"), Some(s.color("colors.run_tag")));
+                crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color("colors.select"));
             }
             let report = self.results.get(&t.id);
             let (mark, colour) = match report.map(|r| r.outcome) {

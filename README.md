@@ -5,7 +5,7 @@
 **versatile vim: real Neovim in a tiling, riceable window**
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-6B9E63)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.0--alpha.42-B9A05E)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0--alpha.67-B9A05E)](CHANGELOG.md)
 [![Neovim](https://img.shields.io/badge/Neovim-%E2%89%A5%200.10-4C827D?logo=neovim&logoColor=white)](https://neovim.io)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20GTK%204-B06482)](#installation)
 
@@ -27,7 +27,17 @@ No weeks of config. No plugin archaeology. Open it and type.
 
 ## Why VVIM
 
-### 1. Easy to learn
+### 1. Easy to set up
+
+![The first start: a welcome with your starting look, then the look, keys and a summary](docs/screenshots/setup.png)
+
+The first start shows what you get, in one line, and two buttons: **Start with these
+defaults**, or **Change them**. Changing them is five short steps: the look (rice, theme,
+size), the layout (drag the parts where you want them), the keys (Vim or plain), the
+plugins, and a summary where every line takes you back to its step. Each rice has its own
+setup: the other one shows the first time you switch to it.
+
+### 2. Easy to learn
 
 ![The settings page beside a Python file](docs/screenshots/settings.png)
 
@@ -35,23 +45,42 @@ Everything you can see is a switch. Don't like the clock? Off. Want the tree on,
 bars thinner, the corners rounder? It's all in Alt+, with a name, a short sentence and a
 toggle. No Lua required (it's there if you want it).
 
+![Settings › keybinds: every action and its keys](docs/screenshots/keybinds.png)
+
+Every key is a setting too: Settings › keybinds lists each action with its keys. Pick
+"press keys" and press the new ones.
+
 Vim keys are welcome but not required: turn them off and VVIM behaves like any editor,
 with Ctrl+S, Ctrl+Z and Shift+arrows. The mouse works everywhere: click, drag a gap to
 resize, Alt+drag a tile to move it. Forgot a key? Alt+K lists them all.
 
-### 2. Agent mode
+### 3. Arrange it like KDE Plasma
+
+![Edit mode: the sidebar held over the window's right edge, which lights up](docs/screenshots/arrange.png)
+
+**Alt+Shift+G** (or Settings › layout › edit mode) puts a handle on every part of the
+window. Grab the sidebar and drop it on the other side; move the top bar or the statusline
+to the top or bottom, the debug panel to either side or under the tiles. The edges a part
+can go to light up while you hold it. The eye on a handle hides the part; hidden parts wait
+in the guide until you bring them back. No free floating, no layouts that break: parts snap
+to edges, as Plasma's panels do. Tab, the arrows and H do it all without a mouse.
+
+### 4. Agent mode
 
 ![Claude Code in agent mode, with the file it just edited open beside it](docs/screenshots/agent.png)
 
 Run your coding agent (Claude Code, Codex, Gemini, Aider, whichever you have) in a tile.
-Every file it writes opens next to it, at the line it changed. You watch it work instead
-of asking "what did you just do?". Your own saves stay yours: they don't count as the
+Every file it writes opens next to it, and each save is replayed: the cursor walks through
+the lines it changed, added ones lit green and changed ones yellow, as if you were watching
+it type. You watch it work instead of asking "what did you just do?". Prefer a plain jump to
+the first change? Settings › editor › agent follow: `cursor` (the replay, the default) or
+`line`. Your own saves stay yours: they don't count as the
 agent's. When it goes quiet, its file tile tidies itself away.
 
 Tell VVIM your agent's command once (Settings › editor › agent commands). Then
 Alt+Shift+A, pick the agent, pick a folder. That's the whole manual.
 
-### 3. Browser mode
+### 5. Browser mode
 
 ![Browser mode with Wikipedia open](docs/screenshots/browser.png)
 <sub>Page: Wikipedia, "Vim (text editor)", CC BY-SA 4.0.</sub>
@@ -64,7 +93,7 @@ there are any).
 It's a real browser engine (WebKitGTK), loaded only when you use it, so the editor stays
 light when you don't.
 
-### 4. Notebooks
+### 6. Notebooks
 
 ![A Jupyter notebook with a table and a plot](docs/screenshots/notebook.png)
 
@@ -73,16 +102,22 @@ tables as tables, plots as plots. Markdown cells render, math included. The kern
 from your project's virtualenv. Shift+Enter runs a cell. No browser tab, no server to
 babysit.
 
-### 5. PDF viewer
+### 7. Content Viewer
 
-![A PDF open in a tile](docs/screenshots/pdf.png)
-<sub>PDF: Wikipedia, "Kepler's laws of planetary motion", CC BY-SA 4.0.</sub>
+![An image and a PDF, each in its own tile](docs/screenshots/content.png)
 
-Papers and manuals open in a tile like any file: scroll with the wheel, zoom, select
-text, search with `/`, and dark pages for late nights. Alt+Shift+O opens its contents:
-the headings (its bookmarks, or the lines set in larger type) and the pages as thumbnails,
-each a click away. Markdown files and notebooks get the same headings panel. Read the spec
-next to the code that ignores it.
+![A Markdown file and its live preview](docs/screenshots/preview.png)
+
+Open it like any file; VVIM shows what it is:
+
+- **Images** (PNG, JPEG, GIF, WebP, BMP): the picture, fitted to the tile.
+- **PDF:** real pages. Scroll, zoom, select text, search with `/`, and colour modes for late
+  nights (night, sepia, twilight). Alt+Shift+O lists its headings and page thumbnails.
+- **Markdown:** your text in Neovim, and Alt+R opens its rendered preview beside it,
+  following as you type. The headings panel works here too.
+- **HTML:** the same: the source in Neovim, the page beside it with Alt+R.
+
+Read the spec next to the code that ignores it.
 
 > **Coming:** the bbs theme, notebooks and agent mode as lazy.nvim plugins, for any
 > Neovim. You'll import them straight from this repo. Star it to hear when.
@@ -108,8 +143,8 @@ next to the code that ignores it.
 
 ![The theme picker (Alt+T)](docs/screenshots/themes.png)
 
-A theme colours the whole window, code included. Alt+T previews them live: `bbs` (the
-default), `rex`, kanagawa, everforest, base16-ocean, any palette file you write, and every
+A theme colours the whole window, code included. Alt+T previews them live: kanagawa-dragon (the
+default), `bbs`, `rex`, everforest, base16-ocean, any palette file you write, and every
 installed Omarchy theme. On Omarchy, VVIM can follow your system theme.
 
 ## Installation
@@ -151,8 +186,8 @@ Optional: `ttf-jetbrains-mono` (the designed font), `python-jupyter-client` +
 `python-ipykernel` (notebooks), `python-debugpy` and `gdb` (debugger), `python-pytest`
 (tests).
 
-The first start opens a short setup page and downloads the default plugins (needs
-internet).
+The first start opens a short setup (start with the defaults, or change the look, layout,
+keys and plugins) and downloads the default plugins (needs internet).
 
 ## Usage
 
@@ -174,7 +209,8 @@ on Alt (Alt+K lists them all):
 | Alt+1…0 · Alt+Shift+W | workspaces · close workspace |
 | Alt+F / Alt+P · Alt+E · Alt+B · Alt+D / Alt+O | find file · open in a new tile · file tree · change folder |
 | Alt+Shift+Z · Alt+Shift+O | zen mode · contents of a PDF, Markdown file or notebook (headings, pages) |
-| Alt+R · Alt+L | run the file · pick a `.vscode/launch.json` config for Alt+R and F5 |
+| Alt+Shift+G | edit mode: drag the sidebar, bars and panels to an edge, hide parts (Esc done) |
+| Alt+R · Alt+L | run the file (on Markdown or HTML: its preview) · pick a `.vscode/launch.json` config for Alt+R and F5 |
 | Alt+Shift+R · F8 | run the test at the cursor / file / all (pytest) · next failure |
 | F5 · F9 · F10 / F11 / Shift+F11 · Shift+F5 | debug / continue · breakpoint · step over / into / out · stop |
 | Alt+T · Alt+, · Alt+K | themes · settings · keys (change them in Settings › keybinds) |
@@ -215,7 +251,7 @@ require("vvim").setup({
 - **Neovim config:** `~/.config/vvim/init.lua`; add plugins as lazy.nvim specs in
   `~/.config/vvim/lua/plugins/`. Settings → plugins lists them, labelled **vvim** (the
   default set) or **lazy.nvim** (yours), with an on/off toggle.
-- **Themes:** `bbs` (design 004, default), `base16-ocean`, `kanagawa-dragon`,
+- **Themes:** `kanagawa-dragon` (default), `bbs` (design 004), `base16-ocean`,
   `{hard,medium,soft}-everforest-{dark,light}`, every installed Omarchy theme (with its
   own Neovim colour scheme for the code), or
   `~/.config/vvim/themes/<name>.txt` (`name - #rrggbb` lines). Alt+T previews them.
@@ -234,8 +270,8 @@ require("vvim").setup({
 
 ## Roadmap
 
-Next: small workspace leftovers, then notebooks round 3 (display math, debugging cells,
-see-through windows), then moving the bars and panels to other edges. The plan lives in
+Next: the setup's plugins step as cards, then debug & test round 3 (debugging notebook cells
+and tests), then Word files. The plan lives in
 [docs/roadmap.md](docs/roadmap.md), the look in [docs/design/](docs/design/design.md), and
 what changed in the [changelog](CHANGELOG.md).
 

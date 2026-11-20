@@ -191,6 +191,8 @@ impl App {
         let animations = gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
         let follow = if animations { self.settings.text("agent.follow") } else { "line" }.to_string();
         let speed = self.settings.num("agent.follow_speed");
+        // shortcut: signs come with the live tile (the files it reloads); with agent.live_tile off nothing is marked, until someone wants signs without the tile.
+        let signs = self.settings.flag("agent.signs");
         let Some(agent) = self.agents.iter_mut().find(|a| a.win == win) else { return };
         let paths = std::mem::take(&mut agent.pending);
         if paths.is_empty() || !live_tile {
@@ -199,7 +201,7 @@ impl App {
         let paths: Vec<Value> = paths.iter().map(|p| p.display().to_string().into()).collect();
         agent.edits += 1;
         let (edits, live) = (agent.edits, agent.live.unwrap_or(-1));
-        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').agent_show(...)".into(), Value::Array(vec![win.into(), live.into(), Value::Array(paths), follow.into(), speed.into()])], Some(Box::new(move |r| {
+        self.rpc.request("nvim_exec_lua", vec!["return require('vvim').agent_show(...)".into(), Value::Array(vec![win.into(), live.into(), Value::Array(paths), follow.into(), speed.into(), signs.into()])], Some(Box::new(move |r| {
             with(|a| {
                 let live = r.ok().as_ref().and_then(|v| screen::handle_number(v).or_else(|| v.as_i64())).filter(|w| *w > 0);
                 if let Some(agent) = a.agents.iter_mut().find(|a| a.win == win) {
@@ -252,6 +254,7 @@ impl App {
             if let Some(live) = agent.live {
                 self.lua("require('vvim').agent_hide(...)", vec![live.into()]);
             }
+            self.lua("require('vvim').agent_signs_clear()", vec![]);
         }
     }
 }

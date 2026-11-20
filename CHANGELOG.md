@@ -1,5 +1,101 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.76 (2026-11-20): the double exposure as designed, centred welcome, crash fixes
+
+- **Background on by default:** VVIM now starts with its own pictures, design 006's gold streaks behind the window. Settings › appearance › background › theme turns them off.
+- **The logo's double exposure works like the design:** the letters show a second picture (by default a nebula), with the background picture blended over it and brightened. The new **logo picture** setting picks your own. Before, the letters showed the background itself, so a dark wallpaper left them as dark holes.
+- **Dim level** now sets only how much the theme's colour covers the background (default 84 %).
+- **The welcome is centred:** the logo and the quote sit in the middle of the tile, and a long quote wraps centred.
+- **Faster:** the background is scaled once per window size instead of on every frame (about 5 ms less per frame at 1080p).
+- **Fixed:** settings that VVIM removed (the welcome stripes and hint colours) no longer show "unknown setting" at start; an unreadable picture is tried once, not on every settings change; two crashes, when the arrange handles met a very small window and when the pointer was over an empty Neovim window.
+
+## VVIM 0.8.0-alpha.75 (2026-11-20): your own wallpaper, a new welcome
+
+- **Background picture:** Settings › appearance › background. Choose **custom** to show a picture of yours behind the window. Under it:
+  - **apply to sidebar** and **apply to tiles** choose where the picture shows. In tiles it shows behind the text; cells with their own colour (selection, cursor line) stay solid.
+  - **dim level** sets how much of the theme's colour covers the picture: 0 % shows the picture as it is.
+- **New welcome (design 006):** a large VVIM wordmark with the quote under it, left of centre. Over a background picture, the wordmark shows the picture undimmed (a double exposure); at 0 % dim it fades into the picture. Without a picture it takes the theme's colour. The wordmark's font is a setting (welcome › logo font).
+- The old welcome's stripes, ASCII art and their five colour settings are gone.
+
+## VVIM 0.8.0-alpha.74 (2026-11-20): the new settings page, git on the branch
+
+- **Settings (default rice), as in design 006:** no title bar or footer; the "settings" tag sits on the search box. The page is in the code font. The sections list has no title, and each setting shows its name in bold over a short line of help.
+  - Settings that only matter under the one above them are indented beneath it.
+  - Controls now fit their values: buttons for two to five choices (rice, corner style), switches for on and off, dropdowns with a drawn arrow, and sliders of 16 cells with their unit. Dropdown lists use the code font too.
+- **Statusline:** the branch shows its changes, e.g. `main ~2`, and only the counts there are.
+- **Fixed:** help lines for times in seconds lost their first letter ("Econds after the last key").
+
+## VVIM 0.8.0-alpha.73 (2026-11-20): clearer dropdowns, plain selection, no tildes
+
+- **Dropdown arrows** are drawn as a proper V that keeps its shape at small zoom (the old ▾ shrank to a dot).
+- **Selected rows** in pickers, menus and settings are one lighter fill, without the coloured bar on their left.
+- **No `~` after the end of a file**, in both rices. Settings › editor › end-of-file tildes brings them back.
+- **Default rice, settings:** controls have a thin edge, so a dropdown still shows on the highlighted row.
+
+## VVIM 0.8.0-alpha.72 (2026-11-20): a more Neovim-like default rice, steadier plugin cards
+
+- **Plugins page:** moving the mouse over Discover no longer scrolls the cards. The half-shown row at the bottom no longer takes the focus under the pointer; click it or use the arrow keys to bring it up.
+- **Default rice: title bars like Neovim's winbar.** Each tile names its file at the top, with `[+]` when unsaved, its folder, and × to close; the focused tile has a green square and a bold name. They replace the name tags in the corner, which could cover code. Settings › layout › title bars turns them off (the name tags come back).
+- **Statusline:** no longer repeats the file (the title bar has it), and shows git changes, errors and warnings only when there are some.
+- **Welcome:** the line of keys under the logo is gone; Alt+K lists every key.
+- **Popups:** no more rows of keys at the bottom or key names in the title. The file picker's info box is gone: the file's lines, size, last change and git state are in the preview's title.
+- **Settings:** each control sits right after its name instead of at the far edge; no version, counters or repeated section name. Settings that do nothing right now are dimmed and say why (corner radius while the corners are square, name tags while the title bars show the names). Sliders show their unit (14 px) and their empty cells are easier to see. Help lines no longer name keys.
+
+## VVIM 0.8.0-alpha.71 (2026-11-20): a quieter plugins page
+
+- **No more instructions on screen:** the plugins page no longer spells out keys and clicks ("next tab", "just type", "Enter · R · G · I", "back (Esc)", the hint lines under the cards and updates). The search field just says "Search plugins", and the back link names where it goes.
+- **Details:** the buttons are Install, README, Open picture and GitHub; ← and → move between them and Enter presses one. The title shows the plugin's name; who made it is on the line below.
+- **Discover:** one "All categories" menu (type to filter) replaces the row of category chips. Cards light up under the pointer and when chosen with the keys, and their Install buttons are quieter. A cut-off row at the bottom shows there are more.
+- **Installed:** VVIM's own switches and your lazy.nvim plugins sit under their own headings. The "plugins off" list is left to `vvim.lua`, since each plugin's switch already shows it.
+- **Updates:** the word "update" shows only on the row you're on.
+
+## VVIM 0.8.0-alpha.70 (2026-11-20): a plugin marketplace, agent change signs
+
+- **Plugins page (Settings › plugins):** a search field on top (just type), and three tabs. **Installed:** your plugins and VVIM's plugin switches, as before. **Discover:** about 1,300 plugins from awesome-neovim as cards with a picture, author, description, stars and an Install button, filtered by category chips. **Updates:** lazy.nvim's check, with "update all" or one at a time. Ctrl+Tab changes the tab, Ctrl+←/→ the category.
+- **Details:** click a card (or Enter) for the plugin's page: who made it, last update, stars, license, open issues, a large picture, and buttons for Install / Remove, README (rendered beside the page), GitHub and Issues.
+- **Install without a restart:** Install downloads and loads the plugin right away. Removing one still needs a restart.
+- **Pictures:** clicking a plugin's picture no longer closes the settings. It opens beside the page, or full size inside the settings window when that is a popup (Esc or a click goes back).
+- **Agent mode:** a green **+** beside each line the agent added or changed, a red **−** where it removed lines, counted from the file as it was when the agent started. They stay until the agent ends. Settings › editor › agent signs turns them off.
+- New settings: plugin card width, plugin pictures (on Discover's cards), agent signs.
+
+## VVIM 0.8.0-alpha.69 (2026-11-19): bigger plugin pictures, details, pictures in a tile
+
+- **Plugin dropdown:** the picture is much larger (it fills the dropdown, up to twice its own size) and the dropdown takes what room the page has.
+- **Details:** each plugin's dropdown now shows who made it, when it was last updated, its stars, license, language and open issues. Archived plugins say they are no longer maintained, in red. Details are kept for a day.
+- **Open the picture:** click it (or press Shift+Enter) to open it in a tile of its own.
+
+## VVIM 0.8.0-alpha.68 (2026-11-19): every Neovim plugin in Settings › plugins
+
+- **Plugin catalog:** Settings › plugins now lists the plugins from the awesome-neovim list (about 1,300) under yours, each marked "not installed" with its category, so you can browse without searching. Switch one on and lazy.nvim installs it on the next start. The list is downloaded once and kept for a week.
+- **A look at each plugin:** click a plugin (or press Enter on it) to open a short description and the first picture from its README under the row. Click it again or press Esc to close it. Space switches a plugin on or off.
+- The search box at the bottom now looks through the catalog's names, categories and descriptions too, then asks GitHub for anything the catalog misses.
+
+## VVIM 0.8.0-alpha.67 (2026-11-19): edit mode fixes, a settings switch for it, a new README
+
+- **Edit mode:** grab a part anywhere on it or on its whole handle, not only by its six dots; parts that stay in place no longer show a grip, and the guide names the parts that move. A drag now ends even when the release gets lost on the way. A press on the top bar in edit mode no longer moves the window. Esc and the arrows work in browser mode too.
+- **Settings › layout › edit mode:** a switch that opens edit mode (it isn't kept: Done or Esc ends it).
+- **Setup:** Enter on the Keys step goes on to Plugins instead of switching your keys.
+- **Fixes:** a very small image tile, notebook plot or setup logo no longer blanks the window or draws mirrored; an image edited while shown no longer keeps its old copies in memory, and images aren't reloaded after every notebook plot.
+- **README:** new sections for the setup, the keybinds, edit mode ("Arrange it like KDE Plasma") and the Content Viewer (images, PDF, Markdown and HTML), and agent mode's cursor replay.
+
+## VVIM 0.8.0-alpha.66 (2026-11-19): arrange the window by dragging
+
+- **Arrange the window (Alt+Shift+G):** each part of the window gets a handle. Drag the sidebar (or the tree) to the left or right edge, the top bar or the statusline to the top or bottom, the debug panel to the left, right or bottom: the edges it can go to light up while you hold it. The eye on a handle hides or shows the part; hidden parts wait in the guide under "not on screen now". Without a mouse: Tab picks a part, the arrows move it, H hides it, Enter or Esc is done. Reset puts every part back. Everything you change is a normal setting, kept in state.lua.
+- **Setup:** its Layout step is now this mode, on your own window; the Keys step shows Vim keys and plain keys as two cards with the keys each one means.
+
+## VVIM 0.8.0-alpha.65 (2026-11-19): a step-by-step setup, images, sideways scrolling
+
+- **New setup:** the first start opens a short setup: a welcome with your starting look ("Start with these defaults" or "Change them"), then Look, Layout, Keys and Plugins as steps with Back and Next, and a summary to finish ("Open a folder" or "Start empty"). Each rice has its own: vrex's shows on the first start, the default rice's the first time you switch to it. F2 still swaps it for all settings.
+- **Images:** PNG, JPEG, GIF, WebP, BMP, ICO and TIFF files open as their picture, fitted to the tile and never enlarged; SVG stays text. Setting: `image.render`.
+- **Sideways scrolling:** Shift+wheel scrolls sideways (wide lines with wrap off, notebook tables), as in other editors; a touchpad swipe that is mostly sideways scrolls sideways.
+- **Settings:** the sections column has the same background as the page (it was a darker block, and stayed solid with transparency on); the chosen theme and rice are marked by a thin light edge instead of a ring around their border; a locked setting's box is rounded like the others and its text no longer runs to the edge; the search field shows focus as a lighter fill instead of a ring.
+- **Fix: hover** on a switch, a field or a choice fills the control's own shape instead of a square around it.
+
+## VVIM 0.8.0-alpha.64 (2026-11-19): a new default look
+
+- **New defaults:** VVIM now starts in the vrex rice with the kanagawa-dragon theme, at 74 % zoom with an 11 px interface (15 px tree and popups), a slimmer top bar and statusline, the audio visualizer and the keys-pressed box on, the browser plugin on, and twilight pages for PDFs. The first-start setup page is where to change any of it. Your own settings are kept: only values you never changed follow the new defaults.
+- **Agent mode** offers common coding agents by default (codex, gemini, aider, opencode, goose, amp, crush, cursor-agent, qwen): only the installed ones are listed; add others in Settings › editor › agent commands.
+
 ## VVIM 0.8.0-alpha.63 (2026-11-19): a menu on workspaces
 
 - **Right-click a workspace** (the top bar's tabs, or the vrex sidebar's rows): rename…, move left, move right, change folder…, new workspace, close workspace. Renaming asks on the command line; an empty name goes back to the folder's. Moving swaps the two workspaces' numbers, so Alt+1…9 follow the new order.

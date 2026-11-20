@@ -340,7 +340,7 @@ pub fn draw(cr: &Context, s: &Settings, tree: &Tree, r: Rect, title: &str, focus
         let rr = Rect { x: r.x + 8.0, y, w: r.w - 16.0, h: row_h };
         let selected = n == tree.selected;
         if selected {
-            crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color(if focused { "colors.select" } else { "colors.tree_select_idle" }), None);
+            crate::chrome::select_fill(cr, rr, s.num("rice.radius"), s.color(if focused { "colors.select" } else { "colors.tree_select_idle" }));
         }
         let mut x = rr.x + 4.0;
         let size = s.num("tree.icon_size");

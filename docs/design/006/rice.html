@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VVIM default rice 006</title>
+<style>
+/* Design 006: the default rice (design 004, BBS) made more Neovim-native. kanagawa-dragon in 004's roles. */
+:root {
+  --green: #8a9a7b; --mauve: #a292a3; --teal: #8ba4b0; --sand: #c4b28a; --red: #c4746e; --rose: #a292a3;
+  --bar: #0d0c0c; --bg: #181616; --dim: #141313; --popup: #131111; --raised: #201e1e; --select: #2a2826;
+  --line: #2c2a29; --box: #726e69; /* 3.5:1 on --popup: box lines, control edges, empty slider cells */
+  --fg: #c5c9c5; --fg2: #b0b2ae; --muted: #a6a69c;
+  --mono: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  --fast: 120ms; --enter: 180ms; --ease: cubic-bezier(.2,.7,.2,1);
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1440px; height: 900px; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.5 var(--mono); }
+.mut { color: var(--muted); } .b { font-weight: 700; }
+svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+
+/* Neovim's three rows: tabline, statusline, cmdline. Slants stay the identity (design 004 §1.4). */
+.tabline, .status { position: absolute; left: 0; right: 0; height: 24px; display: flex; align-items: stretch; background: var(--bar); }
+.tabline { top: 0; } .status { bottom: 22px; }
+.cmd { position: absolute; left: 0; right: 0; bottom: 0; height: 22px; padding: 0 12px; display: flex; align-items: center; background: var(--bg); color: var(--fg2); }
+.seg { display: flex; align-items: center; gap: 6px; padding: 0 16px; clip-path: polygon(8px 0, 100% 0, calc(100% - 8px) 100%, 0 100%); margin-right: -4px; }
+.seg.first { clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%); padding-left: 10px; }
+.seg.last { clip-path: polygon(8px 0, 100% 0, 100% 100%, 0 100%); margin-right: 0; }
+.fill-g { background: var(--green); color: var(--bar); font-weight: 700; }
+.fill-r { background: var(--rose); color: var(--bar); }
+.fill-t { background: var(--teal); color: var(--bar); font-weight: 700; }
+.fill-s { background: var(--sand); color: var(--bar); font-weight: 700; }
+.raised { background: var(--raised); color: var(--fg2); }
+.sp { flex: 1; }
+.plain { display: flex; align-items: center; gap: 6px; padding: 0 10px; color: var(--fg2); }
+.word { font-style: italic; font-weight: 700; color: var(--green); padding: 0 12px 0 10px; display: flex; align-items: center; }
+
+/* body: tree + tiles, 1px gaps (design 004) */
+.body { position: absolute; top: 24px; bottom: 46px; left: 0; right: 0; display: flex; gap: 1px; background: var(--line); }
+.tree { width: 230px; background: var(--dim); padding: 6px 0; }
+.tree .head { display: flex; align-items: center; gap: 8px; padding: 2px 12px 8px; }
+.tree .head .name { flex: 1; font-weight: 700; }
+.tree .row { display: flex; align-items: center; gap: 8px; height: 22px; padding: 0 12px; color: var(--fg2); }
+.tree .row.on { background: var(--select); color: var(--fg); font-weight: 700; }
+.tree .row .g { margin-left: auto; color: var(--sand); }
+.tree .row.in { padding-left: 28px; }
+.tile { flex: 1; background: var(--bg); display: flex; flex-direction: column; min-width: 0; }
+.tile.off { background: var(--dim); }
+.winbar { height: 24px; display: flex; align-items: center; gap: 8px; padding: 0 12px; color: var(--muted); border-bottom: 1px solid var(--line); }
+.tile.focus .winbar { color: var(--fg); font-weight: 700; }
+.tile.focus .winbar .dot { width: 6px; height: 6px; background: var(--green); }
+.winbar .mod { color: var(--sand); font-weight: 700; }
+.winbar .path { font-weight: 400; color: var(--muted); }
+pre { flex: 1; padding: 6px 0; font: 13px/22px var(--mono); overflow: hidden; white-space: pre; }
+pre span.n { display: inline-block; width: 44px; text-align: right; padding-right: 14px; color: var(--muted); }
+pre .cl { background: #1f1d1c; display: block; } pre .cl span.n { color: var(--sand); font-weight: 700; }
+.k { color: #a292a3; } .s { color: var(--green); } .f { color: var(--sand); } .c { color: var(--muted); font-style: italic; } .t { color: var(--teal); } .p { color: var(--fg2); }
+
+/* popup: one frame, Telescope-like prompt / results / preview, titles on the border */
+.scrim { position: absolute; inset: 24px 0 46px 0; background: rgba(8,7,7,.62); }
+.pop { position: absolute; left: 160px; top: 90px; width: 1120px; height: 640px; background: var(--popup); box-shadow: 8px 8px 0 var(--bar); display: grid; grid-template-columns: 420px 1fr; gap: 14px; padding: 18px; }
+.box { position: relative; border: 1px solid var(--box); }
+.box > .title { position: absolute; top: -9px; left: 10px; padding: 0 6px; background: var(--popup); line-height: 16px; color: var(--green); }
+.box > .count { position: absolute; bottom: -9px; right: 10px; padding: 0 6px; background: var(--popup); line-height: 16px; color: var(--muted); }
+.tag { position: absolute; top: -12px; left: 0; height: 24px; padding: 0 18px 0 12px; display: flex; align-items: center; clip-path: polygon(0 0, 100% 0, calc(100% - 8px) 100%, 0 100%); }
+.prompt { height: 40px; display: flex; align-items: center; gap: 10px; padding: 0 14px; }
+.prompt .caret { width: 8px; height: 16px; background: var(--fg); }
+.left { display: flex; flex-direction: column; gap: 14px; }
+.list { flex: 1; padding: 8px 0; }
+.list .r { display: flex; align-items: center; gap: 10px; height: 26px; padding: 0 14px; color: var(--fg2); }
+.list .r.on { background: var(--select); color: var(--fg); font-weight: 700; }
+.list .r .d { margin-left: auto; color: var(--muted); font-weight: 400; }
+.list .r em { font-style: normal; color: var(--sand); text-decoration: underline; text-underline-offset: 3px; }
+.preview pre { padding: 12px 0; }
+
+/* settings: label column, control after it */
+.set { grid-template-columns: 220px 1fr; }
+.sec .r { height: 28px; }
+.rows { padding: 10px 0; }
+.srow { display: grid; grid-template-columns: 300px 260px; column-gap: 24px; align-items: center; padding: 9px 20px; }
+.srow.on { background: var(--select); }
+.srow .l { font-weight: 700; } .srow .h { color: var(--muted); font-size: 12px; }
+.srow.dis .l, .srow.dis .h, .srow.dis .ctl { opacity: .55; }
+.srow.child { padding-left: 40px; grid-template-columns: 280px 260px; }
+.choice { display: inline-flex; align-items: center; height: 26px; border: 1px solid var(--box); }
+.choice span { padding: 0 10px; color: var(--fg2); }
+.choice span.on { background: var(--green); color: var(--bar); font-weight: 700; }
+.slider { display: flex; align-items: center; gap: 10px; }
+.cells { display: flex; gap: 2px; } .cells i { width: 8px; height: 12px; background: var(--box); } .cells i.f { background: var(--green); }
+.sw { display: inline-flex; height: 24px; width: 64px; border: 1px solid var(--box); align-items: center; padding: 2px; }
+.sw b { width: 28px; height: 18px; background: var(--box); } .sw.on { background: var(--green); border-color: var(--green); justify-content: flex-end; } .sw.on b { background: var(--bar); }
+svg.chev { width: 10px; height: 6px; fill: none; stroke: var(--muted); stroke-width: 1.6; }
+.combo { display: inline-flex; gap: 14px; align-items: center; height: 26px; padding: 0 10px; border: 1px solid var(--box); }
+
+.welcome { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 22px; }
+.welcome .mark { font: italic 700 96px/1 var(--mono); color: var(--green); letter-spacing: -2px; text-shadow: 4px 4px 0 #3a4134, 8px 8px 0 #262a22; }
+.welcome .q { color: var(--green); font-style: italic; }
+.scr { display: none; } body[data-s="edit"] .s-edit, body[data-s="files"] .s-files, body[data-s="settings"] .s-settings, body[data-s="welcome"] .s-welcome { display: block; }
+@media (prefers-reduced-motion: no-preference) { .pop { animation: up var(--enter) var(--ease); } @keyframes up { from { opacity: 0; transform: translateY(4px); } } }
+</style>
+</head>
+<body data-s="edit">
+<script>document.body.dataset.s = new URLSearchParams(location.search).get("s") || "edit";</script>
+
+<div class="tabline">
+  <div class="word">VVIM</div>
+  <div class="seg fill-g">1 vvim</div>
+  <div class="plain">2 notes</div>
+  <div class="plain">+</div>
+  <div class="sp"></div>
+  <div class="plain">10:42</div>
+  <div class="seg last fill-r" aria-label="themes and settings"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="8" cy="10" r="1"/><circle cx="12" cy="7.5" r="1"/><circle cx="16" cy="10" r="1"/></svg><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/></svg></div>
+</div>
+
+<div class="body">
+  <div class="tree">
+    <div class="head"><svg class="i" viewBox="0 0 24 24" style="color:var(--teal)"><path d="M3 7h6l2 2h10v10H3z"/></svg><span class="name">vvim</span><span class="mut">main</span></div>
+    <div class="row"><svg class="i" viewBox="0 0 24 24" style="color:var(--teal)"><path d="M3 7h6l2 2h10v10H3z"/></svg>crates</div>
+    <div class="row in"><svg class="i" viewBox="0 0 24 24" style="color:var(--teal)"><path d="M3 7h6l2 2h10v10H3z"/></svg>vvim</div>
+    <div class="row in on" style="padding-left:44px">chrome.rs<span class="g">M</span></div>
+    <div class="row in" style="padding-left:44px">popup.rs<span class="g">M</span></div>
+    <div class="row in" style="padding-left:44px">main.rs</div>
+    <div class="row"><svg class="i" viewBox="0 0 24 24" style="color:var(--teal)"><path d="M3 7h6l2 2h10v10H3z"/></svg>docs</div>
+    <div class="row">Cargo.toml</div>
+    <div class="row">README.md</div>
+  </div>
+
+  <div class="tile off">
+    <div class="winbar">popup.rs <span class="mod">[+]</span> <span class="path">crates/vvim/src</span></div>
+    <pre><span class="n">1</span><span class="c">// SPDX-License-Identifier: GPL-3.0-or-later</span>
+<span class="n">2</span><span class="c">//! Popups on one shell (design 004 §12)</span>
+<span class="n">3</span>
+<span class="n">4</span><span class="k">use</span> crate<span class="p">::</span>render<span class="p">::{</span>back<span class="p">,</span> rgb<span class="p">};</span>
+<span class="n">5</span><span class="k">use</span> crate<span class="p">::</span>settings<span class="p">::</span>Settings<span class="p">;</span>
+<span class="n">6</span><span class="k">use</span> gtk4<span class="p">::</span>cairo<span class="p">::</span>Context<span class="p">;</span>
+<span class="n">7</span>
+<span class="n">8</span><span class="k">const</span> SLANT<span class="p">:</span> <span class="t">f64</span> <span class="p">=</span> <span class="t">10.0</span><span class="p">;</span>
+<span class="n">9</span>
+<span class="n">10</span><span class="c">/// How a picked file opens.</span>
+<span class="n">11</span><span class="k">pub enum</span> <span class="f">OpenHow</span> <span class="p">{</span>
+<span class="n">12</span>    Here<span class="p">,</span>
+<span class="n">13</span>    SplitRight<span class="p">,</span>
+<span class="n">14</span>    SplitBelow<span class="p">,</span>
+<span class="n">15</span><span class="p">}</span></pre>
+  </div>
+  <div class="tile focus">
+    <div class="winbar"><span class="dot"></span>chrome.rs <span class="path">crates/vvim/src</span></div>
+    <pre><span class="n">1</span><span class="c">// SPDX-License-Identifier: GPL-3.0-or-later</span>
+<span class="n">2</span><span class="c">//! What VVIM draws around Neovim (design 004)</span>
+<span class="n">3</span>
+<span class="n">4</span><span class="k">use</span> crate<span class="p">::</span>render<span class="p">::{</span>back<span class="p">,</span> rgb<span class="p">};</span>
+<span class="n">5</span><span class="k">use</span> std<span class="p">::</span>f64<span class="p">::</span>consts<span class="p">::</span>PI<span class="p">;</span>
+<span class="n">6</span>
+<span class="n">7</span><span class="c">/// Slant of coloured segments' cut edges.</span>
+<span class="cl"><span class="n">8</span><span class="k">const</span> SLANT<span class="p">:</span> <span class="t">f64</span> <span class="p">=</span> <span class="t">10.0</span><span class="p">;</span></span><span class="n">9</span>
+<span class="n">10</span><span class="c">/// Something clickable in the chrome.</span>
+<span class="n">11</span><span class="k">pub enum</span> <span class="f">Hit</span> <span class="p">{</span>
+<span class="n">12</span>    <span class="f">Workspace</span><span class="p">(</span><span class="t">usize</span><span class="p">),</span>
+<span class="n">13</span>    NewWorkspace<span class="p">,</span>
+<span class="n">14</span>    Settings<span class="p">,</span>
+<span class="n">15</span><span class="p">}</span></pre>
+  </div>
+</div>
+
+<div class="status">
+  <div class="seg first fill-g">NORMAL</div>
+  <div class="seg raised"><svg class="i" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2"/><circle cx="6" cy="18" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 8v8M18 10c0 4-6 4-12 6"/></svg>main <span style="color:var(--sand)">~2</span></div>
+  <div class="sp"></div>
+  <div class="plain"><span style="color:var(--sand)">▲ 1</span></div>
+  <div class="plain">rust_analyzer</div>
+  <div class="seg last fill-t">8:14  12%</div>
+</div>
+<div class="cmd">:w</div>
+
+<!-- find file -->
+<div class="s-files scr">
+  <div class="scrim"></div>
+  <div class="pop">
+    <div class="left">
+      <div class="box"><div class="tag fill-s">find file</div><div class="prompt" style="padding-top:6px"><span style="color:var(--sand)">❯</span> chr<span class="caret"></span></div></div>
+      <div class="box list"><span class="count">2 / 412</span>
+        <div class="r on"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/></svg><span><em>chr</em>ome.rs</span><span class="d">crates/vvim/src</span></div>
+        <div class="r"><svg class="i" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/></svg><span>s<em>chr</em>eens.md</span><span class="d">docs</span></div>
+      </div>
+    </div>
+    <div class="box preview"><span class="title">chrome.rs · 1675 lines · edited 10:42</span>
+      <pre><span class="n">1</span><span class="c">// SPDX-License-Identifier: GPL-3.0-or-later</span>
+<span class="n">2</span><span class="c">//! What VVIM draws around Neovim (design 004)</span>
+<span class="n">3</span>
+<span class="n">4</span><span class="k">use</span> crate<span class="p">::</span>render<span class="p">::{</span>back<span class="p">,</span> rgb<span class="p">};</span>
+<span class="n">5</span><span class="k">use</span> crate<span class="p">::</span>settings<span class="p">::</span>Settings<span class="p">;</span>
+<span class="n">6</span><span class="k">use</span> gtk4<span class="p">::</span>cairo<span class="p">::</span>Context<span class="p">;</span>
+<span class="n">7</span>
+<span class="n">8</span><span class="c">/// Slant of coloured segments' cut edges.</span>
+<span class="n">9</span><span class="k">const</span> SLANT<span class="p">:</span> <span class="t">f64</span> <span class="p">=</span> <span class="t">10.0</span><span class="p">;</span>
+<span class="n">10</span>
+<span class="n">11</span><span class="c">/// Something clickable in the chrome.</span>
+<span class="n">12</span><span class="k">pub enum</span> <span class="f">Hit</span> <span class="p">{</span>
+<span class="n">13</span>    <span class="f">Workspace</span><span class="p">(</span><span class="t">usize</span><span class="p">),</span>
+<span class="n">14</span>    NewWorkspace<span class="p">,</span>
+<span class="n">15</span>    Settings<span class="p">,</span>
+<span class="n">16</span><span class="p">}</span></pre>
+    </div>
+  </div>
+</div>
+
+<!-- settings -->
+<div class="s-settings scr">
+  <div class="scrim"></div>
+  <div class="pop set">
+    <div class="left">
+      <div class="box"><div class="tag fill-r">settings</div><div class="prompt" style="padding-top:6px"><span style="color:var(--sand)">❯</span> <span class="mut">Search settings</span></div></div>
+      <div class="box list sec">
+        <div class="r on">appearance</div><div class="r">bars</div><div class="r">motion</div><div class="r">theme editor</div><div class="r">editor</div><div class="r">layout</div><div class="r">tree</div><div class="r">keybinds</div><div class="r">plugins</div><div class="r">share</div><div class="r">warnings</div><div class="r">debug</div>
+      </div>
+    </div>
+    <div class="box rows">
+      <div class="srow on"><div><div class="l">theme</div><div class="h">The colour scheme.</div></div><div class="ctl"><span class="combo">kanagawa-dragon <svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4"/></svg></span></div></div>
+      <div class="srow"><div><div class="l">rice</div><div class="h">Bars and tags, or cards and a sidebar.</div></div><div class="ctl"><span class="choice"><span class="on">default</span><span>vrex</span></span></div></div>
+      <div class="srow"><div><div class="l">corner style</div><div class="h">Rounded, macOS-smooth or square.</div></div><div class="ctl"><span class="choice"><span class="on">rice</span><span>macos</span><span>square</span></span></div></div>
+      <div class="srow child dis"><div><div class="l">corner radius</div><div class="h">The default rice is square.</div></div><div class="ctl slider"><span class="cells"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span>8 px</span></div></div>
+      <div class="srow"><div><div class="l">opaque window</div><div class="h">No see-through or blur.</div></div><div class="ctl"><span class="sw on"><b></b></span></div></div>
+      <div class="srow child dis"><div><div class="l">transparency</div><div class="h">Off while the window is opaque.</div></div><div class="ctl slider"><span class="cells"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span>0 %</span></div></div>
+      <div class="srow"><div><div class="l">follow Omarchy</div><div class="h">Use Omarchy's current theme.</div></div><div class="ctl"><span class="sw"><b></b></span></div></div>
+      <div class="srow"><div><div class="l">code font</div><div class="h">The tiles' text.</div></div><div class="ctl"><span class="combo">Monospace <svg class="chev" viewBox="0 0 10 6" aria-hidden="true"><path d="M1 1l4 4 4-4"/></svg></span></div></div>
+      <div class="srow"><div><div class="l">code size</div><div class="h">The tiles' text size.</div></div><div class="ctl slider"><span class="cells"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span>14 px</span></div></div>
+      <div class="srow"><div><div class="l">line height</div><div class="h">Times the code size.</div></div><div class="ctl slider"><span class="cells"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span><span>1.70×</span></div></div>
+    </div>
+  </div>
+</div>
+
+<!-- welcome -->
+<div class="s-welcome scr" style="position:absolute;inset:24px 0 46px 0;background:var(--bg)">
+  <div class="welcome" style="height:100%"><div class="mark">VVIM</div><div class="q">"He who has a why to live can bear almost any how." — Friedrich Nietzsche</div></div>
+</div>
+</body>
+</html>

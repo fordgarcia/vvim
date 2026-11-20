@@ -113,7 +113,7 @@ pub fn headings(cr: &Context, s: &Settings, r: Rect, list: Option<&[Heading]>, c
         }
         let rr = Rect { x: r.x + 6.0, y, w: r.w - 13.0, h: row };
         if current == Some(i) {
-            select_fill(cr, rr, s.num("rice.radius").min(6.0), s.color("colors.select"), Some(s.color("colors.focus")));
+            select_fill(cr, rr, s.num("rice.radius").min(6.0), s.color("colors.select"));
         }
         let x = rr.x + 10.0 + (h.level.clamp(1, 6) - 1) as f64 * 14.0;
         let _ = cr.save();

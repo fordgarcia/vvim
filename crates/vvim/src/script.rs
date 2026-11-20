@@ -66,6 +66,12 @@ pub(crate) fn run_script(mut steps: std::collections::VecDeque<String>) {
             if let [x1, y1, x2, y2] = v[..] {
                 with(|a| {
                     a.press("left", x1, y1, state);
+                    // Edit mode: a part held by its grip drops where the drag ends.
+                    if a.arrange.as_ref().is_some_and(|r| r.held.is_some()) {
+                        a.pointer = (x2, y2);
+                        a.arrange_drop(x2, y2);
+                        return;
+                    }
                     match a.tile_drag.take() {
                         Some(TileDrag::Border { tile, vertical }) => a.drag_border(tile, vertical, x2, y2),
                         Some(TileDrag::Move { tile }) => a.drop_tile(tile, x2, y2),
@@ -81,6 +87,17 @@ pub(crate) fn run_script(mut steps: std::collections::VecDeque<String>) {
                         None => eprintln!("vvim: drag at {x1},{y1} hit no gap or tile"),
                     }
                     a.held = None;
+                });
+            }
+        }
+        // `hold:x1,y1,x2,y2`: pressed at the first point and moved to the second, not let go
+        // (a held part's drop zones, for snapshots); the next `click` or `quit` ends it.
+        "hold" => {
+            if let [x1, y1, x2, y2] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
+                with(|a| {
+                    a.press("left", x1, y1, gdk::ModifierType::empty());
+                    a.pointer = (x2, y2);
+                    a.area.queue_draw();
                 });
             }
         }
@@ -109,10 +126,11 @@ pub(crate) fn run_script(mut steps: std::collections::VecDeque<String>) {
                 });
             }
         }
-        // `wheel:x,y,notches` (negative: up).
-        "wheel" => {
-            if let [x, y, dy] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
-                with(|a| a.wheel(x, y, dy, gdk::ModifierType::empty()));
+        // `wheel:x,y,notches` (negative: up), `swheel:…` with Shift held, `hwheel:x,y,notches` sideways (negative: left).
+        "wheel" | "swheel" | "hwheel" => {
+            if let [x, y, d] = arg.split(',').filter_map(|v| v.trim().parse().ok()).collect::<Vec<f64>>()[..] {
+                let state = if kind == "swheel" { gdk::ModifierType::SHIFT_MASK } else { gdk::ModifierType::empty() };
+                with(|a| if kind == "hwheel" { a.wheel_sideways(x, y, d, state) } else { a.wheel(x, y, d, state) });
             }
         }
         "quit" => {

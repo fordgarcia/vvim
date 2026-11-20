@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>VVIM setup 005</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Tokens: design 003 DESIGN.md (kanagawa-dragon, the default theme since alpha.64). */
+:root {
+  --primary: #8a9a7b; --secondary: #a292a3; --tertiary: #8ba4b0; --orange: #b6927b;
+  --warning: #c4b28a; --error: #c4746e;
+  --bg: #0d0c0c; --surface: #181616; --raised: #1d1c19; --line: #282727; --hover: #232120; --select: #2a2826;
+  --boundary: #625e5a;
+  --fg: #c5c9c5; --muted: #a6a69c; --label: #9e9b93; --focus: #e6e8e4;
+  --frame: Inter, "Inter Variable", system-ui, sans-serif;
+  --code: "JetBrainsMono Nerd Font", "JetBrains Mono", monospace;
+  --r: 8px; --gap: 8px;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+html, body { width: 1440px; height: 900px; overflow: hidden; background: var(--bg); color: var(--fg); font: 13px/1.45 var(--frame); }
+.code { font-family: var(--code); }
+.mut { color: var(--muted); }
+svg.i { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; flex: none; }
+svg.i.l { width: 16px; height: 16px; }
+
+/* window: sidebar + one pane (as the app) */
+.win { position: absolute; inset: 0; display: grid; grid-template-columns: 220px 1fr; gap: var(--gap); padding: var(--gap); }
+.side { display: flex; flex-direction: column; padding: 4px 4px 0; min-height: 0; position: relative; }
+.logo-row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 6px; }
+.logo { font: italic 600 15px var(--code); letter-spacing: .5px; color: var(--primary); margin-right: auto; }
+.ibtn { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 6px; color: var(--muted); }
+.gh { font: 600 10.5px var(--frame); letter-spacing: .08em; text-transform: uppercase; color: var(--label); padding: 0 8px; }
+.side .gh { margin: 18px 0 6px; }
+.ws { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 6px; }
+.ws.sel { background: var(--select); }
+.ws .n { width: 18px; height: 18px; border-radius: 4px; display: grid; place-items: center; font: 600 11px var(--code); background: var(--primary); color: var(--bg); }
+.side .foot { margin-top: auto; display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 2px; }
+.side .foot .clock { margin-left: auto; font: 11px var(--code); color: var(--muted); padding-right: 8px; }
+.pane { background: var(--surface); border-radius: var(--r); display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; outline: 1px solid var(--line); position: relative; }
+.ph { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-bottom: 1px solid var(--line); flex: none; }
+.ph .t { font-weight: 600; }
+.pf { display: flex; align-items: center; gap: 10px; height: 30px; padding: 0 12px; border-top: 1px solid var(--line); font: 11px var(--code); color: var(--muted); flex: none; }
+.mode { font: 600 10px var(--code); letter-spacing: .08em; padding: 2px 6px; border-radius: 4px; background: var(--primary); color: var(--bg); }
+
+/* setup page */
+.steps { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.steps .s { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
+.steps .s b { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font: 600 10.5px var(--code); border: 1px solid var(--boundary); color: var(--muted); }
+.steps .s.done b { background: var(--select); border-color: var(--select); color: var(--fg); }
+.steps .s.on { color: var(--fg); font-weight: 600; }
+.steps .s.on b { background: var(--primary); border-color: var(--primary); color: var(--bg); }
+.steps .sep { width: 14px; height: 1px; background: var(--boundary); }
+.body { flex: 1; min-height: 0; padding: 36px 56px 0; overflow: hidden; }
+.body.center { display: grid; place-items: center; padding: 0; }
+.lead { max-width: 640px; }
+h1 { font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+h2 { font-size: 17px; font-weight: 600; }
+.sub { color: var(--muted); margin-top: 6px; max-width: 620px; }
+.group { margin-top: 28px; }
+.group > .gh { padding: 0; margin-bottom: 10px; }
+.actions { display: flex; align-items: center; gap: 10px; height: 60px; padding: 0 56px; border-top: 1px solid var(--line); flex: none; }
+.actions .hint { font: 11px var(--code); color: var(--muted); margin-right: auto; }
+.btn { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px; border-radius: 6px; border: 1px solid var(--boundary); color: var(--fg); font: 500 13px var(--frame); background: transparent; white-space: nowrap; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: var(--bg); }
+.btn.ghost { border-color: transparent; color: var(--muted); }
+.btn.big { height: 40px; padding: 0 20px; font-size: 14px; }
+.link { color: var(--tertiary); text-decoration: underline; text-underline-offset: 3px; }
+
+/* cards: rice previews, choices */
+.cards { display: flex; gap: 14px; flex-wrap: wrap; }
+.card { width: 236px; border: 1px solid var(--line); border-radius: var(--r); padding: 10px; background: var(--raised); position: relative; }
+.card.sel { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.card .nm { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-weight: 600; }
+.card .ds { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.tick { margin-left: auto; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; background: var(--primary); color: var(--bg); }
+.tick.off { background: transparent; border: 1px solid var(--boundary); }
+.mini { height: 118px; border-radius: 6px; background: var(--bg); position: relative; overflow: hidden; }
+.mini i { position: absolute; display: block; border-radius: 2px; }
+
+/* palette cards (as the Alt+T tray) */
+.pals { display: flex; gap: 10px; }
+.pal { width: 116px; border: 1px solid var(--line); border-radius: 6px; padding: 6px; background: var(--raised); }
+.pal.sel { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.pal .sw { display: grid; grid-template-columns: repeat(6, 1fr); height: 34px; border-radius: 4px; overflow: hidden; }
+.pal .pn { font: 11px var(--code); margin-top: 6px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pal.sel .pn { color: var(--fg); }
+
+/* segmented */
+.seg { display: inline-flex; border: 1px solid var(--boundary); border-radius: 6px; overflow: hidden; }
+.seg span { height: 32px; padding: 0 16px; display: grid; place-items: center; border-right: 1px solid var(--boundary); color: var(--muted); }
+.seg span:last-child { border-right: 0; }
+.seg span.on { background: var(--select); color: var(--fg); font-weight: 600; box-shadow: inset 0 -2px 0 var(--primary); }
+.sizerow { display: flex; align-items: center; gap: 14px; }
+.num { display: inline-flex; align-items: center; gap: 4px; height: 32px; padding: 0 10px; border: 1px solid var(--boundary); border-radius: 6px; font: 12.5px var(--code); }
+.sample { margin-top: 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); padding: 10px 14px; display: flex; gap: 28px; align-items: baseline; }
+
+/* switches and plugin rows */
+.sw2 { width: 30px; height: 18px; border-radius: 9px; background: var(--boundary); position: relative; flex: none; }
+.sw2::after { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--bg); }
+.sw2.on { background: var(--primary); }
+.sw2.on::after { left: 15px; }
+.plist { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 28px; max-width: 980px; }
+.prow { display: grid; grid-template-columns: 30px 1fr auto; gap: 12px; align-items: start; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--raised); }
+.prow .ic { width: 30px; height: 30px; border-radius: 6px; display: grid; place-items: center; }
+.prow .nm { font-weight: 600; }
+.prow .ds { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.prow .by { font: 10.5px var(--code); color: var(--label); margin-top: 4px; }
+.prow .sw2 { margin-top: 6px; }
+
+/* keys step */
+.kcards { display: flex; gap: 16px; }
+.kcard { width: 420px; border: 1px solid var(--line); border-radius: var(--r); background: var(--raised); padding: 14px; }
+.kcard.sel { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+.kcard .top { display: flex; align-items: center; gap: 10px; }
+.kcard .nm { font-weight: 600; font-size: 14px; }
+.kcard .ds { color: var(--muted); margin-top: 4px; }
+.kl { margin-top: 12px; display: grid; grid-template-columns: 112px 1fr; gap: 6px 12px; font-size: 12.5px; }
+kbd { justify-self: start; font: 11px var(--code); padding: 1px 6px; border-radius: 4px; border: 1px solid var(--boundary); background: var(--bg); white-space: nowrap; }
+.same { margin-top: 22px; display: flex; gap: 22px; color: var(--muted); font-size: 12.5px; align-items: center; }
+
+/* done */
+.sum { margin-top: 22px; display: grid; grid-template-columns: 150px 1fr auto; gap: 0 18px; max-width: 640px; }
+.sum div { padding: 10px 0; border-bottom: 1px solid var(--line); }
+.sum .k { color: var(--label); }
+.later { margin-top: 26px; display: flex; gap: 26px; font-size: 12.5px; color: var(--muted); }
+
+/* edit mode */
+.edit .side, .edit .pane { outline: 1px dashed color-mix(in srgb, var(--focus) 35%, transparent); outline-offset: -1px; }
+.handle { position: absolute; display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 6px 0 4px; border-radius: 6px; background: var(--focus); color: var(--bg); font: 600 12px var(--frame); z-index: 5; box-shadow: 0 4px 14px #0008; }
+.handle .g { width: 24px; height: 24px; display: grid; place-items: center; cursor: grab; }
+.handle .eye { width: 24px; height: 24px; display: grid; place-items: center; border-left: 1px solid #0003; margin-left: 2px; }
+.handle.off { background: var(--select); color: var(--muted); box-shadow: none; }
+.zone { position: absolute; border: 2px dashed var(--boundary); border-radius: var(--r); display: grid; place-items: center; font: 600 12px var(--frame); color: var(--muted); z-index: 3; background: color-mix(in srgb, var(--bg) 40%, transparent); }
+.zone.hot { border-color: var(--primary); color: var(--fg); background: color-mix(in srgb, var(--primary) 18%, transparent); }
+.dragged { position: absolute; border-radius: var(--r); background: color-mix(in srgb, var(--surface) 80%, transparent); outline: 2px solid var(--primary); z-index: 6; opacity: .9; }
+.guide { position: absolute; left: 50%; bottom: 22px; transform: translateX(-50%); width: 560px; border-radius: 10px; background: var(--raised); border: 1px solid var(--boundary); box-shadow: 0 12px 40px #000c; z-index: 8; }
+.guide .gt { display: flex; align-items: center; gap: 10px; padding: 12px 14px 0; }
+.guide .gb { padding: 6px 14px 0; color: var(--muted); }
+.guide .ga { display: flex; align-items: center; gap: 8px; padding: 12px 14px; }
+.guide .ga .hint { font: 11px var(--code); color: var(--muted); margin-right: auto; }
+.ebar { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); display: flex; align-items: center; gap: 10px; height: 40px; padding: 0 6px 0 14px; border-radius: 10px; background: var(--raised); border: 1px solid var(--boundary); box-shadow: 0 8px 28px #000c; z-index: 8; white-space: nowrap; }
+.code-lines { padding: 10px 0; font: 12.5px/22px var(--code); color: var(--muted); }
+.code-lines div { padding-left: 14px; }
+.code-lines .n { display: inline-block; width: 28px; color: var(--boundary); }
+.screen { display: none; }
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <symbol id="search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></symbol>
+    <symbol id="plus" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></symbol>
+    <symbol id="gear" viewBox="0 0 16 16"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M3.4 12.6l1.4-1.4M11.2 4.8l1.4-1.4"/></symbol>
+    <symbol id="palette" viewBox="0 0 16 16"><path d="M8 2a6 6 0 1 0 0 12c1 0 1.4-.8 1-1.6-.5-1 .2-2 1.3-2H12a2.5 2.5 0 0 0 2.5-2.5C14.5 4.5 11.6 2 8 2Z"/><circle cx="5" cy="7" r=".6"/><circle cx="7.5" cy="4.8" r=".6"/><circle cx="10.5" cy="5.3" r=".6"/></symbol>
+    <symbol id="check" viewBox="0 0 16 16"><path d="M3.5 8.5 6.5 11.5 12.5 4.5"/></symbol>
+    <symbol id="grip" viewBox="0 0 16 16"><circle cx="6" cy="4" r=".9"/><circle cx="10" cy="4" r=".9"/><circle cx="6" cy="8" r=".9"/><circle cx="10" cy="8" r=".9"/><circle cx="6" cy="12" r=".9"/><circle cx="10" cy="12" r=".9"/></symbol>
+    <symbol id="eye" viewBox="0 0 16 16"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8Z"/><circle cx="8" cy="8" r="2"/></symbol>
+    <symbol id="eyeoff" viewBox="0 0 16 16"><path d="M2 2l12 12M6.5 4C7 3.7 7.5 3.5 8 3.5c4 0 6.5 4.5 6.5 4.5a12 12 0 0 1-2 2.6M4.3 5.3A12 12 0 0 0 1.5 8S4 12.5 8 12.5c1 0 2-.3 2.7-.7"/></symbol>
+    <symbol id="globe" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2c2 2 2 10 0 12M8 2c-2 2-2 10 0 12"/></symbol>
+    <symbol id="braces" viewBox="0 0 16 16"><path d="M6 2.5c-1.5 0-2 .7-2 2v2c0 .8-.5 1.5-1.5 1.5 1 0 1.5.7 1.5 1.5v2c0 1.3.5 2 2 2M10 2.5c1.5 0 2 .7 2 2v2c0 .8.5 1.5 1.5 1.5-1 0-1.5.7-1.5 1.5v2c0 1.3-.5 2-2 2"/></symbol>
+    <symbol id="spark" viewBox="0 0 16 16"><path d="M8 2v3M8 11v3M2 8h3M11 8h3M4 4l2 2M10 10l2 2M4 12l2-2M10 6l2-2"/></symbol>
+    <symbol id="branch" viewBox="0 0 16 16"><circle cx="4.5" cy="3.5" r="1.5"/><circle cx="4.5" cy="12.5" r="1.5"/><circle cx="11.5" cy="5.5" r="1.5"/><path d="M4.5 5v6M11.5 7c0 3-7 2-7 4"/></symbol>
+    <symbol id="key" viewBox="0 0 16 16"><rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4 7h1M7 7h1M10 7h2M5 9.5h6"/></symbol>
+    <symbol id="book" viewBox="0 0 16 16"><path d="M3 2.5h7.5a2 2 0 0 1 2 2v9H5a2 2 0 0 1-2-2v-9ZM3 11.5a2 2 0 0 1 2-2h7.5"/></symbol>
+    <symbol id="clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></symbol>
+    <symbol id="folder" viewBox="0 0 16 16"><path d="M1.5 4.5a1 1 0 0 1 1-1h3.5l1.5 1.5h6a1 1 0 0 1 1 1v6.5a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1v-8Z"/></symbol>
+    <symbol id="undo" viewBox="0 0 16 16"><path d="M4 6h6a3.5 3.5 0 0 1 0 7H6M4 6l3-3M4 6l3 3"/></symbol>
+  </defs>
+</svg>
+
+<!-- The sidebar every screen shares (a first start: one empty workspace). -->
+<template id="side">
+  <aside class="side">
+    <div class="logo-row"><span class="logo">VVIM</span><span class="ibtn"><svg class="i"><use href="#search"/></svg></span><span class="ibtn"><svg class="i"><use href="#plus"/></svg></span></div>
+    <div class="gh">workspaces</div>
+    <div class="ws sel"><span class="n">1</span>new</div>
+    <div class="gh">setup</div>
+    <div class="ws sel" style="gap:10px"><svg class="i"><use href="#gear"/></svg>setup</div>
+    <div class="foot"><span class="ibtn"><svg class="i"><use href="#palette"/></svg></span><span class="ibtn"><svg class="i"><use href="#gear"/></svg></span><span class="clock">09:41</span></div>
+  </aside>
+</template>
+<template id="steps">
+  <div class="steps" data-on="">
+    <span class="s" data-i="1"><b>1</b>Look</span><span class="sep"></span>
+    <span class="s" data-i="2"><b>2</b>Layout</span><span class="sep"></span>
+    <span class="s" data-i="3"><b>3</b>Keys</span><span class="sep"></span>
+    <span class="s" data-i="4"><b>4</b>Plugins</span><span class="sep"></span>
+    <span class="s" data-i="5"><b>5</b>Done</span>
+  </div>
+</template>
+
+<!-- 0 · Welcome -->
+<section class="screen" id="welcome">
+  <div class="win">
+    <slot-side></slot-side>
+    <main class="pane">
+      <div class="ph"><svg class="i"><use href="#gear"/></svg><span class="t">setup</span></div>
+      <div class="body center">
+        <div class="lead" style="text-align:center; display:grid; justify-items:center">
+          <div class="code" style="font: italic 600 44px var(--code); color: var(--primary); letter-spacing: 1px">VVIM</div>
+          <h1 style="margin-top:14px">Welcome to VVIM</h1>
+          <p class="sub" style="text-align:center">Neovim in a tiling window: files, terminals, notebooks and web pages side by side, moved with Alt and the arrow keys.</p>
+          <div class="cards" style="margin-top:28px; justify-content:center">
+            <div class="card sel" style="width:340px">
+              <div class="mini" style="height:150px">
+                <i style="left:6px;top:6px;width:58px;bottom:6px;background:#141212"></i>
+                <i style="left:12px;top:14px;width:30px;height:4px;background:var(--primary)"></i>
+                <i style="left:12px;top:28px;width:44px;height:3px;background:#3a3836"></i>
+                <i style="left:12px;top:36px;width:38px;height:3px;background:#3a3836"></i>
+                <i style="left:70px;top:6px;right:96px;bottom:6px;background:var(--surface);outline:1px solid var(--line)"></i>
+                <i style="left:78px;top:24px;width:70px;height:3px;background:var(--secondary)"></i>
+                <i style="left:78px;top:32px;width:96px;height:3px;background:var(--tertiary)"></i>
+                <i style="left:78px;top:40px;width:56px;height:3px;background:var(--orange)"></i>
+                <i style="right:6px;top:6px;width:86px;bottom:6px;background:var(--surface);outline:1px solid var(--line)"></i>
+                <i style="right:14px;top:24px;width:60px;height:3px;background:var(--muted)"></i>
+              </div>
+              <div class="nm">These defaults<span class="tick"><svg class="i"><use href="#check"/></svg></span></div>
+              <div class="ds">vrex · kanagawa-dragon · Vim keys · text 74 %</div>
+            </div>
+          </div>
+          <div style="display:flex; gap:12px; margin-top:28px">
+            <span class="btn big primary">Start with these</span>
+            <span class="btn big">Change them</span>
+          </div>
+          <p class="mut" style="margin-top:12px; font: 11px var(--code)">Enter starts · everything can be changed later in Settings</p>
+          <p class="mut" style="margin-top:22px; font-size:12.5px">Coming from VS Code? <span class="link">Bring its themes, snippets and extensions</span> · Have a rice? <span class="link">Import it</span></p>
+        </div>
+      </div>
+
+    </main>
+  </div>
+</section>
+
+<!-- 1 · Look -->
+<section class="screen" id="look">
+  <div class="win">
+    <slot-side></slot-side>
+    <main class="pane">
+      <div class="ph"><svg class="i"><use href="#gear"/></svg><span class="t">setup</span><slot-steps data-on="1"></slot-steps></div>
+      <div class="body">
+        <h1>How it looks</h1>
+        <p class="sub">Each choice shows at once in the window behind.</p>
+        <div class="group">
+          <div class="gh">frame</div>
+          <div class="cards">
+            <div class="card">
+              <div class="mini">
+                <i style="left:0;right:0;top:0;height:12px;background:#22201e"></i>
+                <i style="left:6px;top:3px;width:26px;height:6px;background:var(--primary)"></i>
+                <i style="left:0;top:12px;width:46px;bottom:12px;background:#141212"></i>
+                <i style="left:52px;top:22px;width:90px;height:3px;background:var(--secondary)"></i>
+                <i style="left:52px;top:30px;width:120px;height:3px;background:var(--tertiary)"></i>
+                <i style="left:0;right:0;bottom:0;height:12px;background:#22201e"></i>
+                <i style="left:0;bottom:0;width:40px;height:12px;background:var(--primary)"></i>
+              </div>
+              <div class="nm">default<span class="tick off"></span></div>
+              <div class="ds">a top bar, a statusline and name tags</div>
+            </div>
+            <div class="card sel">
+              <div class="mini">
+                <i style="left:6px;top:6px;width:48px;bottom:6px;background:#141212"></i>
+                <i style="left:12px;top:12px;width:26px;height:5px;background:var(--primary)"></i>
+                <i style="left:60px;top:6px;right:6px;bottom:6px;background:var(--surface);outline:1px solid var(--line)"></i>
+                <i style="left:60px;top:6px;right:6px;height:12px;background:#201e1c"></i>
+                <i style="left:68px;top:28px;width:90px;height:3px;background:var(--secondary)"></i>
+                <i style="left:68px;top:36px;width:120px;height:3px;background:var(--tertiary)"></i>
+                <i style="left:60px;right:6px;bottom:6px;height:12px;background:#201e1c"></i>
+              </div>
+              <div class="nm">vrex<span class="tick"><svg class="i"><use href="#check"/></svg></span></div>
+              <div class="ds">a sidebar, and tiles as cards</div>
+            </div>
+          </div>
+        </div>
+        <div class="group">
+          <div class="gh">theme</div>
+          <div class="pals">
+            <div class="pal sel"><div class="sw"><i style="background:#0d0c0c"></i><i style="background:#8a9a7b"></i><i style="background:#a292a3"></i><i style="background:#8ba4b0"></i><i style="background:#b6927b"></i><i style="background:#c5c9c5"></i></div><div class="pn">kanagawa-dragon</div></div>
+            <div class="pal"><div class="sw"><i style="background:#1a1b17"></i><i style="background:#9fbf7a"></i><i style="background:#d39b72"></i><i style="background:#7fb4c2"></i><i style="background:#e0c27a"></i><i style="background:#e6e0d0"></i></div><div class="pn">bbs</div></div>
+            <div class="pal"><div class="sw"><i style="background:#2b303b"></i><i style="background:#a3be8c"></i><i style="background:#b48ead"></i><i style="background:#8fa1b3"></i><i style="background:#d08770"></i><i style="background:#c0c5ce"></i></div><div class="pn">base16-ocean</div></div>
+            <div class="pal"><div class="sw"><i style="background:#232a2e"></i><i style="background:#a7c080"></i><i style="background:#d699b6"></i><i style="background:#7fbbb3"></i><i style="background:#e69875"></i><i style="background:#d3c6aa"></i></div><div class="pn">everforest-dark</div></div>
+            <div class="pal"><div class="sw"><i style="background:#fdf6e3"></i><i style="background:#8da101"></i><i style="background:#df69ba"></i><i style="background:#3a94c5"></i><i style="background:#f57d26"></i><i style="background:#5c6a72"></i></div><div class="pn">everforest-light</div></div>
+            <div class="pal"><div class="sw"><i style="background:#0f0f10"></i><i style="background:#9ccfd8"></i><i style="background:#c4a7e7"></i><i style="background:#31748f"></i><i style="background:#f6c177"></i><i style="background:#e0def4"></i></div><div class="pn">rex</div></div>
+            <span class="btn" style="align-self:center">All 32 themes</span>
+          </div>
+        </div>
+        <div class="group">
+          <div class="gh">text size</div>
+          <div class="sizerow">
+            <div class="seg"><span>Small</span><span class="on">Medium</span><span>Large</span><span>Larger</span></div>
+            <span class="num">74<span class="mut">%</span></span>
+            <span class="mut" style="font-size:12px">Medium fits about 120 columns of code beside the sidebar on this screen.</span>
+          </div>
+          <div class="sample"><span style="font-weight:600">Explorer</span><span class="code" style="font-size:12.5px"><span style="color:var(--secondary)">def</span> <span style="color:var(--tertiary)">greet</span>(name): <span style="color:var(--orange)">return</span> <span style="color:var(--primary)">"hi " </span>+ name</span><span class="mut" style="font-size:12px">The quick brown fox</span></div>
+        </div>
+      </div>
+      <div class="actions"><span class="hint">← → choose · Tab next row</span><span class="btn ghost">Back</span><span class="btn primary">Next: layout</span></div>
+    </main>
+  </div>
+</section>
+
+<!-- 2 · Layout (the window itself, in edit mode) -->
+<section class="screen" id="layout">
+  <div class="win edit">
+    <aside class="side" style="opacity:.35">
+      <div class="logo-row"><span class="logo">VVIM</span></div>
+      <div class="gh">workspaces</div><div class="ws sel"><span class="n">1</span>new</div>
+    </aside>
+    <main class="pane" style="display:grid; grid-template-columns: 1fr 1fr; gap: var(--gap); background: transparent; outline: 0">
+      <div class="pane"><div class="ph"><span class="t">notes.md</span></div><div class="code-lines"><div><span class="n">1</span># Notes</div><div><span class="n">2</span></div><div><span class="n">3</span>- read chapter 6</div></div><div style="flex:1"></div><div class="pf"><span class="mode">NORMAL</span>notes.md</div></div>
+      <div class="pane"><div class="ph"><span class="t">terminal</span></div><div class="code-lines"><div>~/notes $ ls</div><div>notes.md  data/</div></div><div style="flex:1"></div><div class="pf"><span class="mode" style="background:var(--tertiary)">TERMINAL</span>~/notes</div></div>
+    </main>
+  </div>
+  <!-- drop zones for the sidebar being dragged -->
+  <div class="zone" style="left:8px; top:8px; width:220px; bottom:8px">left</div>
+  <div class="zone hot" style="right:8px; top:8px; width:220px; bottom:8px">right</div>
+  <div class="dragged" style="right:30px; top:120px; width:200px; height:420px"></div>
+  <!-- handles on the parts -->
+  <div class="handle" style="right:44px; top:132px"><span class="g"><svg class="i"><use href="#grip"/></svg></span>Sidebar<span class="eye"><svg class="i"><use href="#eye"/></svg></span></div>
+  <div class="handle" style="left:252px; bottom:44px"><span class="eye" style="border:0;margin:0"><svg class="i"><use href="#eye"/></svg></span>Tile footers</div>
+  <div class="handle" style="left:700px; top:12px"><span class="eye" style="border:0;margin:0"><svg class="i"><use href="#eye"/></svg></span>Tile buttons</div>
+  <div class="guide">
+    <div class="gt"><h2>Layout</h2><slot-steps data-on="2"></slot-steps></div>
+    <div class="gb">Drag a part by its grip to an edge that lights up. The eye hides or shows it.</div>
+    <div class="gb" style="display:flex;align-items:center;gap:8px;padding-top:10px"><span class="gh" style="padding:0">not on screen now</span><span class="handle off" style="position:static;box-shadow:none"><span class="g"><svg class="i"><use href="#grip"/></svg></span>Debug panel · while debugging<span class="eye"><svg class="i"><use href="#eye"/></svg></span></span></div>
+    <div class="ga"><span class="hint">Esc leaves edit mode later too</span><span class="btn ghost"><svg class="i"><use href="#undo"/></svg>Reset</span><span class="btn ghost">Back</span><span class="btn primary">Next: keys</span></div>
+  </div>
+</section>
+
+<!-- 3 · Keys -->
+<section class="screen" id="keys">
+  <div class="win">
+    <slot-side></slot-side>
+    <main class="pane">
+      <div class="ph"><svg class="i"><use href="#gear"/></svg><span class="t">setup</span><slot-steps data-on="3"></slot-steps></div>
+      <div class="body">
+        <h1>How you type</h1>
+        <p class="sub">Pick what your hands already know. You can switch any time.</p>
+        <div class="group kcards">
+          <div class="kcard sel">
+            <div class="top"><svg class="i l"><use href="#key"/></svg><span class="nm">Vim keys</span><span class="tick"><svg class="i"><use href="#check"/></svg></span></div>
+            <div class="ds">Keys are commands until you start typing. Fast once learnt.</div>
+            <div class="kl"><kbd>i</kbd><span>start typing</span><kbd>Esc</kbd><span>stop typing</span><kbd>dd</kbd><span>delete the line</span><kbd>/word</kbd><span>find "word"</span></div>
+          </div>
+          <div class="kcard">
+            <div class="top"><svg class="i l"><use href="#key"/></svg><span class="nm">Plain keys</span><span class="tick off"></span></div>
+            <div class="ds">You type right away, as in most editors.</div>
+            <div class="kl"><kbd>Ctrl+S</kbd><span>save</span><kbd>Ctrl+C / V</kbd><span>copy / paste</span><kbd>Shift+arrows</kbd><span>select</span><kbd>Ctrl+F</kbd><span>find</span></div>
+          </div>
+        </div>
+        <div class="same"><span>Either way, the window's keys are the same:</span><span><kbd>Alt+arrows</kbd> move between tiles</span><span><kbd>Alt+Enter</kbd> terminal</span><span><kbd>Alt+K</kbd> every key</span></div>
+      </div>
+      <div class="actions"><span class="hint">← → choose</span><span class="btn ghost">Back</span><span class="btn primary">Next: plugins</span></div>
+    </main>
+  </div>
+</section>
+
+<!-- 4 · Plugins -->
+<section class="screen" id="plugins">
+  <div class="win">
+    <slot-side></slot-side>
+    <main class="pane">
+      <div class="ph"><svg class="i"><use href="#gear"/></svg><span class="t">setup</span><slot-steps data-on="4"></slot-steps></div>
+      <div class="body">
+        <h1>What it can do</h1>
+        <p class="sub">All on by default. Each loads only when first used; switch off what you won't need.</p>
+        <div class="group">
+          <div class="gh">editing</div>
+          <div class="plist">
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--tertiary) 20%,transparent);color:var(--tertiary)"><svg class="i l"><use href="#braces"/></svg></span><div><div class="nm">Code colours</div><div class="ds">Syntax colours for each language, fetched the first time you open one.</div><div class="by">nvim-treesitter</div></div><span class="sw2 on"></span></div>
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--tertiary) 20%,transparent);color:var(--tertiary)"><svg class="i l"><use href="#spark"/></svg></span><div><div class="nm">Completion and errors</div><div class="ds">Suggestions while typing, errors underlined, docs on hover. Installs each language's server on first use.</div><div class="by">blink.cmp · mason · lspconfig</div></div><span class="sw2 on"></span></div>
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--tertiary) 20%,transparent);color:var(--tertiary)"><svg class="i l"><use href="#branch"/></svg></span><div><div class="nm">Git changes</div><div class="ds">Added, changed and removed lines marked beside the code.</div><div class="by">gitsigns</div></div><span class="sw2 on"></span></div>
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--tertiary) 20%,transparent);color:var(--tertiary)"><svg class="i l"><use href="#key"/></svg></span><div><div class="nm">Key hints</div><div class="ds">After a key, a small list of what can follow.</div><div class="by">which-key</div></div><span class="sw2 on"></span></div>
+          </div>
+        </div>
+        <div class="group">
+          <div class="gh">more</div>
+          <div class="plist">
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--orange) 20%,transparent);color:var(--orange)"><svg class="i l"><use href="#globe"/></svg></span><div><div class="nm">Browser</div><div class="ds">Web pages in a tile, with ad blocking. The first page installs WebKitGTK if it's missing.</div><div class="by">Alt+Shift+M</div></div><span class="sw2 on"></span></div>
+            <div class="prow"><span class="ic" style="background:color-mix(in srgb,var(--orange) 20%,transparent);color:var(--orange)"><svg class="i l"><use href="#clock"/></svg></span><div><div class="nm">Stop what's idle</div><div class="ds">Pages and notebook kernels unused for 30 min stop, to save memory.</div><div class="by">lazy-load</div></div><span class="sw2 on"></span></div>
+          </div>
+        </div>
+      </div>
+      <div class="actions"><span class="hint">Space toggles · more plugins in Settings › plugins</span><span class="btn ghost">Back</span><span class="btn primary">Next: done</span></div>
+    </main>
+  </div>
+</section>
+
+<!-- 5 · Done -->
+<section class="screen" id="done">
+  <div class="win">
+    <slot-side></slot-side>
+    <main class="pane">
+      <div class="ph"><svg class="i"><use href="#gear"/></svg><span class="t">setup</span><slot-steps data-on="5"></slot-steps></div>
+      <div class="body">
+        <h1>You're set</h1>
+        <p class="sub">Open a folder to start working in it.</p>
+        <div class="sum">
+          <div class="k">Frame</div><div>vrex</div><div><span class="link">change</span></div>
+          <div class="k">Theme</div><div>kanagawa-dragon</div><div><span class="link">change</span></div>
+          <div class="k">Text size</div><div>Medium · 74 %</div><div><span class="link">change</span></div>
+          <div class="k">Layout</div><div>sidebar on the right</div><div><span class="link">change</span></div>
+          <div class="k">Keys</div><div>Vim keys</div><div><span class="link">change</span></div>
+          <div class="k">Plugins</div><div>all 6 on</div><div><span class="link">change</span></div>
+        </div>
+        <div style="display:flex; gap:12px; margin-top:28px"><span class="btn big primary"><svg class="i"><use href="#folder"/></svg>Open a folder</span><span class="btn big">Start empty</span></div>
+        <div class="later"><span>Later: <kbd>Alt+,</kbd> Settings</span><span><kbd>Alt+Shift+E</kbd> arrange the window</span><span><kbd>Alt+K</kbd> every key</span><span><kbd>F2</kbd> this setup again</span></div>
+      </div>
+      <div class="actions"><span class="hint"></span><span class="btn ghost">Back</span></div>
+    </main>
+  </div>
+</section>
+
+<!-- Edit mode, any time later (Alt+Shift+E, or Settings › layout) -->
+<section class="screen" id="edit">
+  <div class="win edit">
+    <aside class="side">
+      <div class="logo-row"><span class="logo">VVIM</span><span class="ibtn"><svg class="i"><use href="#search"/></svg></span><span class="ibtn"><svg class="i"><use href="#plus"/></svg></span></div>
+      <div class="gh">workspaces</div><div class="ws sel"><span class="n">1</span>notes</div>
+      <div class="gh">notes</div><div class="ws" style="gap:10px"><svg class="i"><use href="#folder"/></svg>data</div><div class="ws" style="gap:10px;padding-left:28px">notes.md</div>
+      <div class="foot"><span class="ibtn"><svg class="i"><use href="#palette"/></svg></span><span class="ibtn"><svg class="i"><use href="#gear"/></svg></span><span class="clock">09:41</span></div>
+    </aside>
+    <main class="pane" style="display:grid; grid-template-columns: 1fr 1fr; gap: var(--gap); background: transparent; outline: 0">
+      <div class="pane"><div class="ph"><span class="t">notes.md</span></div><div class="code-lines"><div><span class="n">1</span># Notes</div><div><span class="n">2</span></div><div><span class="n">3</span>- read chapter 6</div></div><div style="flex:1"></div><div class="pf"><span class="mode">NORMAL</span>notes.md</div></div>
+      <div class="pane"><div class="ph"><span class="t">terminal</span></div><div class="code-lines"><div>~/notes $ ls</div><div>notes.md  data/</div></div><div style="flex:1"></div><div class="pf"><span class="mode" style="background:var(--tertiary)">TERMINAL</span>~/notes</div></div>
+    </main>
+  </div>
+  <div class="ebar"><span style="font-weight:600">Arranging the window</span><span class="mut" style="font-size:12px">drag by the grip · the eye hides</span><span class="btn ghost"><svg class="i"><use href="#undo"/></svg>Reset</span><span class="btn primary">Done</span></div>
+  <div class="handle" style="left:24px; top:200px"><span class="g"><svg class="i"><use href="#grip"/></svg></span>Sidebar<span class="eye"><svg class="i"><use href="#eye"/></svg></span></div>
+  <div class="handle" style="left:700px; bottom:9px"><span class="eye" style="border:0;margin:0"><svg class="i"><use href="#eye"/></svg></span>Tile footers</div>
+  <div class="handle" style="left:700px; top:12px"><span class="eye" style="border:0;margin:0"><svg class="i"><use href="#eye"/></svg></span>Tile buttons</div>
+  <div class="handle off" style="left:124px; bottom:14px"><span class="eye" style="border:0;margin:0"><svg class="i"><use href="#eyeoff"/></svg></span>Clock</div>
+</section>
+
+<script>
+// One screen per ?s=<id>; the shared sidebar and the step row are stamped in.
+const id = new URLSearchParams(location.search).get("s") || "welcome";
+const screen = document.getElementById(id);
+screen.style.display = "block";
+screen.querySelectorAll("slot-side").forEach(s => s.replaceWith(document.getElementById("side").content.cloneNode(true)));
+screen.querySelectorAll("slot-steps").forEach(s => {
+  const on = +s.dataset.on;
+  const row = document.getElementById("steps").content.cloneNode(true);
+  row.querySelectorAll(".s").forEach(el => {
+    const i = +el.dataset.i;
+    el.classList.add(i < on ? "done" : i === on ? "on" : "todo");
+    if (i < on) el.querySelector("b").innerHTML = '<svg class="i" style="width:11px;height:11px"><use href="#check"/></svg>';
+  });
+  s.replaceWith(row);
+});
+</script>
+</body>
+</html>
