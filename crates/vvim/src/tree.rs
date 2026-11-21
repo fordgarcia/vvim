@@ -443,6 +443,9 @@ fn button_icon(cr: &Context, b: Button, r: Rect, ink: u32) {
 pub fn icon(cr: &Context, s: &Settings, path: &Path, dir: bool, open: bool, x: f64, cy: f64) {
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // vrex (design 003): folders and plain files are Codicons; the coloured file badges stay.
+    if crate::chrome::nerd_file_icon(cr, s, &ext, dir, open, vvim_core::tiles::Rect { x, y: cy - 8.0, w: 16.0, h: 16.0 }) {
+        return;
+    }
     let badged = matches!(ext.as_str(), "py" | "ipynb" | "csv" | "tsv" | "md" | "markdown" | "lua" | "pdf");
     if crate::chrome::vrex(s) && (dir || !badged) {
         let (name, colour) = if dir { (if open { "open" } else { "folder" }, "colors.icon_folder") } else { ("file", "colors.icon_file") };

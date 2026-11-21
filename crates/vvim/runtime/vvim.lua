@@ -930,7 +930,7 @@ function M.neovim_report()
 end
 
 --- A Neovim row changed on the settings page (`nvim:<option>`, `nvimkey:<mode> <lhs>`,
---- `nvimkey:n +` adds one from "mode keys does"); an empty keymap deletes one the page added.
+--- `nvimkey:add` adds one from "mode keys does"); an empty keymap deletes one the page added.
 function M.neovim_set(key, text)
   local bs = require("vvim-better-settings")
   local ok, err = true, nil
@@ -938,13 +938,8 @@ function M.neovim_set(key, text)
   local mode, lhs = key:match("^nvimkey:(%a) (.+)$")
   if name then
     ok, err = bs.set_text(name, text)
-  elseif lhs == "+" then
-    local m, l, r = text:match("^(%a)%s+(%S+)%s+(.+)$")
-    if m then
-      ok, err = bs.map(m, l, r)
-    else
-      ok, err = false, "type the mode, the keys and what they do: n <leader>w <cmd>w<cr>"
-    end
+  elseif key == "nvimkey:add" then
+    ok, err = bs.add_text(text)
   elseif mode and text == "" then
     bs.unmap(mode, lhs)
   elseif mode then

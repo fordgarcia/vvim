@@ -177,7 +177,9 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
             "maximize" => "window",
             other => other,
         };
-        icon(cr, shape, b, s.color("colors.bar_text"));
+        if !bar_codicon(cr, shape, b, 14.0, s.color("colors.bar_text")) {
+            icon(cr, shape, b, s.color("colors.bar_text"));
+        }
         hits.push((b, Hit::Window(name)));
     }
     if s.flag("topbar.tools") {
@@ -188,8 +190,16 @@ pub fn topbar(cr: &Context, s: &Settings, bar: &TopBar, w: f64) -> Vec<(Rect, Hi
         let ink = s.color("colors.on_fill");
         let palette = Rect { x: right + SLANT + 4.0, y: (h - button) / 2.0, w: button, h: button };
         let gear = Rect { x: palette.x + button, ..palette };
-        scaled(cr, k, centre(palette), || palette_icon(cr, palette, ink));
-        scaled(cr, k, centre(gear), || gear_icon(cr, gear, ink));
+        scaled(cr, k, centre(palette), || {
+            if !bar_codicon(cr, "palette", palette, 16.0, ink) {
+                palette_icon(cr, palette, ink);
+            }
+        });
+        scaled(cr, k, centre(gear), || {
+            if !bar_codicon(cr, "settings", gear, 16.0, ink) {
+                gear_icon(cr, gear, ink);
+            }
+        });
         hits.push((palette, Hit::Palette));
         hits.push((gear, Hit::Settings));
     }
@@ -314,6 +324,9 @@ pub fn scaled(cr: &Context, k: f64, at: (f64, f64), draw: impl FnOnce()) {
 }
 
 fn tree_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    if bar_codicon(cr, "section:tree", Rect { x, y: cy - 7.0, w: 14.0, h: 14.0 }, 14.0, ink) {
+        return;
+    }
     rgb(cr, ink);
     cr.rectangle(x, cy - 6.0, 6.0, 4.0);
     cr.rectangle(x + 8.0, cy - 2.0, 6.0, 4.0);
@@ -585,6 +598,9 @@ pub fn statusline(cr: &Context, s: &Settings, st: &Status, y: f64, w: f64, wave:
 }
 
 fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    if bar_codicon(cr, "branch", Rect { x, y: cy - 7.0, w: 12.0, h: 14.0 }, 13.0, ink) {
+        return;
+    }
     rgb(cr, ink);
     cr.set_line_width(1.6);
     cr.arc(x + 3.0, cy + 5.0, 2.0, 0.0, 2.0 * PI);
@@ -601,6 +617,9 @@ fn branch_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
 }
 
 fn folder_icon(cr: &Context, x: f64, cy: f64, ink: u32) {
+    if bar_codicon(cr, "folder", Rect { x, y: cy - 7.0, w: 12.0, h: 14.0 }, 13.0, ink) {
+        return;
+    }
     rgb(cr, ink);
     cr.move_to(x, cy - 5.0);
     cr.line_to(x + 5.0, cy - 5.0);
@@ -1243,6 +1262,7 @@ fn codicon_point(name: &str) -> Option<char> {
         "section:editor" => 0xEAE9,
         "section:layout" => 0xEB56,
         "section:tree" => 0xEB86,
+        "section:sidebar / tree" => 0xEB86,
         "section:keybinds" => 0xEA65,
         "section:plugins" => 0xEB2D,
         "section:share" => 0xEC25,
@@ -1269,6 +1289,91 @@ fn codicon_point(name: &str) -> Option<char> {
 
 thread_local! {
     static CODICONS: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+    static NERD_FAMILY: std::cell::OnceCell<Option<&'static str>> = const { std::cell::OnceCell::new() };
+    /// The Nerd Font every icon is drawn in (`icons` = nerd, with one installed); `None`: VVIM's own.
+    pub static NERD: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// An installed Nerd Font's family, looked up once (a full-width one before Mono and Propo).
+pub fn nerd_family() -> Option<&'static str> {
+    NERD_FAMILY.with(|f| {
+        *f.get_or_init(|| {
+            use pangocairo::prelude::{FontFamilyExt, FontMapExt};
+            let mut names: Vec<String> = pangocairo::FontMap::default().list_families().iter().map(|f| f.name().to_string()).filter(|n| n.contains("Nerd Font")).collect();
+            names.sort_by_key(|n| (n.contains("Mono") || n.contains("Propo"), n.clone()));
+            names.into_iter().next().map(|n| &*Box::leak(n.into_boxed_str()))
+        })
+    })
+}
+
+/// The `icons` setting: nerd uses an installed Nerd Font, else VVIM's own icons.
+pub fn set_icons(mode: &str) {
+    NERD.set(if mode == "nerd" { nerd_family() } else { None });
+}
+
+/// Nerd Font glyphs (Font Awesome and Material Design sets) for VVIM's main symbols.
+fn nerd_point(name: &str) -> Option<char> {
+    let point = match name {
+        "folder" => 0xF07B,
+        "open" => 0xF07C,
+        "file" => 0xF15B,
+        "settings" | "setup" | "section:general" => 0xF013,
+        "palette" | "section:theme editor" => 0xF03D8,
+        "branch" => 0xE725,
+        "section:tree" | "section:sidebar / tree" => 0xF0645,
+        "search" => 0xF002,
+        "add" => 0xF067,
+        "close" => 0xF00D,
+        "window" | "maximize" => 0xF05AF,
+        "minimize" => 0xF05B0,
+        "window_restore" => 0xF05B2,
+        "chevron_right" => 0xF054,
+        "chevron_down" => 0xF078,
+        _ => return None,
+    };
+    char::from_u32(point)
+}
+
+/// nvim-web-devicons' glyph and colour for a file type; `None` for the rest.
+pub fn devicon(ext: &str) -> Option<(char, u32)> {
+    let (point, colour) = match ext {
+        "py" | "pyi" => (0xE606, 0xFFBC03),
+        "ipynb" => (0xE80F, 0xF57D01),
+        "rs" => (0xE7A8, 0xDEA584),
+        "lua" => (0xE620, 0x51A0CF),
+        "md" | "markdown" => (0xE609, 0xDDDDDD),
+        "js" | "mjs" | "cjs" => (0xE74E, 0xCBCB41),
+        "ts" | "tsx" => (0xE628, 0x519ABA),
+        "json" => (0xE60B, 0xCBCB41),
+        "html" => (0xE736, 0xE44D26),
+        "css" => (0xE749, 0x42A5F5),
+        "c" | "h" => (0xE61E, 0x599EFF),
+        "cpp" | "cc" | "hpp" => (0xE61D, 0x519ABA),
+        "go" => (0xE627, 0x519ABA),
+        "java" => (0xE738, 0xCC3E44),
+        "sh" | "bash" | "zsh" => (0xF489, 0x89E051),
+        "toml" => (0xE6B2, 0x9C4221),
+        "yml" | "yaml" => (0xE6A8, 0x6D8086),
+        "vim" => (0xE62B, 0x019833),
+        "pdf" => (0xF1C1, 0xB30B00),
+        "csv" | "tsv" => (0xF1C3, 0x89E051),
+        "txt" => (0xF0219, 0x89E051),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico" => (0xF1C5, 0xA074C4),
+        _ => return None,
+    };
+    char::from_u32(point).map(|c| (c, colour))
+}
+
+/// A file tree icon in the Nerd Font, when the `icons` setting draws them: folders in the
+/// theme's folder colour, files in their devicon colour. `false`: VVIM's own icon draws.
+pub fn nerd_file_icon(cr: &Context, s: &Settings, ext: &str, dir: bool, open: bool, r: Rect) -> bool {
+    let Some(family) = NERD.get() else { return false };
+    let (ch, ink) = if dir {
+        (if open { '\u{F07C}' } else { '\u{F07B}' }, s.color("colors.icon_folder"))
+    } else {
+        devicon(ext).unwrap_or(('\u{F15B}', s.color("colors.icon_file")))
+    };
+    glyph(cr, family, ch, r, r.h, ink)
 }
 
 /// Whether the `codicon` font is installed (the package puts it in /usr/share/fonts).
@@ -1283,11 +1388,28 @@ fn codicons() -> bool {
 
 /// Draws the Codicon `name` centred in `r`, `px` tall. False when the font or the icon is missing,
 /// so the caller draws its own (a build run from the source tree has no font installed).
-/// The default rice keeps design 004's drawn icons.
+/// vrex only; the default rice's bars draw theirs with `bar_codicon`, its popups keep drawn ones.
 pub fn codicon(cr: &Context, name: &str, r: Rect, px: f64, ink: u32) -> bool {
-    let Some(ch) = codicon_point(name).filter(|_| VREX.get() && codicons()) else { return false };
+    if NERD.get().is_some() {
+        return bar_codicon(cr, name, r, px, ink);
+    }
+    VREX.get() && bar_codicon(cr, name, r, px, ink)
+}
+
+/// A Codicon in either rice: the default rice's bars draw the same set as vrex (user,
+/// 2026-11-21: one icon family). `false` without the font: the caller draws its own lines.
+fn bar_codicon(cr: &Context, name: &str, r: Rect, px: f64, ink: u32) -> bool {
+    if let Some(family) = NERD.get() {
+        // Nerd Fonts carry the Codicons at their own points: every name has a glyph.
+        return nerd_point(name).or_else(|| codicon_point(name)).is_some_and(|ch| glyph(cr, family, ch, r, px, ink));
+    }
+    codicon_point(name).filter(|_| codicons()).is_some_and(|ch| glyph(cr, "codicon", ch, r, px, ink))
+}
+
+/// Draws `ch` from font `family`, `px` tall, centred on its ink in `r`.
+fn glyph(cr: &Context, family: &str, ch: char, r: Rect, px: f64, ink: u32) -> bool {
     let layout = pangocairo::functions::create_layout(cr);
-    let mut font = pango::FontDescription::from_string("codicon");
+    let mut font = pango::FontDescription::from_string(family);
     font.set_absolute_size(px * f64::from(pango::SCALE));
     layout.set_font_description(Some(&font));
     layout.set_text(&ch.to_string());
@@ -1626,6 +1748,18 @@ pub fn scrollbar_colors(s: &Settings) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_follow_the_setting_and_file_types_get_devicons() {
+        set_icons("vvim");
+        assert_eq!(NERD.get(), None, "vvim: VVIM's own icons");
+        set_icons("nerd");
+        assert_eq!(NERD.get(), nerd_family(), "nerd: the installed Nerd Font, or none");
+        assert_eq!(devicon("py").map(|(c, _)| c), Some('\u{E606}'));
+        assert!(devicon("rs").is_some() && devicon("weird").is_none());
+        assert!(nerd_point("folder").is_some() && nerd_point("pop_out").is_none(), "others fall back to the Codicon points");
+        set_icons("vvim");
+    }
 
     #[test]
     fn visualizer_cells_mirror_from_the_middle() {

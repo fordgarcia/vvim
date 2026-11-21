@@ -5,7 +5,7 @@
 **versatile vim: real Neovim in a tiling, riceable window**
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-6B9E63)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.0--alpha.77-B9A05E)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0--alpha.80-B9A05E)](CHANGELOG.md)
 [![Neovim](https://img.shields.io/badge/Neovim-%E2%89%A5%200.10-4C827D?logo=neovim&logoColor=white)](https://neovim.io)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20GTK%204-B06482)](#installation)
 
@@ -325,4 +325,7 @@ what changed in the [changelog](CHANGELOG.md).
 
 [GPL-3.0-or-later](LICENSE).
 
-The vrex rice's icons are [Codicons](https://github.com/microsoft/vscode-codicons) by Microsoft, under [CC BY 4.0](crates/vvim/data/codicon.LICENSE); the packages install the font to `/usr/share/fonts`.
+VVIM's own icons are [Codicons](https://github.com/microsoft/vscode-codicons) by Microsoft, under [CC BY 4.0](crates/vvim/data/codicon.LICENSE); the packages install the font to `/usr/share/fonts`.
+With a Nerd Font installed, VVIM draws its icons and the file tree's file-type icons from it instead (Settings › appearance › icons); the file-type glyphs and colours follow [nvim-web-devicons](https://github.com/nvim-tree/nvim-web-devicons).
+
+The base46 themes are [NvChad's base46](https://github.com/NvChad/base46) palettes, under the [MIT licence](crates/vvim/themes/base46.LICENSE); each credits its original theme in `crates/vvim/themes/base46.txt`.

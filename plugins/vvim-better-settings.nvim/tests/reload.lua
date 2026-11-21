@@ -6,4 +6,4 @@ assert(vim.fn.maparg("<F2>", "n") == "\\w" and vim.fn.maparg("<leader>w", "n") ~
 local ours = 0; for _, k in ipairs(d.keymaps()) do if k.ours then ours = ours + 1 end end
 assert(ours == 2, ours)
 print("reload ok")
-end) if not ok then print(err) end vim.cmd("qa!")
+print("PASS") end) if not ok then print(err) end vim.cmd("qa!")

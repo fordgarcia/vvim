@@ -4,11 +4,22 @@
 //! into the roles design 004 gives its colours. The roles colour both VVIM's chrome
 //! (`chrome_colours`) and Neovim (`runtime/theme.lua`). `bbs` is design 004 itself.
 //! Users add themes as `~/.config/vvim/themes/<name>.txt`; Omarchy's installed themes
-//! come in as `omarchy/<name>` from their `colors.toml`.
+//! come in as `omarchy/<name>` from their `colors.toml`. NvChad's base46 themes are
+//! bundled in one file (`themes/base46.txt`, MIT), one `== name ==` block each.
 
 use crate::settings::rgb;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+const BASE46: &str = include_str!("../themes/base46.txt");
+
+/// base46's themes: (name, its palette lines).
+fn base46() -> impl Iterator<Item = (&'static str, &'static str)> {
+    BASE46.split("\n== ").skip(1).filter_map(|block| {
+        let (head, body) = block.split_once('\n')?;
+        Some((head.trim_end_matches(" ==").trim(), body))
+    })
+}
 
 const BUILT_IN: &[(&str, &str)] = &[
     ("base16-ocean", include_str!("../themes/base16-ocean.txt")),
@@ -53,9 +64,21 @@ fn bbs() -> Roles {
         ("hit_fg", 0xe8ec9a),
         ("shadow", 0x1f2e1f),
         ("window", 0x0b0d0b),
+        // Design 004 gives NORMAL, focus and the wordmark moss, INSERT sand.
+        ("accent", 0x6B9E63),
+        ("insert", 0xB9A05E),
     ]
     .into_iter()
     .collect()
+}
+
+/// HSL saturation, 0–1.
+fn saturation(c: u32) -> f64 {
+    let ch = |s: u32| ((c >> s) & 0xff) as f64 / 255.0;
+    let (r, g, b) = (ch(16), ch(8), ch(0));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    if max == min { 0.0 } else { (max - min) / (1.0 - (2.0 * l - 1.0).abs()) }
 }
 
 /// Design 002 §2 ("Rex"): bbs's palette with the editor on the cards' `bg-pane` and the
@@ -109,7 +132,8 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
                 ("fg", fg),
                 ("fg2", get("grey2")?),
                 ("muted", get("grey1")?),
-                ("sage", get("aqua")?),
+                // Everforest's aqua is a second green: titles and tags take its blue-green instead.
+                ("sage", get("blue")?),
                 ("moss", get("green")?),
                 ("teal", get("blue")?),
                 ("rose", get("purple")?),
@@ -125,6 +149,8 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
                 ("hit_fg", fg),
                 ("shadow", mix(get("green")?, bg, 0.75)),
                 ("window", if dark { get("bg_dim")? } else { mix(bg, fg, 0.05) }),
+                ("accent", get("blue")?),
+                ("insert", get("green")?),
             ]
             .into_iter()
             .collect(),
@@ -135,7 +161,19 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
     let black = get("black").unwrap_or(bg);
     // The darkest of the background and ANSI black, for bars and text on fills.
     let deep = if luminance(black) < luminance(bg) { black } else { mix(bg, 0x000000, 0.35) };
-    let (green, yellow, red) = (get("green")?, get("yellow")?, get("red")?);
+    // Muted palettes (kanagawa-dragon) keep their life in the bright half: a hue near grey
+    // takes its bright twin when that one has colour.
+    let hue = |name: &str| {
+        let normal = get(name)?;
+        Some(match get(&format!("bright_{name}")) {
+            Some(bright) if saturation(normal) < 0.25 && saturation(bright) > saturation(normal) => bright,
+            _ => normal,
+        })
+    };
+    let (green, yellow, red) = (hue("green")?, hue("yellow")?, hue("red")?);
+    let (cyan, magenta) = (hue("cyan")?, hue("magenta")?);
+    // The theme's own accent (Omarchy's colors.toml names one), else its blue.
+    let accent = get("accent").or_else(|| hue("blue")).unwrap_or(cyan);
     // Light themes: bars a shade under the background, text on fills in the foreground.
     let light = luminance(bg) > 0.5;
     let (deep, bar) = if light { (fg, mix(bg, fg, 0.08)) } else { (deep, deep) };
@@ -151,22 +189,24 @@ fn roles(p: &BTreeMap<String, u32>) -> Option<Roles> {
             ("fg", fg),
             ("fg2", mix(fg, bg, 0.25)),
             ("muted", get("bright_black").filter(|c| (luminance(*c) - luminance(bg)).abs() > 0.2).unwrap_or(mix(fg, bg, 0.45))),
-            ("sage", green),
+            ("sage", cyan),
             ("moss", green),
-            ("teal", get("cyan")?),
-            ("rose", get("magenta")?),
+            ("teal", cyan),
+            ("rose", magenta),
             ("olive", get("orange").or(get("bright_yellow")).unwrap_or(yellow)),
             ("sand", yellow),
             ("red", red),
             ("black", deep),
             ("bar", bar),
-            ("rose_text", get("magenta")?),
-            ("teal_text", get("cyan")?),
+            ("rose_text", magenta),
+            ("teal_text", cyan),
             ("red_text", red),
             ("hit_bg", mix(bg, yellow, 0.25)),
             ("hit_fg", fg),
             ("shadow", mix(green, bg, 0.75)),
             ("window", if light { mix(bg, fg, 0.05) } else { mix(bg, deep, 0.3) }),
+            ("accent", accent),
+            ("insert", green),
         ]
         .into_iter()
         .collect(),
@@ -180,7 +220,7 @@ pub fn load(name: &str, themes_dir: &Path) -> Result<Roles, String> {
         "rex" => return Ok(rex()),
         _ => {}
     }
-    let text = match BUILT_IN.iter().find(|(n, _)| *n == name) {
+    let text = match BUILT_IN.iter().copied().chain(base46()).find(|(n, _)| *n == name) {
         Some((_, text)) => text.to_string(),
         None if name.starts_with("omarchy/") => omarchy_file(name, "colors.toml").and_then(|p| std::fs::read_to_string(p).ok()).ok_or_else(|| format!("theme {name}: Omarchy has no such theme"))?,
         None => std::fs::read_to_string(themes_dir.join(format!("{name}.txt"))).map_err(|_| format!("theme {name}: no such theme (built in: bbs, {})", names().join(", ")))?,
@@ -222,11 +262,11 @@ fn omarchy_dirs() -> Vec<PathBuf> {
 
 /// A theme's colours for its strip in the themes tray, top to bottom.
 pub fn strip(r: &Roles) -> [u32; 5] {
-    [r["sand"], r["rose"], r["teal"], r["moss"], r["bg"]]
+    [r["sand"], r["rose"], r["teal"], r["accent"], r["bg"]]
 }
 
 pub fn names() -> Vec<&'static str> {
-    BUILT_IN.iter().map(|(n, _)| *n).collect()
+    BUILT_IN.iter().copied().chain(base46()).map(|(n, _)| n).collect()
 }
 
 /// VVIM's colour settings a theme sets (design 004's assignment of roles to parts).
@@ -240,17 +280,17 @@ pub fn chrome_colours(r: &Roles) -> Vec<(&'static str, u32)> {
         ("colors.bar", "bar"),
         ("colors.bar_text", "fg2"),
         ("colors.on_fill", "black"),
-        ("colors.focus", "moss"),
+        ("colors.focus", "accent"),
         ("colors.modified", "sand"),
-        ("colors.mode_normal", "moss"),
-        ("colors.mode_insert", "sand"),
+        ("colors.mode_normal", "accent"),
+        ("colors.mode_insert", "insert"),
         ("colors.mode_visual", "rose"),
         ("colors.mode_command", "olive"),
         ("colors.mode_terminal", "teal_text"),
         ("colors.position", "teal"),
-        ("colors.wordmark", "moss"),
+        ("colors.wordmark", "accent"),
         ("colors.workspace", "fg"),
-        ("colors.workspace_active", "moss"),
+        ("colors.workspace_active", "accent"),
         ("colors.add", "sand"),
         ("colors.tools", "rose"),
         ("colors.clock", "fg"),
@@ -260,7 +300,7 @@ pub fn chrome_colours(r: &Roles) -> Vec<(&'static str, u32)> {
         ("colors.error", "red_text"),
         ("colors.warning", "sand"),
         ("colors.added", "moss"),
-        ("colors.welcome_art", "moss"),
+        ("colors.welcome_art", "accent"),
         ("colors.welcome_text", "sage"),
         ("colors.stripe_5", "sage"),
         ("colors.select", "select"),
@@ -294,6 +334,39 @@ pub fn chrome_colours(r: &Roles) -> Vec<(&'static str, u32)> {
 mod tests {
     use super::*;
     use crate::settings::{DEFS, Settings};
+
+    /// Hue families (red, orange, yellow, green, cyan, blue, purple; greys apart) of `c`.
+    fn family(c: u32) -> &'static str {
+        // Muted themes (kanagawa-dragon) tint at 15–20 %: still their hue, not grey.
+        if saturation(c) < 0.12 {
+            return "grey";
+        }
+        let ch = |s: u32| ((c >> s) & 0xff) as f64;
+        let (r, g, b) = (ch(16), ch(8), ch(0));
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let h = if max == r { 60.0 * ((g - b) / (max - min)).rem_euclid(6.0) } else if max == g { 60.0 * ((b - r) / (max - min) + 2.0) } else { 60.0 * ((r - g) / (max - min) + 4.0) };
+        ["red", "orange", "yellow", "green", "cyan", "blue", "purple", "red"][[12.0, 45.0, 70.0, 160.0, 200.0, 260.0, 340.0, 361.0].iter().position(|l| h < *l).unwrap_or(7)]
+    }
+
+    #[test]
+    fn every_theme_spreads_its_hues_over_the_parts() {
+        let accents = ["colors.focus", "colors.mode_insert", "colors.mode_visual", "colors.mode_command", "colors.mode_terminal", "colors.added", "colors.error", "colors.keys_tag"];
+        for name in names() {
+            let roles = load(name, Path::new("")).unwrap();
+            let colours = chrome_colours(&roles);
+            let mut families: Vec<&str> = accents.iter().map(|k| family(colours.iter().find(|(c, _)| c == k).unwrap().1)).filter(|f| *f != "grey").collect();
+            families.sort();
+            families.dedup();
+            // base46 keeps its authors' palettes; a few (poimandres, falcon…) have only three hues.
+            let least = if BUILT_IN.iter().any(|(n, _)| *n == name) { 4 } else { 3 };
+            assert!(families.len() >= least, "{name}: the modes and marks are only {families:?}");
+            let greens = colours.iter().filter(|(_, c)| family(*c) == "green").count();
+            // Some base46 palettes make their cyan a green (gruvbox-material's aqua): theirs to keep.
+            assert!(least == 3 || greens <= 8, "{name}: {greens} parts are green");
+        }
+        let ethereal = roles(&parse("background = \"#060B1E\"\nforeground = \"#ffcead\"\naccent = \"#7d82d9\"\nred = \"#ED5B5A\"\nyellow = \"#E9BB4F\"\ngreen = \"#92a593\"\ncyan = \"#a3bfd1\"\nmagenta = \"#c89dc1\"\n")).unwrap();
+        assert_eq!(ethereal["accent"], 0x7d82d9, "Omarchy's own accent leads");
+    }
 
     #[test]
     fn every_built_in_theme_has_every_role() {

@@ -1124,6 +1124,7 @@ impl App {
         let corners = settings::CORNERS.iter().copied().find(|c| *c == new.text("rice.corners")).unwrap_or("rice");
         chrome::CORNERS.set(corners);
         chrome::VREX.set(chrome::vrex(&new));
+        chrome::set_icons(new.text("icons"));
         if !new.flag("plugins.browser") {
             self.browser.hide();
             self.browser.unload();
@@ -1386,13 +1387,13 @@ impl App {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
         let list = |i: usize| data.get(i).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         let mut rows = Vec::new();
-        for o in list(0).iter().filter_map(Value::as_array) {
+        for o in list(0).iter().filter_map(Value::as_array).filter(|o| !settings::VVIM_OWNS.contains(&text(o.first()).as_str())) {
             let choices: Vec<String> = o.get(4).and_then(Value::as_array).map(|c| c.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
             let d = settings::neovim_def(&text(o.first()), &text(o.get(1)), &text(o.get(2)), &text(o.get(3)), &choices, &text(o.get(6)));
             self.settings.set_neovim(d, &text(o.get(5)));
             rows.push(d);
         }
-        let add = settings::neovim_key_def("n", "+", "");
+        let add = settings::neovim_add_def();
         self.settings.set_neovim(add, "");
         rows.push(add);
         for k in list(1).iter().filter_map(Value::as_array) {

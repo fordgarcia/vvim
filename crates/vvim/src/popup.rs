@@ -94,6 +94,8 @@ pub struct Dropdown {
     top: usize,
     /// Fonts: each name drawn in its own family.
     fonts: bool,
+    /// The theme row: each theme's colours, drawn as swatches after its name (NvChad's picker).
+    swatches: Vec<(String, [u32; 5])>,
 }
 
 impl Dropdown {
@@ -567,6 +569,72 @@ pub(crate) fn caps(cr: &Context, s: &Settings, layout: &pango::Layout, t: &str, 
 
 /// Design 003: the label column on the settings page; controls start right after it.
 const SETTINGS_LABEL_W: f64 = 200.0;
+/// A settings search as typed, made plain: lower case, and Vim's `:set ` dropped, so
+/// ":set number" finds the option `number`.
+fn search_words(query: &str) -> String {
+    let q = query.trim().to_lowercase();
+    let q = q.strip_prefix(':').unwrap_or(&q).trim_start();
+    q.strip_prefix("set ").unwrap_or(q).trim().to_string()
+}
+
+/// How well setting `d` matches search `q` (lower is better; `None`: no match): its name
+/// exactly (a plural typed, "numbers", counts), then a name starting with it, a name holding it,
+/// and last its help, so the option itself never hides under rows that only mention it.
+fn search_rank(d: &crate::settings::Def, q: &str) -> Option<u8> {
+    if q.is_empty() {
+        return Some(0);
+    }
+    let names = [d.label.to_lowercase(), d.key.rsplit([':', '.']).next().unwrap_or(d.key).to_lowercase()];
+    let single = q.strip_suffix('s').filter(|s| !s.is_empty());
+    if names.iter().any(|n| n == q || Some(n.as_str()) == single) {
+        Some(0)
+    } else if names.iter().any(|n| n.starts_with(q)) {
+        Some(1)
+    } else if names.iter().any(|n| n.contains(q)) || d.key.to_lowercase().contains(q) {
+        Some(2)
+    } else {
+        // Its section's name too: "sidebar" finds the rows of sidebar / tree.
+        (d.help.to_lowercase().contains(q) || crate::settings::section(d.key).contains(q)).then_some(3)
+    }
+}
+
+/// The groups on a page that get a heading (user, 2026-11-21): two rows or more that no
+/// setting holds together. A group whose first row is the parent of all the others already
+/// reads as one (its switch heads it), and a single row is its own heading.
+fn headed_groups(rows: &[&'static crate::settings::Def]) -> std::collections::HashSet<&'static str> {
+    let mut members: Vec<(&'static str, Vec<&'static crate::settings::Def>)> = Vec::new();
+    for d in rows {
+        let g = crate::settings::group(d.key).0;
+        if g.is_empty() {
+            continue;
+        }
+        match members.iter_mut().find(|(name, _)| *name == g) {
+            Some((_, list)) => list.push(d),
+            None => members.push((g, vec![d])),
+        }
+    }
+    members
+        .into_iter()
+        .filter(|(_, list)| list.len() > 1 && !list[1..].iter().all(|d| crate::settings::group(d.key).1 == Some(list[0].key)))
+        .map(|(g, _)| g)
+        .collect()
+}
+
+/// A colour as NvChad shows one: a rounded box of it, edged in the box colour so a colour
+/// near the background still shows.
+fn swatch(cr: &Context, s: &Settings, colour: u32, r: Rect) {
+    let radius = r.h * 0.28;
+    rgb(cr, colour);
+    crate::chrome::rounded(cr, r, radius);
+    let _ = cr.fill();
+    rgb(cr, s.color("colors.box"));
+    cr.set_line_width(1.0);
+    crate::chrome::rounded(cr, Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 }, radius);
+    let _ = cr.stroke();
+}
+
+/// The default rice's group label above a group's first row.
+const HEAD_006: f64 = 34.0;
 
 /// Design 003: a choice with 2–5 options shows them all (a segmented control).
 fn segmented(options: &[&str]) -> bool {
@@ -609,13 +677,14 @@ struct Place003 {
 
 /// The rows' places, in order. While searching, rows keep no headings.
 fn places003(s: &Settings, layout: &pango::Layout, rows: &[&'static crate::settings::Def], headings: bool) -> Vec<Place003> {
+    let headed = headed_groups(rows);
     let small = crate::chrome::frame(s, s.ui_px("popup.font_size") - 1.5, false);
     let mut group = "";
     rows.iter()
         .enumerate()
         .map(|(n, d)| {
             let (g, parent) = crate::settings::group(d.key);
-            let head = (headings && g != group && !g.is_empty()).then_some(g);
+            let head = (headings && g != group && headed.contains(g)).then_some(g);
             group = g;
             let head_h = match head {
                 Some(_) if n == 0 => 40.0,
@@ -2370,8 +2439,8 @@ impl SettingsPage {
 
     /// The rows shown: the section's settings, or every match of the search.
     pub fn rows(&self) -> Vec<&'static crate::settings::Def> {
-        let q = self.query.to_lowercase();
-        let found = |d: &&crate::settings::Def| [d.key, d.label, d.help].iter().any(|t| t.to_lowercase().contains(&q));
+        let q = search_words(&self.query);
+        let found = |d: &&crate::settings::Def| search_rank(d, &q).is_some();
         let here = self.sections()[self.section];
         if self.plugin_box() && !self.plugin_query.trim().is_empty() {
             let pq = self.plugin_query.trim().to_lowercase();
@@ -2402,6 +2471,8 @@ impl SettingsPage {
             let mut order: Vec<usize> = (0..rows.len()).collect();
             order.sort_by_key(|&i| keys[i]);
             rows = order.into_iter().map(|i| rows[i]).collect();
+        } else if !q.is_empty() {
+            rows.sort_by_key(|d| search_rank(d, &q));
         }
         rows
     }
@@ -2586,7 +2657,8 @@ impl SettingsPage {
                 }
             }
         }
-        let mut drop = Dropdown { key: d.key, options, multi, free, query, selected: 0, top: 0, fonts };
+        let swatches = if d.key == "theme" { self.themes.iter().cloned().zip(self.strips.iter().copied()).collect() } else { Vec::new() };
+        let mut drop = Dropdown { key: d.key, options, multi, free, query, selected: 0, top: 0, fonts, swatches };
         drop.selected = drop.shown().iter().position(|(o, _)| *o == Opt::Value(current.clone())).unwrap_or(0);
         Some(drop)
     }
@@ -3047,7 +3119,7 @@ impl SettingsPage {
             SettingsHit::PluginSearch => Outcome::Keep,
             SettingsHit::Sections => {
                 let options = self.sections().iter().map(|name| (Opt::Value(name.to_string()), name.to_string())).collect();
-                self.drop = Some(Dropdown { key: SECTION_PICK, options, multi: false, free: false, query: String::new(), selected: self.section, top: 0, fonts: false });
+                self.drop = Some(Dropdown { key: SECTION_PICK, options, multi: false, free: false, query: String::new(), selected: self.section, top: 0, fonts: false, swatches: Vec::new() });
                 Outcome::Keep
             }
             SettingsHit::Section(i) => {
@@ -3072,7 +3144,7 @@ impl SettingsPage {
             }
             SettingsHit::Chip(_) => {
                 let options = std::iter::once("All categories").chain(self.categories()).map(|c| (Opt::Value(c.to_string()), c.to_string())).collect();
-                self.drop = Some(Dropdown { key: CATEGORY_PICK, options, multi: false, free: false, query: String::new(), selected: self.chip, top: 0, fonts: false });
+                self.drop = Some(Dropdown { key: CATEGORY_PICK, options, multi: false, free: false, query: String::new(), selected: self.chip, top: 0, fonts: false, swatches: Vec::new() });
                 Outcome::Keep
             }
             SettingsHit::Card(i) => {
@@ -3348,22 +3420,36 @@ impl SettingsPage {
         // the help under the label, and rows as tall as they need.
         let grouped = d003 && right.w >= 380.0 + SETTINGS_LABEL_W;
         let places = if grouped { places003(s, &layout, &rows, self.query.is_empty()) } else { Vec::new() };
-        let fit = if grouped {
+        // The default rice: a named group's label above its first row (user, 2026-11-21: groups
+        // show as headings, not only indents); a search lists rows without them.
+        let headed = if m006 && self.query.is_empty() { headed_groups(&rows) } else { Default::default() };
+        let heads006: Vec<f64> = if m006 && self.query.is_empty() {
+            (0..rows.len()).map(|i| {
+                let g = crate::settings::group(rows[i].key).0;
+                if headed.contains(g) && (i == 0 || crate::settings::group(rows[i - 1].key).0 != g) { HEAD_006 } else { 0.0 }
+            }).collect()
+        } else {
+            vec![0.0; rows.len()]
+        };
+        let heights: Vec<f64> = if grouped { places.iter().map(|p| p.h).collect() } else { heads006.iter().map(|h| row_h + h).collect() };
+        // The rows can shrink under the selection (Neovim reports one keymap fewer after a delete).
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        let fit = if grouped || m006 {
             let avail = right.h - 24.0;
             if self.selected < self.top {
                 self.top = self.selected;
             }
             // The selected row scrolls up enough to show whole.
-            while self.top < self.selected && places[self.top..=self.selected].iter().map(|p| p.h).sum::<f64>() > avail {
+            while self.top < self.selected && heights[self.top..=self.selected].iter().sum::<f64>() > avail {
                 self.top += 1;
             }
             let mut sum = 0.0;
             // Rows that start inside the page; the last one may be cut by the clip.
-            places[self.top..]
+            heights[self.top.min(heights.len())..]
                 .iter()
-                .take_while(|p| {
+                .take_while(|h| {
                     let starts = sum;
-                    sum += p.h;
+                    sum += **h;
                     starts < avail
                 })
                 .count()
@@ -3385,7 +3471,7 @@ impl SettingsPage {
         let mut anchor = None;
         self.segments.clear();
         self.shapes.clear();
-        let mut next_y = right.y + 14.0;
+        let mut next_y = right.y + if m006 { 10.0 } else { 14.0 };
         for (i, d) in rows.iter().enumerate().skip(self.top).take(fit) {
             let below = if i > self.selected { self.open } else { 0.0 };
             let place = places.get(i);
@@ -3398,14 +3484,25 @@ impl SettingsPage {
                     next_y += p.h;
                     r
                 }
-                None if m006 => Rect { x: right.x + 1.0, y: right.y + 10.0 + (i - self.top) as f64 * row_h + below, w: right.w - 2.0, h: row_h },
+                None if m006 => {
+                    let head = heads006[i];
+                    if head > 0.0 {
+                        let g = crate::settings::group(d.key).0;
+                        clipped(cr, &layout, &bold, g, s.color("colors.box_title"), right.x + 20.0, (next_y + below + head - 30.0, 22.0), right.w - 40.0);
+                    }
+                    let r = Rect { x: right.x + 1.0, y: next_y + below + head, w: right.w - 2.0, h: row_h };
+                    next_y += row_h + head;
+                    r
+                }
                 None => Rect { x: right.x + 8.0, y: right.y + 14.0 + (i - self.top) as f64 * row_h + below, w: right.w - 16.0, h: row_h },
             };
             // Design 006: a row that only matters under the row above it sits indented under it.
             // Only under its parent's own run of rows: a parent further up (the theme above "follow Omarchy") doesn't nest it.
             let nested = m006
                 && crate::settings::group(d.key).1.is_some_and(|parent| rows[..i].iter().rev().take_while(|r| r.key == parent || crate::settings::group(r.key).1 == Some(parent)).any(|r| r.key == parent));
-            let indent = if place.is_some_and(|p| p.indent) { INDENT_003 } else if nested { 20.0 } else { 0.0 };
+            // The default rice: rows under a heading sit one step in, their dependents two.
+            let under_head = if headed.contains(crate::settings::group(d.key).0) { 20.0 } else { 0.0 };
+            let indent = if place.is_some_and(|p| p.indent) { INDENT_003 } else if nested { 20.0 + under_head } else { under_head };
             // Targets inside the row (theme cards, "all themes"): listed after the row, so they win a click.
             let mut inner = Vec::new();
             let locked = Self::locked(s, d);
@@ -3779,6 +3876,15 @@ impl SettingsPage {
                         Rect { y: band.0, h: band.1, ..c }
                         }
                     }
+                    // NvChad's look: a rounded swatch, then the hex.
+                    Kind::Color if m006 => {
+                        let hex = Self::current(s, d);
+                        let w = 28.0 + width(&layout, &f, &hex);
+                        let x = start(w);
+                        swatch(cr, s, s.color(d.key), Rect { x, y: band.0 + (band.1 - 18.0) / 2.0, w: 18.0, h: 18.0 });
+                        text(cr, &layout, &f, &hex, s.color("colors.fg"), x + 28.0, band);
+                        Rect { x, y: band.0, w, h: band.1 }
+                    }
                     Kind::Color => {
                         let c = pill(cr, &format!("[ {} ]", Self::current(s, d)), s.color("colors.select"), s.color("colors.fg"));
                         rgb(cr, s.color(d.key));
@@ -3912,7 +4018,18 @@ impl Dropdown {
                 Opt::Browse(_) => &bold,
                 _ => &f,
             };
-            let lw = clipped(cr, &layout, lf, label, if chosen { accent } else { s.color("colors.fg") }, x, band, rr.w - (x - rr.x) - 12.0);
+            // A theme's four colours, right-aligned: `name        ■ ■ ■ ■`.
+            let strip = match opt {
+                Opt::Value(v) => self.swatches.iter().find(|(n, _)| n == v).map(|(_, c)| *c),
+                Opt::Browse(_) => None,
+            };
+            let room = if strip.is_some() { 4.0 * 18.0 + 8.0 } else { 0.0 };
+            if let Some(colours) = strip {
+                for (k, c) in colours[..4].iter().enumerate() {
+                    swatch(cr, s, *c, Rect { x: rr.x + rr.w - 12.0 - room + 8.0 + k as f64 * 18.0, y: rr.y + (rr.h - 14.0) / 2.0, w: 14.0, h: 14.0 });
+                }
+            }
+            let lw = clipped(cr, &layout, lf, label, if chosen { accent } else { s.color("colors.fg") }, x, band, rr.w - (x - rr.x) - 12.0 - room);
             if let Opt::Value(v) = opt
                 && !label.contains(v.as_str())
             {
@@ -5587,6 +5704,51 @@ mod tests {
     }
 
     #[test]
+    fn a_list_that_shrinks_under_the_selection_still_draws() {
+        let mut s = crate::settings::Settings::default();
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        p.neovim = vec![crate::settings::neovim_add_def(), crate::settings::neovim_key_def("n", "<leader>w", "save")];
+        for d in &p.neovim {
+            s.set_neovim(d, "");
+        }
+        p.section = crate::settings::SECTIONS.iter().position(|n| *n == "nvim keymaps").unwrap();
+        p.selected = 9;
+        let img = gtk4::cairo::ImageSurface::create(gtk4::cairo::Format::ARgb32, 1200, 800).unwrap();
+        let cr = Context::new(&img).unwrap();
+        let r = Rect { x: 0.0, y: 0.0, w: 1200.0, h: 800.0 };
+        p.draw(&cr, &s, r, r);
+        assert_eq!(p.selected, 1, "the selection moves onto the last row");
+    }
+
+    #[test]
+    fn only_groups_no_setting_holds_get_a_heading() {
+        let def = |k: &str| crate::settings::DEFS.iter().find(|d| d.key == k).unwrap();
+        let rows: Vec<&'static crate::settings::Def> = ["tree.open", "tree.width", "tree.side", "tree.font_size", "tree.icon_size", "zen", "theme", "theme.omarchy", "window.opaque"].iter().map(|k| def(k)).collect();
+        let headed = headed_groups(&rows);
+        assert!(!headed.contains("sidebar"), "the sidebar switch holds its rows");
+        assert!(headed.contains("tree sizes"), "sizes have no switch over them");
+        assert!(!headed.contains("zen"), "one row is its own heading");
+        assert!(headed.contains("colour"), "two switches side by side need a heading");
+    }
+
+    #[test]
+    fn a_search_puts_the_named_setting_first() {
+        let mut p = SettingsPage::new(Vec::new(), Vec::new());
+        p.neovim = vec![
+            crate::settings::neovim_def("scroll", "displaying text", "Number of lines to scroll", "number", &[], "0"),
+            crate::settings::neovim_def("number", "displaying text", "print the line number in front of each line", "boolean", &[], "false"),
+        ];
+        for typed in ["number", ":set number", "numbers", "NUMBER"] {
+            p.query = typed.into();
+            assert_eq!(p.rows().first().map(|d| d.key), Some("nvim:number"), "{typed}");
+        }
+        p.query = "sidebar".into();
+        assert!(p.rows().iter().any(|d| d.key == "tree.row_height"), "a section's name finds its rows");
+        p.query = "numb".into();
+        assert_eq!(p.rows().first().map(|d| d.key), Some("nvim:number"), "a name starting with it beats help mentioning it");
+    }
+
+    #[test]
     fn settings_page_steps_toggles_and_cycles() {
         use crate::settings::{Settings, Val, SECTIONS};
         let s = Settings::default();
@@ -5718,7 +5880,7 @@ mod tests {
     fn dropdown_offers_typed_text_and_ticks_lists() {
         let s = Settings::default();
         let value = |v: &str| (Opt::Value(v.into()), v.to_string());
-        let mut drop = Dropdown { key: "plugins.off", options: vec![value("blink.cmp"), value("gitsigns.nvim")], multi: true, free: true, query: "git".into(), selected: 0, top: 0, fonts: false };
+        let mut drop = Dropdown { key: "plugins.off", options: vec![value("blink.cmp"), value("gitsigns.nvim")], multi: true, free: true, query: "git".into(), selected: 0, top: 0, fonts: false, swatches: Vec::new() };
         let shown: Vec<String> = drop.shown().into_iter().map(|(_, l)| l).collect();
         assert_eq!(shown, ["add \"git\"", "gitsigns.nvim"]);
         assert_eq!(drop.choose(&s, 1), (Outcome::Set("plugins.off", crate::settings::Val::Text("gitsigns.nvim".into())), false));

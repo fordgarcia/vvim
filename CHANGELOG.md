@@ -1,5 +1,27 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.80 (2026-11-21): Nerd Font icons, 96 NvChad themes, colour swatches
+
+- **Icons:** Settings › appearance › icons. With a Nerd Font installed, VVIM draws every icon from it, and the file tree shows each file type's own coloured devicon (Python, Rust, Lua, Markdown, JSON, HTML…), as Neovim's nvim-web-devicons does. Without one, or with **vvim** picked, VVIM's own icons show.
+- **96 more themes:** NvChad's base46 set (tokyonight, catppuccin, gruvbox, onedark, rose-pine, nord, everforest, solarized and many more), each colouring both VVIM and the code.
+- **The theme list shows each theme's colours:** four rounded swatches after every name.
+- **Colours as NvChad shows them:** the theme editor's rows show a rounded swatch, then the hex (`■ #181616`).
+
+## VVIM 0.8.0-alpha.79 (2026-11-21): headings only where they help, sidebar / tree, a crash fix
+
+- **Group headings only where no switch groups the rows:** the sidebar switch heads its width, place and button, so it has no heading; "tree sizes" and "tree rows" do, and their rows are indented under it.
+- **Smaller groups:** statusline segments, command line, animation, typing, gutter, agent mode, documents, spacing, focus, tile labels, and more, each with the settings that belong together.
+- **Sidebar / tree:** the tree's section is now "sidebar / tree" and its switch "sidebar (file tree)"; searching "sidebar" finds every row of it.
+- **Fixed:** a crash when the settings list got shorter under the selection (deleting the last keymap in nvim keymaps while it was selected).
+
+## VVIM 0.8.0-alpha.78 (2026-11-21): themes in their own colours, group labels, a search that finds the name first
+
+- **Themes show their own colours:** focus, NORMAL, the wordmark, the active workspace and the welcome logo take the theme's accent (Omarchy themes: their own `accent`), INSERT is green, VISUAL magenta, COMMAND orange, TERMINAL cyan, and titles and tags a second hue. Before, most of these were the theme's green on every theme. Muted themes (kanagawa-dragon) use their brighter colours. bbs is unchanged.
+- **Group labels in every settings section** (default rice): "top bar", "statusline", "reading and writing files", … above their rows.
+- **The search finds the name first:** "number", "numbers" or ":set number" puts the `number` option at the top, then names that start with it, then rows that only mention it.
+- **Codicons in the default rice's bars:** the tree, palette, settings, branch, folder and window buttons use the same icons as vrex.
+- **Fixed:** the Neovim sections showed window options (number, wrap…) as the settings page's own window had them, so a toggle could flip the wrong way; options VVIM sets itself (statusline, command line height, tab line, relative numbers) no longer show there, since VVIM would undo them; a mapping on `+` no longer clashes with "add a keymap"; a hand-edited saved file that fails to load is never overwritten.
+
 ## VVIM 0.8.0-alpha.77 (2026-11-21): Neovim's own settings on the settings page, the default rice for new users
 
 - **Every Neovim option on the settings page:** six new sections, nvim view, editing, files, search, other and keymaps, list all of Neovim's ~370 options with a one-line description each, grouped as Neovim's own `:options` window groups them. Switches toggle, choices open a list, numbers and text are typed. The settings search finds them too ("line numbers", "tab").

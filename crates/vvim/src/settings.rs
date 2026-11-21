@@ -62,6 +62,7 @@ pub const STATUSLINES: &[&str] = &["vvim", "nvim", "off"];
 /// Window styles: `default` is design 004 (BBS), `vrex` is design 002 (Rex).
 pub const RICES: &[&str] = &["default", "vrex"];
 pub const CORNERS: &[&str] = &["rice", "macos", "square"];
+pub const ICON_SETS: &[&str] = &["nerd", "vvim"];
 pub const BACKGROUNDS: &[&str] = &["theme", "custom"];
 /// Settings VVIM no longer has; a state.lua or vvim.lua still holding them loads without an error.
 const RETIRED: &[&str] = &["welcome.hint", "colors.welcome_hint", "colors.welcome_shadow", "colors.stripe_1", "colors.stripe_2", "colors.stripe_3", "colors.stripe_4"];
@@ -71,7 +72,7 @@ pub const NEOVIM_SOURCES: &[&str] = &["auto", "system", "vvim"];
 /// The settings page's sections, in order; `section` puts each setting in one.
 /// In design 002's groups (§11.2): look, work, system (`section_group`).
 pub const SECTIONS: &[&str] = &[
-    "appearance", "bars", "motion", "theme editor", "editor", "layout", "tree", "keybinds", "plugins", "share", "warnings", "debug",
+    "appearance", "bars", "motion", "theme editor", "editor", "layout", "sidebar / tree", "keybinds", "plugins", "share", "warnings", "debug",
     "nvim view", "nvim editing", "nvim files", "nvim search", "nvim other", "nvim keymaps",
 ];
 
@@ -118,8 +119,18 @@ pub fn neovim_def(name: &str, group: &str, help: &str, kind: &str, choices: &[St
     })
 }
 
-/// A settings-page row for a Neovim keymap (`mode`: n, i, v or t); its value is what the
-/// keys do. `lhs` "+" is the row that adds one.
+/// Options VVIM sets itself from its own rows (bars, message line, relative numbers): a Neovim
+/// row for them would be undone by the next settings change.
+pub const VVIM_OWNS: &[&str] = &["laststatus", "showmode", "ruler", "cmdheight", "showtabline", "relativenumber"];
+
+/// The row that adds a keymap from one typed line ("n <leader>w <cmd>w<cr>").
+pub fn neovim_add_def() -> &'static Def {
+    static ADD: Def = def("nvimkey:add", Kind::Text, "", "add a keymap", "Type the mode, the keys and what they do: n <leader>w <cmd>w<cr>");
+    NEOVIM_GROUPS.with_borrow_mut(|g| g.insert("nvimkey:add", "add"));
+    &ADD
+}
+
+/// A settings-page row for a Neovim keymap (`mode`: n, i, v or t); its value is what the keys do.
 pub fn neovim_key_def(mode: &str, lhs: &str, does: &str) -> &'static Def {
     let mode_name = match mode {
         "n" => "normal",
@@ -129,17 +140,17 @@ pub fn neovim_key_def(mode: &str, lhs: &str, does: &str) -> &'static Def {
         _ => "",
     };
     let key: &'static str = Box::leak(format!("nvimkey:{mode} {lhs}").into_boxed_str());
-    let (label, help) = if lhs == "+" { ("add a keymap", "Type the mode, the keys and what they do: n <leader>w <cmd>w<cr>".to_string()) } else { (&key[10..], format!("{mode_name} · {does}")) };
-    NEOVIM_GROUPS.with_borrow_mut(|g| g.insert(key, if lhs == "+" { "add" } else { Box::leak(format!("{mode_name} mode").into_boxed_str()) }));
+    let help = format!("{mode_name} · {does}");
+    NEOVIM_GROUPS.with_borrow_mut(|g| g.insert(key, Box::leak(format!("{mode_name} mode").into_boxed_str())));
     // shortcut: leaks one Def per keymap each time the page opens; cache by key if the page is opened hundreds of times a session.
-    Box::leak(Box::new(def(key, Kind::Text, "", label, Box::leak(help.into_boxed_str()))))
+    Box::leak(Box::new(def(key, Kind::Text, "", &key[10..], Box::leak(help.into_boxed_str()))))
 }
 
 /// A section's group on the vrex settings page.
 pub fn section_group(section: &str) -> &'static str {
     match section {
         "appearance" | "bars" | "motion" | "theme editor" => "look",
-        "editor" | "layout" | "tree" | "keybinds" => "work",
+        "editor" | "layout" | "sidebar / tree" | "keybinds" => "work",
         s if s.starts_with("nvim ") => "neovim",
         _ => "system",
     }
@@ -228,10 +239,11 @@ pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
         "window.transparency" => ("colour", Some("window.opaque")),
         "rice" => ("frame", None),
         "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.pane_path" | "rice.contents_button" | "rice.preview_button" | "rice.message_row" | "rice.footer" | "rice.popups" => ("frame", Some("rice")),
+        "icons" => ("icons", None),
         "rice.corners" => ("corners", None),
         "rice.radius" => ("corners", Some("rice.corners")),
-        k if k.starts_with("code.") => ("code", None),
-        "ui.font" | "ui.size" | "ui.scale" | "popup.font_size" => ("interface", None),
+        k if k.starts_with("code.") => ("code text", None),
+        "ui.font" | "ui.size" | "ui.scale" | "popup.font_size" => ("interface text", None),
         "plugins.lsp_install" | "plugins.browser" | "plugins.lazy_load" | "plugins.thumbnails" | "plugins.card_width" => ("built in", None),
         "plugins.idle_minutes" => ("built in", Some("plugins.lazy_load")),
         k if k.starts_with("plugin:") => ("lazy.nvim", None),
@@ -242,34 +254,43 @@ pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
         "topbar.show" => ("top bar", None),
         "topbar.edge" | "topbar.height" | "topbar.wordmark" | "topbar.clock" | "topbar.tools" | "topbar.window_controls" | "topbar.font_size" | "topbar.icon_size" => ("top bar", Some("topbar.show")),
         "statusline.source" => ("statusline", None),
+        "statusline.edge" | "statusline.height" | "statusline.font_size" | "statusline.icon_size" => ("statusline", Some("statusline.source")),
         "statusline.visualizer" => ("visualizer", None),
         k if k.starts_with("statusline.visualizer_") => ("visualizer", Some("statusline.visualizer")),
-        k if k.starts_with("statusline.") => ("statusline", Some("statusline.source")),
-        "message_line" | "cmdline.popup" => ("command line", None),
+        "message_line" | "cmdline.popup" | "statusline.commandline" => ("command line", None),
+        k if k.starts_with("statusline.") => ("statusline segments", None),
         "keystrokes.show" => ("keystrokes", None),
         k if k.starts_with("keystrokes.") => ("keystrokes", Some("keystrokes.show")),
-        "editor.vim_keys" | "editor.completion" | "editor.signature" | "editor.hover" | "neovim.source" => ("editing", None),
+        "zen" => ("zen", None),
+        "motion.smooth_scroll" | "motion.popup_fade" => ("animation", None),
+        "cursor.blink" => ("cursor", None),
+        "editor.vim_keys" | "editor.completion" | "editor.signature" | "editor.hover" => ("typing", None),
+        "neovim.source" => ("neovim", None),
         "editor.gutter_match" | "editor.relative_numbers" | "editor.end_of_buffer" => ("gutter", None),
         "notebook.enabled" => ("notebooks", None),
         k if k.starts_with("notebook.") => ("notebooks", Some("notebook.enabled")),
-        "agent.follow_speed" => ("agent", Some("agent.follow")),
-        "agent.idle" => ("agent", Some("agent.live_tile")),
-        k if k.starts_with("agent.") => ("agent", None),
+        "agent.follow_speed" => ("agent mode", Some("agent.follow")),
+        "agent.idle" => ("agent mode", Some("agent.live_tile")),
+        k if k.starts_with("agent.") => ("agent mode", None),
         "pdf.render" | "image.render" | "document.color_mode" | "contents.width" => ("documents", None),
-        "layout" | "tiles.edit_mode" => ("layout", None),
+        "layout" => ("layout", None),
         // Peeking only happens in the scrolling layouts.
         "tiles.peek" | "tiles.peek_tags" => ("layout", Some("layout")),
+        "tiles.edit_mode" => ("arrange", None),
+        "tiles.gap" | "tiles.padding_top" | "tiles.terminal_padding" => ("spacing", None),
+        "tiles.focus_line" | "tiles.unfocused_dim" => ("focus", None),
+        "tiles.hscrollbar" => ("scrolling", None),
         "tiles.title_bar" | "tiles.name_tags" => ("tile labels", None),
         "tiles.name_tag_size" => ("tile labels", Some("tiles.name_tags")),
-        k if k.starts_with("tiles.") => ("tiles", None),
-        "tree.open" => ("file tree", None),
-        "tree.width" | "tree.side" => ("file tree", Some("tree.open")),
-        "tree.font_size" | "tree.icon_size" | "tree.row_height" | "tree.header_height" => ("tree size", None),
-        "tree.guides" | "tree.git_marks" | "tree.show_hidden" | "tree.workspace_tiles" | "topbar.tree_toggle" => ("tree rows", None),
+        "tree.open" => ("sidebar", None),
+        "tree.width" | "tree.side" | "topbar.tree_toggle" => ("sidebar", Some("tree.open")),
+        "tree.font_size" | "tree.icon_size" | "tree.row_height" | "tree.header_height" => ("tree sizes", None),
+        "tree.guides" | "tree.git_marks" | "tree.show_hidden" | "tree.workspace_tiles" => ("tree rows", None),
         "debug.side" => ("debug panel", None),
         "debug.width" | "debug.height" => ("debug panel", Some("debug.side")),
         "share.export_rice" => ("export", None),
         k if k.starts_with("share.") => ("import", None),
+        "warn.agent_close" => ("warnings", None),
         "colors.bg" | "colors.window" | "colors.fg" | "colors.gap" | "colors.focus" | "colors.modified" | "colors.select" | "colors.name_tag" => ("basics", None),
         "colors.on_fill" | "colors.mode_picker" | "colors.position" => ("mode blocks", None),
         k if k.starts_with("colors.mode_") => ("mode blocks", None),
@@ -285,12 +306,13 @@ pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
 
 /// The order of `group`'s groups on a page.
 pub const GROUPS: &[&str] = &[
-    "colour", "background", "frame", "corners", "code", "interface", "welcome",
-    "top bar", "statusline", "visualizer", "command line", "keystrokes",
-    "editing", "gutter", "notebooks", "agent", "documents",
-    "layout", "tiles", "tile labels",
-    "file tree", "tree size", "tree rows",
-    "debug panel", "import", "export",
+    "colour", "background", "frame", "corners", "icons", "code text", "interface text", "welcome",
+    "top bar", "statusline", "statusline segments", "visualizer", "command line", "keystrokes", "zen",
+    "animation", "cursor",
+    "typing", "neovim", "gutter", "notebooks", "agent mode", "documents",
+    "layout", "arrange", "spacing", "focus", "scrolling", "tile labels",
+    "sidebar", "tree sizes", "tree rows",
+    "debug panel", "import", "export", "warnings",
     "basics", "mode blocks", "top bar colours", "statusline colours", "tree colours", "file icons", "popup colours", "welcome colours",
     "built in", "lazy.nvim",
 ];
@@ -303,6 +325,7 @@ pub fn inert(s: &Settings, key: &str) -> Option<&'static str> {
         "rice.radius" if s.text("rice.corners") == "square" || s.text("rice.corners") == "rice" && !vrex => Some("Off while the corners are square."),
         "tiles.name_tags" if !vrex && s.flag("tiles.title_bar") => Some("Off while the title bars name the files."),
         k if k.starts_with("background.") && s.text("background") != "custom" => Some("Off while the background is the theme's colour."),
+        "icons" if s.text("icons") == "nerd" && crate::chrome::nerd_family().is_none() => Some("No Nerd Font installed: VVIM's own icons show."),
         _ => None,
     }
 }
@@ -401,7 +424,7 @@ pub fn section(key: &str) -> &'static str {
         k if k.starts_with("nvimkey:") => "nvim keymaps",
         k if k.starts_with("nvim:") => neovim_section(neovim_group(k).unwrap_or("")),
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
-        k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
+        k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "sidebar / tree",
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k.starts_with("keystrokes.") => "bars",
         k if k == "layout" || k.starts_with("tiles.") => "layout",
         "cursor.blink" | "motion.smooth_scroll" | "motion.popup_fade" => "motion",
@@ -419,6 +442,7 @@ pub const DEFS: &[Def] = &[
     def("theme", Kind::Text, "kanagawa-dragon", "theme", "bbs, rex, base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
     def("rice", Kind::Choice(RICES), "default", "rice", "default: top bar, statusline and name tags · vrex: a sidebar, and panes as cards with their own header, message row and footer"),
     def("rice.font", Kind::Font { mono: false }, "Inter", "frame font", "vrex: sidebar, pane titles and settings labels (the code stays in the code font)"),
+    def("icons", Kind::Choice(ICON_SETS), "nerd", "icons", "nerd: a Nerd Font's icons and file-type devicons, when one is installed (else VVIM's own) · vvim: VVIM's own icons"),
     def("rice.corners", Kind::Choice(CORNERS), "rice", "corner style", "rice: each rice's own (default: square, vrex: round) · macos: smooth continuous corners, as macOS draws them · square: none"),
     def("rice.radius", num(0.0, 24.0), "8", "corner radius", "vrex: px radius of the panes, popups and controls; 0 = square"),
     def("rice.gap", num(0.0, 40.0), "8", "pane gap", "vrex: px between the cards and around the window"),
@@ -499,7 +523,7 @@ pub const DEFS: &[Def] = &[
     def("topbar.wordmark", Kind::Bool, "true", "wordmark", "the VVIM name in the top bar (vrex: at the top of the sidebar)"),
     def("topbar.clock", Kind::Bool, "true", "clock", "HH:MM in the top bar"),
     def("topbar.tools", Kind::Bool, "true", "theme + settings", "palette and gear buttons"),
-    def("tree.open", Kind::Bool, "true", "file tree", "shown at start; Alt+B or the top bar's tree button toggles it"),
+    def("tree.open", Kind::Bool, "true", "sidebar (file tree)", "the file tree beside the tiles, shown at start; Alt+B or the top bar's tree button toggles it"),
     def("tree.width", num(160.0, 600.0), "214", "tree width", "px"),
     def("tree.side", Kind::Choice(TREE_SIDES), "left", "tree place", "left or right of the tiles; the browser's tab list and vrex's sidebar follow it"),
     def("tree.row_height", num(18.0, 40.0), "26", "tree row height", "px"),

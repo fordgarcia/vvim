@@ -9,6 +9,8 @@ M.path = vim.fs.joinpath(vim.fn.stdpath("config"), "lua", "vvim-better-settings"
 
 ---@type { options: table<string, any>, keymaps: { mode: string, lhs: string, rhs: string, desc: string? }[] }
 local saved = { options = {}, keymaps = {} }
+-- Set when the saved file didn't load: writing it then would drop what it holds.
+local broken
 
 local function read(path)
   local f = io.open(path, "r")
@@ -74,7 +76,8 @@ function M.options()
   return cache
 end
 
-function M.value(name) return vim.o[name] end
+-- The global value: vim.o would read the current window, which is this page's own float.
+function M.value(name) return vim.api.nvim_get_option_value(name, { scope = "global" }) end
 
 function M.changed(name) return saved.options[name] ~= nil end
 
@@ -93,6 +96,7 @@ local function apply(name, value)
 end
 
 local function write()
+  if broken then return vim.notify("vvim-better-settings: not saved, fix " .. M.path .. " first: " .. broken, vim.log.levels.ERROR) end
   local lines = { "-- Written by vvim-better-settings.nvim (:VvimBetterSettings). Only vim.o and vim.keymap.set lines: it reads them back.", "" }
   local names = vim.tbl_keys(saved.options)
   table.sort(names)
@@ -177,6 +181,13 @@ function M.map(mode, lhs, rhs, desc, remap)
   return true
 end
 
+--- Adds a keymap typed as one line, "mode keys does": `n <leader>w <cmd>w<cr>`.
+function M.add_text(text)
+  local mode, lhs, rhs = text:match("^%s*(%a)%s+(%S+)%s+(.-)%s*$")
+  if not mode or rhs == "" then return false, "type the mode, the keys and what they do: n <leader>w <cmd>w<cr>" end
+  return M.map(mode, lhs, rhs)
+end
+
 --- Removes a mapping this plugin saved (others belong to their plugin or config).
 function M.unmap(mode, lhs)
   for i = #saved.keymaps, 1, -1 do
@@ -197,9 +208,12 @@ function M.load()
     keymap = { set = function(mode, lhs, rhs, opts) saved.keymaps[#saved.keymaps + 1] = { mode = mode, lhs = lhs, rhs = rhs, desc = opts and opts.desc, remap = opts and opts.remap } end },
   }
   local chunk, err = load(text, "@" .. M.path, "t", { vim = record })
-  if not chunk then return vim.notify("vvim-better-settings: " .. err, vim.log.levels.ERROR) end
-  local ok, run_err = pcall(chunk)
-  if not ok then return vim.notify("vvim-better-settings: " .. run_err, vim.log.levels.ERROR) end
+  local ok, run_err = false, err
+  if chunk then ok, run_err = pcall(chunk) end
+  if not ok then
+    broken = tostring(run_err)
+    return vim.notify("vvim-better-settings: " .. broken, vim.log.levels.ERROR)
+  end
   -- As :set in init.lua would: open buffers keep what their filetype set.
   for name, value in pairs(saved.options) do
     local applied, apply_err = pcall(function() vim.o[name] = value end)

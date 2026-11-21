@@ -3,7 +3,7 @@ members = ["crates/vvim", "crates/vvim-core", "crates/vvim-dap"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.0-alpha.77"
+version = "0.8.0-alpha.80"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
