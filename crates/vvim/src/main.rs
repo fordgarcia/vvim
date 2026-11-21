@@ -63,6 +63,9 @@ const DISTRO: &str = include_str!("../runtime/distro.lua");
 const THEME: &str = include_str!("../runtime/theme.lua");
 const NOTEBOOK: &str = include_str!("../runtime/notebook.lua");
 const BRIDGE: &str = include_str!("../runtime/bridge.py");
+/// vvim-better-settings.nvim, shipped inside VVIM: the settings page's Neovim sections are its data.
+const BETTER_SETTINGS: &str = include_str!("../../../plugins/vvim-better-settings.nvim/lua/vvim-better-settings/init.lua");
+const BETTER_SETTINGS_UI: &str = include_str!("../../../plugins/vvim-better-settings.nvim/lua/vvim-better-settings/ui.lua");
 /// The init.lua written on first start, like NvChad's starter.
 const INIT_TEMPLATE: &str = "-- VVIM's Neovim config (NVIM_APPNAME=vvim): yours to edit. VVIM's settings are in\n-- vvim.lua next to this file; add plugins as lazy.nvim specs in lua/plugins/*.lua.\nrequire(\"vvim.distro\").setup()\n";
 
@@ -1116,6 +1119,7 @@ impl App {
     }
 
     fn apply_settings(&mut self, mut new: Settings) {
+        new.keep_neovim(&self.settings);
         self.browser.apply(&new);
         let corners = settings::CORNERS.iter().copied().find(|c| *c == new.text("rice.corners")).unwrap_or("rice");
         chrome::CORNERS.set(corners);
@@ -1376,8 +1380,37 @@ impl App {
         self.area.queue_draw();
     }
 
+    /// vvim.lua's `neovim_report`: `[options, keymaps]`, each option `[name, group, help, type,
+    /// choices, value, default]`, each keymap `[mode, lhs, does, rhs]`; they become the settings page's Neovim rows.
+    fn neovim_rows(&mut self, data: &[Value]) {
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or("").to_string();
+        let list = |i: usize| data.get(i).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+        let mut rows = Vec::new();
+        for o in list(0).iter().filter_map(Value::as_array) {
+            let choices: Vec<String> = o.get(4).and_then(Value::as_array).map(|c| c.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
+            let d = settings::neovim_def(&text(o.first()), &text(o.get(1)), &text(o.get(2)), &text(o.get(3)), &choices, &text(o.get(6)));
+            self.settings.set_neovim(d, &text(o.get(5)));
+            rows.push(d);
+        }
+        let add = settings::neovim_key_def("n", "+", "");
+        self.settings.set_neovim(add, "");
+        rows.push(add);
+        for k in list(1).iter().filter_map(Value::as_array) {
+            let d = settings::neovim_key_def(&text(k.first()), &text(k.get(1)), &text(k.get(2)));
+            self.settings.set_neovim(d, &text(k.get(3)));
+            rows.push(d);
+        }
+        if let Some(popup::Popup::Settings(page)) = &mut self.popup
+            && !page.web
+        {
+            page.neovim = rows;
+            self.area.queue_draw();
+        }
+    }
+
     fn vvim(&mut self, kind: &str, data: &[Value]) {
         match kind {
+            "neovim" => self.neovim_rows(data),
             "config" => {
                 if let Some(read) = data.first() {
                     self.apply_read(read);
@@ -1900,6 +1933,9 @@ impl App {
                     page.added = self.catalog_added();
                 }
                 page.folder = self.tree.root.clone();
+                if !page.web && !page.setup {
+                    self.lua("require('vvim').neovim_report()", vec![]);
+                }
                 let dir = self.vvim_lua.with_file_name("themes");
                 page.strips = page.themes.iter().map(|n| themes::load(n, &dir).map(|r| themes::strip(&r)).unwrap_or_default()).collect();
                 self.show(popup::Popup::Settings(Box::new(page)));
@@ -4145,6 +4181,15 @@ impl App {
             }
             popup::Outcome::Set(key, Val::Text(source)) if key.starts_with("share.") => self.share(key, source.trim()),
             popup::Outcome::Set(key, Val::Bool(on)) if key.starts_with("github:") => self.toggle_search_plugin(&key[7..], on),
+            // Neovim's own rows: the plugin sets them and saves its file, then reports them again.
+            popup::Outcome::Set(key, value) if key.starts_with("nvim") => {
+                let text = match value {
+                    Val::Text(t) => t,
+                    Val::Num(n) => n.to_string(),
+                    Val::Bool(b) => b.to_string(),
+                };
+                self.lua("require('vvim').neovim_set(...)", vec![key.into(), text.into()]);
+            }
             // Edit mode is a switch on the settings page, never saved: on closes the page and starts it.
             popup::Outcome::Set("tiles.edit_mode", value) => {
                 if value == Val::Bool(true) {
@@ -6325,7 +6370,7 @@ fn open(app: &gtk4::Application, args: &[String], nvim: &Path) {
             Some(Box::new(move |info| {
                 let channel = info.ok().and_then(|i| i.as_array().and_then(|i| i.first()).and_then(Value::as_u64)).unwrap_or(0);
                 with(|a| {
-                    let args = Value::Array(vec![channel.into(), config.display().to_string().into(), state_file.display().to_string().into(), DISTRO.into(), THEME.into(), NOTEBOOK.into(), BRIDGE.into()]);
+                    let args = Value::Array(vec![channel.into(), config.display().to_string().into(), state_file.display().to_string().into(), DISTRO.into(), THEME.into(), NOTEBOOK.into(), BRIDGE.into(), BETTER_SETTINGS.into(), BETTER_SETTINGS_UI.into()]);
                     a.rpc.call("nvim_exec_lua", vec![RUNTIME.into(), args]);
                     a.rpc.request("nvim_exec_lua", vec!["return require('vvim')._read()".into(), Value::Array(vec![])], Some(Box::new(read_config)));
                 });

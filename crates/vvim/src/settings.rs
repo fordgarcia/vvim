@@ -70,13 +70,77 @@ pub const NEOVIM_SOURCES: &[&str] = &["auto", "system", "vvim"];
 
 /// The settings page's sections, in order; `section` puts each setting in one.
 /// In design 002's groups (§11.2): look, work, system (`section_group`).
-pub const SECTIONS: &[&str] = &["appearance", "bars", "motion", "theme editor", "editor", "layout", "tree", "keybinds", "plugins", "share", "warnings", "debug"];
+pub const SECTIONS: &[&str] = &[
+    "appearance", "bars", "motion", "theme editor", "editor", "layout", "tree", "keybinds", "plugins", "share", "warnings", "debug",
+    "nvim view", "nvim editing", "nvim files", "nvim search", "nvim other", "nvim keymaps",
+];
+
+/// Neovim's option groups (its `:options` window's, via vvim-better-settings.nvim) folded
+/// into the settings page's few Neovim sections; a group Neovim adds or renames lands in "nvim other".
+fn neovim_section(group: &str) -> &'static str {
+    match group {
+        "displaying text" | "syntax, highlighting and spelling" | "multiple windows" | "multiple tab pages" | "messages and info" | "using the mouse" | "terminal" | "GUI" => "nvim view",
+        "editing text" | "tabs and indenting" | "folding" | "selecting text" | "command line editing" | "mapping" => "nvim editing",
+        "reading and writing files" | "the swap file" | "diff mode" | "running make and jumping to errors (quickfix)" | "executing external commands" => "nvim files",
+        "moving around, searching and patterns" | "tags" => "nvim search",
+        _ => "nvim other",
+    }
+}
+
+thread_local! {
+    /// Each Neovim option row's group (`nvim:<name>` → Neovim's group name), from `neovim_def`.
+    static NEOVIM_GROUPS: std::cell::RefCell<std::collections::HashMap<&'static str, &'static str>> = Default::default();
+}
+
+fn neovim_group(key: &str) -> Option<&'static str> {
+    NEOVIM_GROUPS.with_borrow(|g| g.get(key).copied())
+}
+
+/// A settings-page row for Neovim option `name` (`kind`: Neovim's "boolean", "number" or
+/// "string"; `choices`: the values a string takes, when Neovim lists them). Numbers are typed,
+/// as their ranges aren't known. Its value lives in Neovim; `Settings::set_neovim` mirrors it.
+pub fn neovim_def(name: &str, group: &str, help: &str, kind: &str, choices: &[String], default: &str) -> &'static Def {
+    thread_local! {
+        static SEEN: std::cell::RefCell<std::collections::HashMap<String, &'static Def>> = Default::default();
+    }
+    SEEN.with_borrow_mut(|seen| {
+        *seen.entry(name.to_string()).or_insert_with(|| {
+            let leak = |t: &str| -> &'static str { Box::leak(t.to_string().into_boxed_str()) };
+            let key = leak(&format!("nvim:{name}"));
+            let kind = match kind {
+                "boolean" => Kind::Bool,
+                "string" if !choices.is_empty() => Kind::Choice(Box::leak(choices.iter().map(|c| leak(c)).collect::<Vec<_>>().into_boxed_slice())),
+                _ => Kind::Text,
+            };
+            NEOVIM_GROUPS.with_borrow_mut(|g| g.insert(key, leak(group)));
+            Box::leak(Box::new(def(key, kind, leak(default), &key[5..], leak(help))))
+        })
+    })
+}
+
+/// A settings-page row for a Neovim keymap (`mode`: n, i, v or t); its value is what the
+/// keys do. `lhs` "+" is the row that adds one.
+pub fn neovim_key_def(mode: &str, lhs: &str, does: &str) -> &'static Def {
+    let mode_name = match mode {
+        "n" => "normal",
+        "i" => "insert",
+        "v" => "visual",
+        "t" => "terminal",
+        _ => "",
+    };
+    let key: &'static str = Box::leak(format!("nvimkey:{mode} {lhs}").into_boxed_str());
+    let (label, help) = if lhs == "+" { ("add a keymap", "Type the mode, the keys and what they do: n <leader>w <cmd>w<cr>".to_string()) } else { (&key[10..], format!("{mode_name} · {does}")) };
+    NEOVIM_GROUPS.with_borrow_mut(|g| g.insert(key, if lhs == "+" { "add" } else { Box::leak(format!("{mode_name} mode").into_boxed_str()) }));
+    // shortcut: leaks one Def per keymap each time the page opens; cache by key if the page is opened hundreds of times a session.
+    Box::leak(Box::new(def(key, Kind::Text, "", label, Box::leak(help.into_boxed_str()))))
+}
 
 /// A section's group on the vrex settings page.
 pub fn section_group(section: &str) -> &'static str {
     match section {
         "appearance" | "bars" | "motion" | "theme editor" => "look",
         "editor" | "layout" | "tree" | "keybinds" => "work",
+        s if s.starts_with("nvim ") => "neovim",
         _ => "system",
     }
 }
@@ -155,9 +219,13 @@ pub fn applies(key: &str, vrex: bool) -> bool {
 /// Design 003: a setting's named group on its page and the setting it hangs under (drawn
 /// indented, with a guide line). Unlisted settings form one unnamed group per page.
 pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
+    if let Some(g) = neovim_group(key) {
+        return (g, None);
+    }
     match key {
-        "theme" | "window.opaque" | "window.transparency" => ("colour", None),
+        "theme" | "window.opaque" => ("colour", None),
         "theme.omarchy" => ("colour", Some("theme")),
+        "window.transparency" => ("colour", Some("window.opaque")),
         "rice" => ("frame", None),
         "rice.font" | "rice.gap" | "rice.pane_actions" | "rice.pane_path" | "rice.contents_button" | "rice.preview_button" | "rice.message_row" | "rice.footer" | "rice.popups" => ("frame", Some("rice")),
         "rice.corners" => ("corners", None),
@@ -171,12 +239,61 @@ pub fn group(key: &str) -> (&'static str, Option<&'static str>) {
         k if k.starts_with("welcome.") => ("welcome", Some("welcome.show")),
         "background" => ("background", None),
         k if k.starts_with("background.") => ("background", Some("background")),
+        "topbar.show" => ("top bar", None),
+        "topbar.edge" | "topbar.height" | "topbar.wordmark" | "topbar.clock" | "topbar.tools" | "topbar.window_controls" | "topbar.font_size" | "topbar.icon_size" => ("top bar", Some("topbar.show")),
+        "statusline.source" => ("statusline", None),
+        "statusline.visualizer" => ("visualizer", None),
+        k if k.starts_with("statusline.visualizer_") => ("visualizer", Some("statusline.visualizer")),
+        k if k.starts_with("statusline.") => ("statusline", Some("statusline.source")),
+        "message_line" | "cmdline.popup" => ("command line", None),
+        "keystrokes.show" => ("keystrokes", None),
+        k if k.starts_with("keystrokes.") => ("keystrokes", Some("keystrokes.show")),
+        "editor.vim_keys" | "editor.completion" | "editor.signature" | "editor.hover" | "neovim.source" => ("editing", None),
+        "editor.gutter_match" | "editor.relative_numbers" | "editor.end_of_buffer" => ("gutter", None),
+        "notebook.enabled" => ("notebooks", None),
+        k if k.starts_with("notebook.") => ("notebooks", Some("notebook.enabled")),
+        "agent.follow_speed" => ("agent", Some("agent.follow")),
+        "agent.idle" => ("agent", Some("agent.live_tile")),
+        k if k.starts_with("agent.") => ("agent", None),
+        "pdf.render" | "image.render" | "document.color_mode" | "contents.width" => ("documents", None),
+        "layout" | "tiles.edit_mode" => ("layout", None),
+        // Peeking only happens in the scrolling layouts.
+        "tiles.peek" | "tiles.peek_tags" => ("layout", Some("layout")),
+        "tiles.title_bar" | "tiles.name_tags" => ("tile labels", None),
+        "tiles.name_tag_size" => ("tile labels", Some("tiles.name_tags")),
+        k if k.starts_with("tiles.") => ("tiles", None),
+        "tree.open" => ("file tree", None),
+        "tree.width" | "tree.side" => ("file tree", Some("tree.open")),
+        "tree.font_size" | "tree.icon_size" | "tree.row_height" | "tree.header_height" => ("tree size", None),
+        "tree.guides" | "tree.git_marks" | "tree.show_hidden" | "tree.workspace_tiles" | "topbar.tree_toggle" => ("tree rows", None),
+        "debug.side" => ("debug panel", None),
+        "debug.width" | "debug.height" => ("debug panel", Some("debug.side")),
+        "share.export_rice" => ("export", None),
+        k if k.starts_with("share.") => ("import", None),
+        "colors.bg" | "colors.window" | "colors.fg" | "colors.gap" | "colors.focus" | "colors.modified" | "colors.select" | "colors.name_tag" => ("basics", None),
+        "colors.on_fill" | "colors.mode_picker" | "colors.position" => ("mode blocks", None),
+        k if k.starts_with("colors.mode_") => ("mode blocks", None),
+        "colors.wordmark" | "colors.workspace" | "colors.workspace_active" | "colors.add" | "colors.tools" | "colors.clock" | "colors.stripe_5" => ("top bar colours", None),
+        "colors.bar" | "colors.bar_text" | "colors.branch" | "colors.project" | "colors.error" | "colors.warning" | "colors.added" => ("statusline colours", None),
+        k if k.starts_with("colors.tree_") => ("tree colours", None),
+        k if k.starts_with("colors.icon_") => ("file icons", None),
+        "popup.dim" | "colors.popup_bg" | "colors.popup_shadow" | "colors.box" | "colors.box_title" | "colors.picker" | "colors.folder_tag" | "colors.keys_tag" | "colors.run_tag" => ("popup colours", None),
+        k if k.starts_with("colors.welcome_") => ("welcome colours", None),
         _ => ("", None),
     }
 }
 
 /// The order of `group`'s groups on a page.
-pub const GROUPS: &[&str] = &["colour", "background", "frame", "corners", "code", "interface", "welcome", "built in", "lazy.nvim"];
+pub const GROUPS: &[&str] = &[
+    "colour", "background", "frame", "corners", "code", "interface", "welcome",
+    "top bar", "statusline", "visualizer", "command line", "keystrokes",
+    "editing", "gutter", "notebooks", "agent", "documents",
+    "layout", "tiles", "tile labels",
+    "file tree", "tree size", "tree rows",
+    "debug panel", "import", "export",
+    "basics", "mode blocks", "top bar colours", "statusline colours", "tree colours", "file icons", "popup colours", "welcome colours",
+    "built in", "lazy.nvim",
+];
 
 /// A number's unit, from the first word of its help ("px between…", "ms a scroll…").
 /// Design 006: why a setting does nothing right now; its row is dimmed with this as its help.
@@ -281,6 +398,8 @@ pub fn short_help(key: &str, help: &str) -> String {
 
 pub fn section(key: &str) -> &'static str {
     match key {
+        k if k.starts_with("nvimkey:") => "nvim keymaps",
+        k if k.starts_with("nvim:") => neovim_section(neovim_group(k).unwrap_or("")),
         k if k.starts_with("colors.") || k == "popup.dim" => "theme editor",
         k if k.starts_with("tree.") || k == "topbar.tree_toggle" => "tree",
         k if k.starts_with("topbar.") || k.starts_with("statusline.") || k == "message_line" || k == "cmdline.popup" || k == "zen" || k.starts_with("keystrokes.") => "bars",
@@ -298,7 +417,7 @@ pub fn section(key: &str) -> &'static str {
 
 pub const DEFS: &[Def] = &[
     def("theme", Kind::Text, "kanagawa-dragon", "theme", "bbs, rex, base16-ocean, kanagawa-dragon, {hard,medium,soft}-everforest-{dark,light}, a ~/.config/vvim/themes/<name>.txt, or omarchy/<name> for an installed Omarchy theme"),
-    def("rice", Kind::Choice(RICES), "vrex", "rice", "default: top bar, statusline and name tags · vrex: a sidebar, and panes as cards with their own header, message row and footer"),
+    def("rice", Kind::Choice(RICES), "default", "rice", "default: top bar, statusline and name tags · vrex: a sidebar, and panes as cards with their own header, message row and footer"),
     def("rice.font", Kind::Font { mono: false }, "Inter", "frame font", "vrex: sidebar, pane titles and settings labels (the code stays in the code font)"),
     def("rice.corners", Kind::Choice(CORNERS), "rice", "corner style", "rice: each rice's own (default: square, vrex: round) · macos: smooth continuous corners, as macOS draws them · square: none"),
     def("rice.radius", num(0.0, 24.0), "8", "corner radius", "vrex: px radius of the panes, popups and controls; 0 = square"),
@@ -1068,6 +1187,20 @@ impl Settings {
         }
     }
 
+    /// Mirrors a Neovim option or keymap row's value (`neovim_def`, `neovim_key_def`): never
+    /// saved by VVIM, as vvim-better-settings.nvim keeps its own file.
+    pub fn set_neovim(&mut self, d: &'static Def, value: &str) {
+        let v = if d.kind == Kind::Bool { Val::Bool(value == "true") } else { Val::Text(value.into()) };
+        self.values.insert(d.key, v);
+    }
+
+    /// Keeps `old`'s Neovim rows' values in a freshly read `Settings` (they come from Neovim, not the files).
+    pub fn keep_neovim(&mut self, old: &Settings) {
+        for (k, v) in old.values.iter().filter(|(k, _)| k.starts_with("nvim")) {
+            self.values.entry(k).or_insert_with(|| v.clone());
+        }
+    }
+
     /// Sets `key` for this session only (theme previews); false when locked or invalid.
     pub fn set_session(&mut self, key: &str, value: &str) -> bool {
         let Some(d) = DEFS.iter().find(|d| d.key == key) else { return false };
@@ -1240,6 +1373,37 @@ mod tests {
         assert_eq!(short_help("window.opaque", "turn off the compositor's transparency"), "No see-through or blur.");
         assert_eq!(group("rice.radius"), ("corners", Some("rice.corners")));
         assert!(GROUPS.contains(&group("theme").0));
+    }
+
+    #[test]
+    fn neovim_options_fold_into_the_neovim_sections() {
+        let wrap = neovim_def("wrap", "displaying text", "long lines wrap", "boolean", &[], "true");
+        assert_eq!((wrap.key, wrap.kind), ("nvim:wrap", Kind::Bool));
+        assert_eq!(section(wrap.key), "nvim view");
+        assert_eq!(group(wrap.key), ("displaying text", None));
+        let bg = neovim_def("background", "syntax, highlighting and spelling", "", "string", &["light".into(), "dark".into()], "dark");
+        assert!(matches!(bg.kind, Kind::Choice(["light", "dark"])));
+        assert_eq!(section(neovim_def("x", "a group Neovim added", "", "number", &[], "0").key), "nvim other");
+        assert_eq!(section(neovim_key_def("n", "<leader>w", "save").key), "nvim keymaps");
+        assert_eq!(section_group("nvim keymaps"), "neovim");
+        let mut s = Settings::default();
+        s.set_neovim(wrap, "false");
+        let mut fresh = Settings::default();
+        fresh.keep_neovim(&s);
+        assert!(!fresh.flag("nvim:wrap"));
+    }
+
+    #[test]
+    fn every_group_is_ordered_and_every_parent_is_a_row_on_the_same_page() {
+        for d in DEFS {
+            let (g, parent) = group(d.key);
+            assert!(g.is_empty() || GROUPS.contains(&g), "{}: group {g} missing from GROUPS", d.key);
+            if let Some(p) = parent {
+                assert!(DEFS.iter().any(|x| x.key == p), "{}: parent {p} is no setting", d.key);
+                assert_eq!(section(p), section(d.key), "{}: parent {p} is on another page", d.key);
+                assert_eq!(group(p).0, g, "{}: parent {p} is in another group", d.key);
+            }
+        }
     }
 
     use super::*;

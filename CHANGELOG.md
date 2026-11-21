@@ -1,5 +1,16 @@
 # Changelog
 
+## VVIM 0.8.0-alpha.77 (2026-11-21): Neovim's own settings on the settings page, the default rice for new users
+
+- **Every Neovim option on the settings page:** six new sections, nvim view, editing, files, search, other and keymaps, list all of Neovim's ~370 options with a one-line description each, grouped as Neovim's own `:options` window groups them. Switches toggle, choices open a list, numbers and text are typed. The settings search finds them too ("line numbers", "tab").
+- **Keymaps:** nvim keymaps lists every normal, insert, visual and terminal mapping. Change what one does, clear one you added, or add one with the "add a keymap" row (`n <leader>w <cmd>w<cr>`).
+- What you change is saved as plain Lua in `~/.config/vvim/lua/vvim-better-settings/saved.lua` and applied after your `init.lua`.
+- **vvim-better-settings.nvim:** the same page as a plugin for any Neovim (`:VvimBetterSettings`); see the README's "Better settings for any Neovim".
+- **Ctrl+Enter** switches the selected switch or plugin, and installs a found plugin, without opening it.
+- **Settings are grouped:** every section's rows sit under the switch they depend on (the top bar's under "top bar", the keystrokes' under "show keystrokes", …), in the default rice too.
+- **The help has room:** on wide windows the label and help column grows, so the help isn't cut beside empty space.
+- **New users start on the default rice.** Your own rice choice stays as it is.
+
 ## VVIM 0.8.0-alpha.76 (2026-11-20): the double exposure as designed, centred welcome, crash fixes
 
 - **Background on by default:** VVIM now starts with its own pictures, design 006's gold streaks behind the window. Settings › appearance › background › theme turns them off.

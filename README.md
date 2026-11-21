@@ -5,11 +5,11 @@
 **versatile vim: real Neovim in a tiling, riceable window**
 
 [![License: GPL v3](https://img.shields.io/badge/license-GPL--3.0--or--later-6B9E63)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.8.0--alpha.67-B9A05E)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.8.0--alpha.77-B9A05E)](CHANGELOG.md)
 [![Neovim](https://img.shields.io/badge/Neovim-%E2%89%A5%200.10-4C827D?logo=neovim&logoColor=white)](https://neovim.io)
 [![Platform](https://img.shields.io/badge/platform-Linux%20%C2%B7%20GTK%204-B06482)](#installation)
 
-[Why VVIM](#why-vvim) · [Also in the box](#also-in-the-box) · [Themes](#themes) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Roadmap](#roadmap)
+[Why VVIM](#why-vvim) · [Also in the box](#also-in-the-box) · [Themes](#themes) · [Installation](#installation) · [Usage](#usage) · [Configuration](#configuration) · [Better settings for any Neovim](#better-settings) · [Roadmap](#roadmap)
 
 ![VVIM's default rice: the welcome page](docs/screenshots/welcome.png)
 
@@ -267,6 +267,52 @@ require("vvim").setup({
   never replaces your own files with the same name.
 - **Python:** notebooks, Alt+R and the debugger use the folder's chosen Python,
   `$VIRTUAL_ENV`, or the nearest virtualenv, then `python3`.
+
+<a id="better-settings"></a>
+
+## Better settings for any Neovim
+
+`vvim-better-settings.nvim` is VVIM's Neovim settings page as a plugin for plain Neovim:
+every option and keymap on one page, for people who would rather not learn Lua first. VVIM
+ships it built in (Settings › nvim view, editing, files, search, other, keymaps).
+
+- **Every option** (~370), grouped as Neovim's own `:options` window groups them, each with
+  a one-line description. Switches toggle, choices open a list, numbers and text ask for a value.
+- **Keymaps** for normal, insert, visual and terminal mode: search them, add your own, give
+  any mapping (even a plugin's) another key.
+- **Plain Lua out:** what you change is saved as `vim.o.…` and `vim.keymap.set(…)` lines in
+  `~/.config/nvim/lua/vvim-better-settings/saved.lua` and applied at startup, after your
+  `init.lua`. Your `init.lua` is never touched.
+
+It lives in this repository, in `plugins/vvim-better-settings.nvim`. With lazy.nvim:
+
+```lua
+{
+  "fordgarcia/vvim",
+  name = "vvim-better-settings.nvim",
+  config = function(plugin)
+    vim.opt.rtp:append(plugin.dir .. "/plugins/vvim-better-settings.nvim")
+    vim.cmd.runtime("plugin/vvim-better-settings.lua")
+  end,
+}
+```
+
+Don't lazy-load it: at startup it only runs your saved file; the option list and the page
+load when you open them. Then `:VvimBetterSettings`:
+
+| Key | Does |
+| --- | --- |
+| Enter | change the setting; on a keymap, add another key for it (yours: change it) |
+| r | back to Neovim's default |
+| K | Neovim's full help for the option |
+| a / d | add a keymap / delete one you added |
+| / | search |
+| Tab | options ↔ keymaps |
+| ? | these keys |
+| q, Esc | close |
+
+Changed rows are marked ●. Needs Neovim 0.10 or newer; the option groups need 0.12 (older
+versions list every option under "other").
 
 ## Roadmap
 

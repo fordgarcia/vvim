@@ -579,6 +579,7 @@ fn section_tile(cr: &Context, s: &Settings, layout: &pango::Layout, name: &str, 
     let tint = s.color(match crate::settings::section_group(name) {
         "look" => "colors.tools",
         "work" => "colors.icon_folder",
+        "neovim" => "colors.mode_insert",
         _ => "colors.modified",
     });
     rgb(cr, crate::themes::mix(s.color("colors.popup_bg"), tint, 0.24));
@@ -2225,6 +2226,8 @@ pub struct SettingsPage {
     pub themes: Vec<String>,
     /// One row per lazy.nvim plugin, in the plugins section (`settings::plugin_def`).
     pub plugins: Vec<&'static crate::settings::Def>,
+    /// Neovim's options and keymaps (`settings::neovim_def`), reported when the page opens.
+    pub neovim: Vec<&'static crate::settings::Def>,
     /// The plugins section's own search box (its bottom): installed plugins and GitHub.
     /// The settings search (top left) never asks GitHub.
     pub plugin_query: String,
@@ -2334,7 +2337,7 @@ fn shown_num(n: f64, step: f64) -> String {
 
 impl SettingsPage {
     pub fn new(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
-        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, drop: None, segments: Vec::new(), shapes: Vec::new(), strips: Vec::new(), open: 0.0, folder: std::env::current_dir().unwrap_or_default(), setup: false, web: false, themes, plugins, plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default(), catalog: Vec::new(), tab: Tab::Installed, chip: 0, card: 0, card_top: 0, cols: 1, card_fit: usize::MAX, details: None, info: Default::default(), seen: Vec::new(), lightbox: false, act_focus: 0, updates: None, updates_asked: false }
+        SettingsPage { section: 0, query: String::new(), selected: 0, top: 0, sec_top: 0, sec_fit: usize::MAX, sections_box: None, drop: None, segments: Vec::new(), shapes: Vec::new(), strips: Vec::new(), open: 0.0, folder: std::env::current_dir().unwrap_or_default(), setup: false, web: false, themes, plugins, neovim: Vec::new(), plugin_query: String::new(), plugin_focus: false, found: Vec::new(), searched: String::new(), added: Default::default(), catalog: Vec::new(), tab: Tab::Installed, chip: 0, card: 0, card_top: 0, cols: 1, card_fit: usize::MAX, details: None, info: Default::default(), seen: Vec::new(), lightbox: false, act_focus: 0, updates: None, updates_asked: false }
     }
 
     pub fn setup(themes: Vec<String>, plugins: Vec<&'static crate::settings::Def>) -> SettingsPage {
@@ -2377,14 +2380,15 @@ impl SettingsPage {
         let mut rows: Vec<&'static crate::settings::Def> = crate::settings::DEFS
             .iter()
             .chain(self.plugins.iter().copied())
+            .chain(self.neovim.iter().copied())
             .chain(bind_rows().iter().copied())
             .filter(|d| crate::settings::applies(d.key, crate::chrome::VREX.get()))
             // Each plugin row's switch shows its place in this list: the list itself would say it twice (vvim.lua keeps it).
             .filter(|d| !(q.is_empty() && d.key == "plugins.off"))
             .filter(|d| self.section_of(d.key).is_some_and(|sec| if q.is_empty() { sec == here } else { found(d) }))
             .collect();
-        // Design 003: a page's rows come in its named groups (a stable sort keeps their order).
-        if q.is_empty() && !self.setup && !self.web && crate::chrome::VREX.get() {
+        // A page's rows come in its named groups (a stable sort keeps their order); vrex heads them, the default rice only indents.
+        if q.is_empty() && !self.setup && !self.web {
             // A dependent row follows its parent; the rest keep DEFS' order within their group.
             let at = |key: &str| rows.iter().position(|r| r.key == key).unwrap_or(usize::MAX);
             let keys: Vec<(usize, usize, bool)> = rows
@@ -2659,6 +2663,12 @@ impl SettingsPage {
             gdk::Key::Return | gdk::Key::KP_Enter if self.setup && self.sections()[self.section] == "done" => return Outcome::Pick("setup_folder"),
             // The keys step's cards are chosen with the arrows; Enter goes on, as Next.
             gdk::Key::Return | gdk::Key::KP_Enter if self.setup && self.sections()[self.section] == "keys" => self.go_section(self.section + 1),
+            // Ctrl+Enter switches a switch or a plugin row (installs a found one) without opening anything.
+            gdk::Key::Return | gdk::Key::KP_Enter if state.contains(gdk::ModifierType::CONTROL_MASK) => match row {
+                Some(d) if self.repo_of(d).is_some() => return self.act(s, d, 0),
+                Some(d) if d.kind == crate::settings::Kind::Bool => return self.change(s, d, 1.0),
+                _ => {}
+            },
             // A plugin row: Enter opens its details, Space switches it.
             gdk::Key::Return | gdk::Key::KP_Enter if let Some(d) = row.filter(|d| self.repo_of(d).is_some()) => self.show_details(d),
             gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space if self.query.is_empty() || key != gdk::Key::space => match row {
@@ -2703,6 +2713,7 @@ impl SettingsPage {
                     self.act_focus = (self.act_focus + 1).min(self.detail_buttons(s, d).len() - 1);
                     Outcome::Keep
                 }
+                K::Return | K::KP_Enter if ctrl => self.act(s, d, 0),
                 K::Return | K::KP_Enter => self.detail_buttons(s, d).get(self.act_focus).map_or(Outcome::Keep, |&(_, i)| self.act(s, d, i)),
                 K::space => self.act(s, d, 0),
                 _ => Outcome::Keep,
@@ -2752,6 +2763,7 @@ impl SettingsPage {
             K::Page_Down => self.card = (self.card + cols * 3).min(last),
             K::Page_Up => self.card = self.card.saturating_sub(cols * 3),
             K::Return | K::KP_Enter if self.tab == Tab::Updates => return Some(self.update_row(self.card)),
+            K::Return | K::KP_Enter if ctrl => return Some(self.cards().get(self.card).map_or(Outcome::Keep, |(d, _)| self.act(s, d, 0))),
             K::Return | K::KP_Enter => {
                 if let Some((d, _)) = self.cards().get(self.card) {
                     self.show_details(d);
@@ -3421,7 +3433,8 @@ impl SettingsPage {
             let half = !vrex && rr.w >= 2.0 * SETTINGS_LABEL_W + 60.0;
             let label_col = match (half, m006) {
                 (false, _) => 0.0,
-                (true, true) => 300.0_f64.min((rr.w - 44.0) * 0.5),
+                // Design 006 drew 300 px; wider panels give the help the room (user, 2026-11-21: help was cut beside empty space).
+                (true, true) => ((rr.w - 44.0) * 0.5).min(560.0),
                 (true, false) => ((rr.w - 36.0) * 0.5).clamp(SETTINGS_LABEL_W, 360.0),
             };
             let label_w = if grouped { SETTINGS_LABEL_W + 12.0 - indent } else if m006 && half { label_col - indent } else { rr.w - 36.0 };
@@ -5578,7 +5591,8 @@ mod tests {
         use crate::settings::{Settings, Val, SECTIONS};
         let s = Settings::default();
         let mut p = SettingsPage::new(Vec::new(), Vec::new());
-        assert!(SECTIONS.iter().enumerate().all(|(i, _)| {
+        // The Neovim sections fill when Neovim reports its options (`neovim_rows`).
+        assert!(SECTIONS.iter().enumerate().filter(|(_, n)| !n.starts_with("nvim ")).all(|(i, _)| {
             p.section = i;
             !p.rows().is_empty()
         }), "no empty section");

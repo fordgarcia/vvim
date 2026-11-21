@@ -2,12 +2,19 @@
 -- init.lua, with its RPC channel, the paths of vvim.lua and state.lua and the sources of
 -- the distro, its theme and the notebook, so any config can require("vvim") and VVIM's
 -- own init.lua can require("vvim.distro").
-local channel, config_path, state_path, distro_source, theme_source, notebook_source, bridge_source = ...
+local channel, config_path, state_path, distro_source, theme_source, notebook_source, bridge_source, settings_source, settings_ui_source = ...
 package.preload["vvim.distro"] = function()
   return assert(loadstring(distro_source, "=vvim/distro.lua"))()
 end
 package.preload["vvim.theme"] = function()
   return assert(loadstring(theme_source, "=vvim/theme.lua"))()
+end
+-- vvim-better-settings.nvim ships inside VVIM; this copy wins over one the user installed.
+package.preload["vvim-better-settings"] = function()
+  return assert(loadstring(settings_source, "=vvim-better-settings/init.lua"))()
+end
+package.preload["vvim-better-settings.ui"] = function()
+  return assert(loadstring(settings_ui_source, "=vvim-better-settings/ui.lua"))()
 end
 package.preload["vvim.notebook"] = function()
   return assert(loadstring(notebook_source, "=vvim/notebook.lua"))()
@@ -897,6 +904,55 @@ function M.fs.delete(path)
 end
 
 package.loaded.vvim = M
+
+-- What the plugin's own plugin/ file does, so an installed copy stays off: its saved file
+-- runs after init.lua (VimEnter here), so the settings page's choices win over the config.
+vim.g.loaded_vvim_better_settings = true
+vim.api.nvim_create_user_command("VvimBetterSettings", function() require("vvim-better-settings").open() end, { desc = "Neovim's settings as a page" })
+vim.api.nvim_create_autocmd("VimEnter", {
+  once = true,
+  callback = function()
+    if vim.uv.fs_stat(require("vvim-better-settings").path) then require("vvim-better-settings").load() end
+  end,
+})
+
+--- The settings page's Neovim sections: every option and keymap, sent to the window.
+function M.neovim_report()
+  local bs = require("vvim-better-settings")
+  local options, keymaps = {}, {}
+  for _, o in ipairs(bs.options()) do
+    options[#options + 1] = { o.name, o.group, o.help, o.type, o.choices or {}, tostring(bs.value(o.name)), tostring(o.default) }
+  end
+  for _, k in ipairs(bs.keymaps()) do
+    keymaps[#keymaps + 1] = { k.mode, k.lhs, k.desc ~= "" and k.desc or k.rhs, k.rhs }
+  end
+  notify("neovim", options, keymaps)
+end
+
+--- A Neovim row changed on the settings page (`nvim:<option>`, `nvimkey:<mode> <lhs>`,
+--- `nvimkey:n +` adds one from "mode keys does"); an empty keymap deletes one the page added.
+function M.neovim_set(key, text)
+  local bs = require("vvim-better-settings")
+  local ok, err = true, nil
+  local name = key:match("^nvim:(.+)$")
+  local mode, lhs = key:match("^nvimkey:(%a) (.+)$")
+  if name then
+    ok, err = bs.set_text(name, text)
+  elseif lhs == "+" then
+    local m, l, r = text:match("^(%a)%s+(%S+)%s+(.+)$")
+    if m then
+      ok, err = bs.map(m, l, r)
+    else
+      ok, err = false, "type the mode, the keys and what they do: n <leader>w <cmd>w<cr>"
+    end
+  elseif mode and text == "" then
+    bs.unmap(mode, lhs)
+  elseif mode then
+    ok, err = bs.map(mode, lhs, text)
+  end
+  if not ok then vim.notify(tostring(err), vim.log.levels.ERROR) end
+  M.neovim_report()
+end
 
 if vim.uv.fs_stat(config_path) then
   local ok, err = pcall(dofile, config_path)
